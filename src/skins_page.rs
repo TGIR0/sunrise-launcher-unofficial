@@ -30,8 +30,8 @@
 //! request made online is still taken in (a Save that went through is recorded), but starts
 //! nothing.
 use super::*;
-use crate::frame::Reach as _;
 use crate::paint::palette;
+use crate::widgets::focus::Reach as _;
 use account::look::{self, Change, Kept};
 use gpui::{img, rgb, ExternalPaths, MouseButton, MouseDownEvent, MouseMoveEvent, RenderImage};
 use std::cell::RefCell;
@@ -45,12 +45,14 @@ use sunrise_launcher::account::capes::{self, Profile};
 use sunrise_launcher::player_model::{self, Pose, Texture};
 use sunrise_launcher::skin_library::{self, Saved};
 
+mod defaults;
 mod edits;
 mod jobs;
 mod library;
 mod pages;
 mod profile;
 mod view;
+use defaults::*;
 use edits::*;
 use jobs::*;
 use library::*;
@@ -63,7 +65,9 @@ const PREVIEW_H: f32 = 420.;
 /// A tile's picture: a skin's model or a cape's face (10 by 16 texels at 6 points).
 const PICTURE_W: f32 = 60.;
 const PICTURE_H: f32 = 96.;
-const TILE_W: f32 = 104.;
+const TILE_W: f32 = 88.;
+/// A tile's name takes two lines of this height, filled or not, so every tile is one size.
+const LABEL_LINE: f32 = 17.;
 /// The game's default skins, each with wide and slim arms.
 const DEFAULT_SKINS: [&str; 9] = [
     "steve", "alex", "ari", "efe", "kai", "makena", "noor", "sunny", "zuri",

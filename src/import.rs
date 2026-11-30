@@ -139,7 +139,9 @@ fn target(home: &Path, relative: &str) -> Option<PathBuf> {
 /// Makes a new instance from a shared one: `file` is a game folder `.zip`. Named after the
 /// file, with "(2)" when the name is taken.
 pub fn import_instance(file: &Path, progress: &dyn Fn(&str, f32)) -> Result<Instance, String> {
-    import_into(file, progress, &|name| instances::create(name, None))
+    import_into(file, progress, &|name| {
+        instances::create(name, None).map_err(String::from)
+    })
 }
 
 /// The most a shared instance may unpack to, all files together. A zip's sizes are its

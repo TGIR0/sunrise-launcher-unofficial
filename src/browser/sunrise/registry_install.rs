@@ -37,8 +37,8 @@ pub use v2::{
     mods_fit_by_build_v2, plan_v2_install, plan_v2_update, switch_build_v2, switch_fit_blockers_v2,
     switch_profile_build_v2, switch_provider_v2, turn_off_revoked_v2, update_registry_v2, Blocker,
     FitIssue, InstalledV2Mod, PlannedV2Release, ProviderCandidate, ProviderChoiceNeeded,
-    ProviderConflict, ProviderSwitchPreview, PublisherChangeQuestion, V2AffectedDependent, V2Hooks,
-    V2InstallOptions, V2Ownership, V2Plan, V2ProviderSwitchHooks, V2SwitchHooks,
+    ProviderConflict, ProviderSwitchPreview, PublisherChangeQuestion, V2AffectedDependent,
+    V2Detail, V2Hooks, V2InstallOptions, V2Ownership, V2Plan, V2ProviderSwitchHooks, V2SwitchHooks,
 };
 
 // Advisory only. Never use these in place of a fresh, admitted worker proof. Key by the
@@ -213,6 +213,18 @@ pub enum UpdateRequest {
     Strict(Vec<String>),
     /// The bulk action can retain roots with no usable newer release proved by this attempt.
     Bulk(Vec<String>),
+}
+
+/// An error that arrives while `stop` is asked is the stop itself, not a failure to report.
+fn stopped_or(
+    stop: Option<&native_mods::Cancellation>,
+    error: impl Into<InstallError>,
+) -> InstallError {
+    if stop.is_some_and(native_mods::Cancellation::is_stopped) {
+        InstallError::Cancelled
+    } else {
+        error.into()
+    }
 }
 
 fn prove_edit(

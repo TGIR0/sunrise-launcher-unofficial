@@ -1,10 +1,23 @@
 //! Read-only classification of a native mod set, without executing mod or game code.
 use super::*;
 
+/// Stages the native mods turned on in `home` into a per-call temporary directory under [`root`].
+fn stage_routes_input(home: &Path) -> Result<Option<(tempfile::TempDir, PathBuf)>, Failed> {
+    fs::create_dir_all(root()).map_err(|e| e.to_string())?;
+    let scratch = tempfile::Builder::new()
+        .prefix(".native-routes-")
+        .tempdir_in(root())
+        .map_err(|e| e.to_string())?;
+    let Some(folder) = stage_installed(home, scratch.path().join("mods"), None)? else {
+        return Ok(None);
+    };
+    Ok(Some((scratch, folder)))
+}
+
 /// Plan enabled native mods for an instance. Worker-only filesystem and release reads.
 pub fn routes(home: &Path, base: Option<&str>) -> Result<Routes, Failed> {
     let lease = crate::native_cache::Cache::acquire(&backend::build_dir()).map_err(cache_error)?;
-    let Some(folder) = stage_installed(home, root().join("installed.routes"), None)? else {
+    let Some((_scratch, folder)) = stage_routes_input(home)? else {
         return Ok(Routes::default());
     };
     classify(&folder, base, &lease, &Cancellation::default())
@@ -256,8 +269,9 @@ pub struct UpdateCheck {
 /// or Nightly `to`. Worker-only: it reads releases.
 pub fn update_check(home: &Path, to: &str) -> Result<UpdateCheck, Failed> {
     let _lease = crate::native_cache::Cache::acquire(&backend::build_dir()).map_err(cache_error)?;
-    let folder = stage_installed(home, root().join("installed.routes"), None)?;
-    let found = match &folder {
+    let staged = stage_routes_input(home)?;
+    let folder = staged.as_ref().map(|(_, folder)| folder);
+    let found = match folder {
         Some(folder) => scan_bundles(folder)?,
         None => Vec::new(),
     };
@@ -269,7 +283,7 @@ pub fn update_check(home: &Path, to: &str) -> Result<UpdateCheck, Failed> {
     let sdk_base = sdk_cache::Base::from_env();
     let keys = sunrise_launcher_release_verify::sdk_keys_for(backend::GAME_REPO);
     let sdk = sdk_cache::index(&sdk_base, &revision, &keys).map_err(|r| r.to_string())?;
-    let checks = match &folder {
+    let checks = match folder {
         Some(folder) => check_projects(folder, &found, &sdk, &sdk_base, &Cancellation::default())
             .map_err(|r| r.to_string())?,
         None => Checks::default(),

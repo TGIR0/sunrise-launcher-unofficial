@@ -249,11 +249,11 @@ MCP: `account_select`.
 
 ## `sunrise-launcher settings`
 
-Show the launcher's settings, or set one (the Settings page): selected-version TAG, game-architecture auto|x64|arm64, minecraft-dir PATH, server-dir PATH ("default" resets a folder), prune-old-versions on|off (delete unused old automatic downloads after an install, keeping the newest few), keep-versions N (how many of the newest to keep; "default" is 2), opening-animation on|off, cat on|off (the corner cat), proxy http://host:port|socks5://host:port ("default" removes it), while-playing stay|minimize|hide (what the window does while the game runs), language system|CODE (the window's language: en, fr, de, ja, pt-br... any language the launcher has; system follows the computer's; a wrong code lists them all), theme default|ID|local:SLUG (a built-in theme, or one of yours from the themes folder; "default" is Dawn; a wrong id lists them all), accent violet|blue|teal|green|amber|red|pink|#rrggbb|DEGREES (a named accent, any colour, or any hue; "theme" goes back to the theme's own), background PATH (your picture behind every page; "default" goes back to the theme's), scenery on|off (whether anything is behind the pages), panel-opacity PERCENT|default (glass panels over the background), reduced-graphics on|off (no glass blur or decorative motion).
+Show the launcher's settings, or set one (the Settings page): selected-version TAG, game-architecture auto|x64|arm64, minecraft-dir PATH, server-dir PATH ("default" resets a folder), prune-old-versions on|off (delete unused old automatic downloads after an install, keeping the newest few), keep-versions N (how many of the newest to keep; "default" is 2), opening-animation on|off (accepted; the redesign has no opening animation), cat on|off (the corner cat), proxy http://host:port|socks5://host:port ("default" removes it), while-playing stay|minimize|hide (what the window does while the game runs), language system|CODE (the window's language: en, fr, de, ja, pt-br... any language the launcher has; system follows the computer's; a wrong code lists them all), theme default|ID|local:SLUG (a built-in theme, or one of yours from the themes folder; "default" is Dawn; a wrong id lists them all), accent violet|blue|teal|green|amber|red|pink|#rrggbb|DEGREES (a named accent, any colour, or any hue; "theme" goes back to the theme's own), background PATH (your picture in the Home banner; "default" goes back to the theme's), scenery on|off (whether the Home banner shows its scene or picture), reduced-graphics on|off (a still scene and no decorative motion), header-align left|right|center-panel|center-window (where the Home header stands in its banner), panel-opacity PERCENT|default (accepted; the redesign's panels are solid).
 
     sunrise-launcher settings [KEY] [VALUE]
 
-- `KEY` (selected-version, minecraft-dir, server-dir, prune-old-versions, keep-versions, opening-animation, cat, game-architecture, proxy, while-playing, worlds, language, theme, accent, background, scenery, panel-opacity, reduced-graphics)
+- `KEY` (selected-version, minecraft-dir, server-dir, prune-old-versions, keep-versions, opening-animation, cat, game-architecture, proxy, while-playing, worlds, language, theme, accent, background, scenery, reduced-graphics, header-align, panel-opacity)
 - `VALUE`: The new value (with KEY)
 
 worlds rows|tiles: how Home lists the worlds under Continue playing.
@@ -433,8 +433,35 @@ Make a profile: empty but for your options and name, or a copy of another one's 
 
 - `NAME`
 - `--copy`: The profile to copy (its name or id)
+- `--keep-play-time`: Keep the copied profile's play time and when it last played
+- `--no-worlds`: Leave out the worlds
+- `--no-options`: Leave out the game options (options.txt)
+- `--no-resource-packs`: Leave out the resource packs
+- `--no-screenshots`: Leave out the screenshots
+- `--no-shader-packs`: Leave out the shader packs
+- `--no-servers`: Leave out the server list
+- `--no-mods`: Leave out the mods
 
 MCP: `instance_create`.
+
+## `sunrise-launcher instance import-from`
+
+Make a profile from one of another launcher (Prism Launcher, MultiMC, the Modrinth App, ATLauncher, GDLauncher, CurseForge, the official launcher): its worlds, options and keys, packs, screenshots, server list and play time, never its mods. Another launcher's folder is only read.
+
+    sunrise-launcher instance import-from [SOURCE]
+
+- `SOURCE`: The profile as --list writes it (launcher/name), or a game folder
+- `--list`: List the profiles found instead
+- `--name`: The new profile's name (default: the one it has there)
+- `--no-worlds`: Leave out the worlds
+- `--no-options`: Leave out the game options and keys (options.txt)
+- `--no-resource-packs`: Leave out the resource packs
+- `--no-shaders`: Leave out the shader packs
+- `--no-screenshots`: Leave out the screenshots
+- `--no-servers`: Leave out the server list
+- `--no-play-time`: Leave out the play time and when it was last played
+
+MCP: `instance_import_from`.
 
 ## `sunrise-launcher instance rename`
 
@@ -478,6 +505,77 @@ Put a profile in a sidebar group, or take it out with no group.
 - `GROUP`
 
 MCP: `instance_group`.
+
+## `sunrise-launcher instance move`
+
+Move a profile up or down in the sidebar, among the profiles of its group. Sunrise's own profile moves like the others.
+
+    sunrise-launcher instance move <INSTANCE> <DIRECTION>
+
+- `INSTANCE`
+- `DIRECTION` (up, down)
+
+MCP: `instance_move`.
+
+## `sunrise-launcher instance groups list`
+
+The groups from top to bottom, with their profiles and whether each is folded.
+
+    sunrise-launcher instance groups list
+
+MCP: `instance_groups_list`.
+
+## `sunrise-launcher instance groups rename`
+
+Rename a group: every profile in it moves to the new name. A name another group has joins the two.
+
+    sunrise-launcher instance groups rename <GROUP> <NAME>
+
+- `GROUP`
+- `NAME`
+
+MCP: `instance_groups_rename`.
+
+## `sunrise-launcher instance groups move`
+
+Move a group up or down among the groups. Groups never moved sit after the moved ones, by name.
+
+    sunrise-launcher instance groups move <GROUP> <DIRECTION>
+
+- `GROUP`
+- `DIRECTION` (up, down)
+
+MCP: `instance_groups_move`.
+
+## `sunrise-launcher instance groups collapse`
+
+Fold a group in the sidebar, its profiles hidden under the heading.
+
+    sunrise-launcher instance groups collapse <GROUP>
+
+- `GROUP`
+
+MCP: `instance_groups_collapse`.
+
+## `sunrise-launcher instance groups expand`
+
+Unfold a group.
+
+    sunrise-launcher instance groups expand <GROUP>
+
+- `GROUP`
+
+MCP: `instance_groups_expand`.
+
+## `sunrise-launcher instance groups ungroup`
+
+Take every profile out of a group. The profiles stay, with no group.
+
+    sunrise-launcher instance groups ungroup <GROUP>
+
+- `GROUP`
+
+MCP: `instance_groups_ungroup`.
 
 ## `sunrise-launcher instance select`
 
@@ -571,6 +669,29 @@ Copy a world beside it, as "<name> (1)".
 - `--instance`
 
 MCP: `worlds_copy`.
+
+## `sunrise-launcher worlds import`
+
+Add a world to the profile: a world folder, or a .zip of one (a taken name gets " (2)").
+
+    sunrise-launcher worlds import <PATH>
+
+- `PATH`: A folder with a level.dat, or a zip holding one
+- `--instance`
+
+MCP: `worlds_import`.
+
+## `sunrise-launcher worlds rename`
+
+Change a world's name in the game's list (its folder keeps its name).
+
+    sunrise-launcher worlds rename <WORLD> <NAME>
+
+- `WORLD`
+- `NAME`: The new name
+- `--instance`
+
+MCP: `worlds_rename`.
 
 ## `sunrise-launcher worlds delete`
 
@@ -796,14 +917,14 @@ Search for packs Sunrise loads, or the registry's mods and modpacks.
 - `TEXT`
 - `--kind` (mod, resource, modpack, shader, datapack)
 - `--everything`: Also what was made for other versions or runs only partly, each marked
-- `--source` (modrinth, sunrise): Where to search (default: Sunrise's registry for `--kind mod`, Modrinth otherwise)
+- `--source` (modrinth, sunrise): Where to search (default: Sunrise's registry for --kind mod, Modrinth otherwise)
 - `--instance`: The profile (default: the selected one)
 
 MCP: `mods_search`.
 
 ## `sunrise-launcher mods install`
 
-Install a pack or a Sunrise mod and what it needs into a profile, by its id or slug (checksums checked); a data pack goes into the world `--world` names. Installing and updating Sunrise modpacks is temporarily unavailable.
+Install a pack or a Sunrise mod and what it needs into a profile, by its id or slug (checksums checked); a data pack goes into the world `--world` names. Installing and updating Sunrise modpacks is temporarily unavailable. Installing a registry project also fetches the registry's install counter once, in the background; the request carries nothing about the player.
 
     sunrise-launcher mods install <PROJECT>
 

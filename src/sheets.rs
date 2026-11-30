@@ -4,9 +4,9 @@
 //! * **Resolve** handles the same-base native build’s world stop; Stay writes nothing.
 //! * **Build** picks a channel or an exact build. Both use the staged switch.
 use super::*;
-use crate::frame::button;
-use crate::frame::Reach as _;
 use crate::paint::palette;
+use crate::widgets::button::{primary, secondary};
+use crate::widgets::focus::Reach as _;
 use gpui::{rgb, MouseButton, MouseDownEvent};
 use std::sync::mpsc::Sender;
 
@@ -14,6 +14,8 @@ mod build_failure;
 mod build_menu;
 mod build_names;
 mod chrome;
+pub(crate) use chrome::plate_shadow;
+pub(crate) mod horizon_import;
 mod notice;
 mod provider_choice;
 mod publisher_change;
@@ -55,14 +57,50 @@ pub(crate) enum Sheet {
     Search,
     /// The build window (`mods::build_modal`): closing it leaves the build running.
     ModBuild,
-    /// Play was accepted while the registry worker is proving the new generation.
-    RegistryPlay,
+    /// Progress and output for the current mod operation.
+    ModInstallDetails,
     GithubAdd,
     NightlySourceLog,
     /// Why an Add or Update was refused (`mods::refused`).
     Refused,
     /// The builds a registry release works on (`mods::release_builds`).
     ReleaseBuilds,
+    /// What "Check for updates" found on Home's Mods tab (`home_mods::update_sheet`).
+    ModUpdates,
+    /// A pack's details, opened from its card on Home's Packs tab (`home_mods::details`).
+    PackDetails,
+    /// "Remove {name}?" for one pack (`home_mods::details`).
+    PackRemove,
+    /// The theme library's dialog: edit a theme, import or export themes
+    /// (`settings::appearance`).
+    ThemeDialog,
+    /// A profile's launch options (`launch_page`), opened from the profile menu.
+    LaunchOptions,
+    /// "Stop the game?", asked before a running game is killed (`launch_state::stop_game`).
+    StopGame,
+    /// "Sign out {name}?" (`account_chip::sign_out`).
+    SignOut,
+    /// Opt-in import of data from an earlier Horizon launcher (`horizon_import`).
+    HorizonImport,
+}
+
+/// Whether a press on the scrim around the dialog `id` closes it. A dialog that holds what the
+/// player typed or changed (a form, a name box, the theme editor) only closes through Cancel,
+/// its close button or Escape, so a stray click beside it never throws their input away. Menus
+/// and read-only sheets still close on an outside press.
+pub(crate) fn closes_on_outside_press(id: &str) -> bool {
+    !matches!(
+        id,
+        "alt-theme-dialog"
+            | "host-create"
+            | "host-rename-sheet"
+            | "server-form"
+            | "new-profile"
+            | "group-name-sheet"
+            | "world-rename-sheet"
+            | "github-add-sheet"
+            | "launch-options"
+    )
 }
 
 /// The way out of a problem the play bar raised, as the Notice sheet's one action.
@@ -94,12 +132,16 @@ pub(crate) struct SheetsState {
     notice_title: Option<String>,
     way_out: Option<WayOut>,
     versions: versions::State,
+    /// The build chooser's open submenu.
+    build_sub: build_menu::Sub,
     pub(super) switching: switching::State,
     publisher_change: Option<publisher_change::PendingPublisherChange>,
     provider_choice: Option<provider_choice::PendingProviderChoice>,
     pub(super) profile_action: Option<crate::profile_delete::Action>,
     /// A build waits on the unreviewed-code warning for native mods nobody reviewed.
     pub(crate) unreviewed: Option<crate::github_mods_page::PendingUnreviewed>,
+    /// Opt-in Horizon data import offer, live progress, and outcome (`horizon_import`).
+    pub(crate) horizon_import: horizon_import::State,
 }
 
 /// A held update as the bottom bar and the Resolve sheet read it.
@@ -171,14 +213,53 @@ impl Launcher {
             || self.sign_in_screen.open
             || self.instances.dialog.is_some()
             || self.ui.sheets.profile_action.is_some()
-            || (self.ui.page == crate::frame::Page::Hosting && self.servers.create.is_some())
+            || self.worlds.action.is_some()
+            || (self.ui.page == crate::frame::Page::Home
+                && self.home_on_servers()
+                && (self.multiplayer.dialog.is_some()
+                    || self.servers.create.is_some()
+                    || self.servers.dialog_open()))
+            || (self.ui.page == crate::frame::Page::Hosting && self.servers.dialog_open())
     }
 
     /// Opens `sheet`. A pending question opens its own sheet.
     pub(crate) fn open_sheet(&mut self, sheet: Sheet) {
+        self.close_menus();
         self.ui.sheets.error = None;
         self.ui.sheets.details = false;
         self.ui.sheet = Some(sheet);
+    }
+
+    /// Closes every open menu and popover: the sheets that hang from a control (the build
+    /// chooser, the profile and account menus, the update card), the account chip's submenu, the
+    /// profile's action menu, the Settings account and language menus, the Mods filter dropdowns,
+    /// a server row's menu and the profile dialog's dropdown (the dialog itself stays). Every
+    /// action that opens a menu calls this first, so a new menu replaces the old one and two are
+    /// never up together.
+    pub(crate) fn close_menus(&mut self) {
+        crate::widgets::tooltip::menus_changed();
+        if matches!(
+            self.ui.sheet,
+            Some(Sheet::Build | Sheet::ProfileMenu | Sheet::AccountMenu | Sheet::LauncherUpdate)
+        ) {
+            self.ui.sheet = None;
+        }
+        self.account_menu.sub = None;
+        self.ui.sheets.build_sub = build_menu::Sub::default();
+        if matches!(
+            self.ui.sheets.profile_action,
+            Some(crate::profile_delete::Action::Menu { .. })
+        ) {
+            self.close_profile_action();
+        }
+        self.ui.settings.close_menus();
+        self.worlds.close_menu();
+        self.mods_state.close_menu();
+        self.multiplayer.menu = None;
+        self.servers.close_menu();
+        if let Some(dialog) = self.instances.dialog.as_mut() {
+            dialog.menu = None;
+        }
     }
 
     /// Opens a problem's whole text as a sheet, with the way out of it when there is one.
@@ -203,6 +284,18 @@ impl Launcher {
     /// Closes the sheet on screen the way Escape or a press outside does. Nothing is allowed,
     /// built or changed by it: a pending question is answered no, a held update stays held.
     pub(crate) fn close_sheet(&mut self) {
+        if self.ui.sheet == Some(Sheet::HorizonImport) {
+            if self.ui.sheets.horizon_import.running.is_some() {
+                self.ui.sheet = None;
+            } else {
+                self.dismiss_horizon_import();
+            }
+            self.ui.sheets.error = None;
+            return;
+        }
+        if self.ui.sheet == Some(Sheet::ThemeDialog) {
+            self.theme_dialog_closed();
+        }
         if self.ui.sheet == Some(Sheet::GithubAdd) {
             self.github.close();
         }
@@ -242,6 +335,10 @@ impl Launcher {
             || self.mods.installs.world.is_some();
         if !prompt_open && self.ui.sheets.profile_action.is_some() {
             self.close_profile_action();
+            return true;
+        }
+        if !prompt_open && self.worlds.action.is_some() {
+            self.worlds.action = None;
             return true;
         }
         let open = prompt_open || self.ui.sheet.is_some();
@@ -363,13 +460,13 @@ impl Launcher {
             };
             let (cancel, approve) = if impact.cancel_default {
                 (
-                    crate::frame::primary("cancel-registry-change", tr("Cancel")),
-                    button("approve-registry-change", action),
+                    primary("cancel-registry-change", tr("Cancel")),
+                    secondary("approve-registry-change", action),
                 )
             } else {
                 (
-                    button("cancel-registry-change", tr("Cancel")),
-                    crate::frame::primary("approve-registry-change", action),
+                    secondary("cancel-registry-change", tr("Cancel")),
+                    primary("approve-registry-change", action),
                 )
             };
             let body = div()
@@ -406,6 +503,12 @@ impl Launcher {
         if let Some(profile_action) = self.profile_action_sheet(cx) {
             return Some(profile_action);
         }
+        if let Some(world_action) = self.world_action_sheet(window, cx) {
+            return Some(world_action);
+        }
+        if let Some(servers_action) = self.server_action_sheet(window, cx) {
+            return Some(servers_action);
+        }
         match self.ui.sheet {
             Some(Sheet::Build) => Some(self.build_sheet(cx)),
             Some(Sheet::Notice) => Some(self.notice_sheet(cx)),
@@ -424,6 +527,21 @@ impl Launcher {
                 }
                 sheet
             }
+            Some(Sheet::ModUpdates) => Some(self.updates_sheet(cx)),
+            Some(Sheet::PackDetails) => match self.pack_details_sheet(cx) {
+                Some(sheet) => Some(sheet),
+                None => {
+                    self.ui.sheet = None;
+                    None
+                }
+            },
+            Some(Sheet::PackRemove) => match self.pack_remove_sheet(cx) {
+                Some(sheet) => Some(sheet),
+                None => {
+                    self.ui.sheet = None;
+                    None
+                }
+            },
             Some(Sheet::NightlySourceLog) => self
                 .source_log_body(cx)
                 .map(|body| frame("nightly-source-log", 690., body, cx)),
@@ -434,37 +552,9 @@ impl Launcher {
             Some(Sheet::AccountMenu) => self.account_menu(cx),
             Some(Sheet::LauncherUpdate) => self.launcher_update_sheet(cx),
             Some(Sheet::ProfileMenu) => Some(self.profile_menu(cx)),
+            Some(Sheet::LaunchOptions) => self.launch_sheet(cx),
             Some(Sheet::Search) => Some(self.command_search(cx)),
-            Some(Sheet::RegistryPlay) => match self.registry_stage() {
-                Some(stage) => {
-                    use crate::eta::{stage_fraction, stage_label};
-                    let body = div()
-                        .flex()
-                        .flex_col()
-                        .child(title(tr("Getting ready to play").into()))
-                        .child(muted(crate::eta::with_eta(
-                            stage_label(stage),
-                            self.registry_eta(),
-                        )))
-                        .children(
-                            stage_fraction(stage)
-                                .map(|f| crate::widgets::progress_bar(Some((f, f)), &self.theme)),
-                        )
-                        .child(div().flex().justify_end().child(
-                            button("hide-registry-play", tr("Keep browsing")).on_click(
-                                cx.listener(|this, _, _, cx| {
-                                    this.close_sheet();
-                                    cx.notify();
-                                }),
-                            ),
-                        ));
-                    Some(frame("registry-play", 550., body, cx))
-                }
-                None => {
-                    self.ui.sheet = None;
-                    None
-                }
-            },
+            Some(Sheet::ModInstallDetails) => self.mod_install_details(cx),
             Some(Sheet::ModBuild) => {
                 let sheet = self.build_modal(cx);
                 if sheet.is_none() {
@@ -479,6 +569,27 @@ impl Launcher {
                 }
                 sheet
             }
+            Some(Sheet::ThemeDialog) => {
+                let sheet = self.theme_dialog(window, cx);
+                if sheet.is_none() {
+                    self.ui.sheet = None;
+                }
+                sheet
+            }
+            Some(Sheet::StopGame) => {
+                let sheet = self.stop_game_sheet(cx);
+                if sheet.is_none() {
+                    self.ui.sheet = None;
+                }
+                sheet
+            }
+            Some(Sheet::SignOut) => {
+                let sheet = self.sign_out_sheet(cx);
+                if sheet.is_none() {
+                    self.ui.sheet = None;
+                }
+                sheet
+            }
             Some(Sheet::Resolve) => match self.held_update() {
                 Some(held) => Some(self.resolve_sheet(held, cx)),
                 None => {
@@ -487,6 +598,7 @@ impl Launcher {
                     None
                 }
             },
+            Some(Sheet::HorizonImport) => Some(self.horizon_import_sheet(cx)),
             None => None,
         }
     }
@@ -547,41 +659,10 @@ mod tests {
             let mut opened = None;
             let _ = build_menu_error(error.clone(), |whole| {
                 opened = Some(whole);
-                button("alt-build-error-details", tr("Details"))
+                secondary("alt-build-error-details", tr("Details"))
             });
             assert_eq!(opened.as_deref(), Some(error.as_str()));
         }
-    }
-
-    #[test]
-    fn build_times_read_relative_for_a_week_then_as_the_date() {
-        use chrono::TimeZone as _;
-        let now = chrono::Utc
-            .with_ymd_and_hms(2026, 11, 23, 16, 42, 0)
-            .unwrap();
-        let when = |date, time| built_when(date, time, now);
-        assert_eq!(when("2026-11-23", "16:42").as_deref(), Some("just now"));
-        assert_eq!(when("2026-11-23", "16:45").as_deref(), Some("just now"));
-        assert_eq!(when("2026-11-23", "16:41").as_deref(), Some("1 minute ago"));
-        assert_eq!(
-            when("2026-11-23", "16:29").as_deref(),
-            Some("13 minutes ago")
-        );
-        assert_eq!(when("2026-11-23", "15:30").as_deref(), Some("1 hour ago"));
-        assert_eq!(when("2026-11-23", "01:00").as_deref(), Some("15 hours ago"));
-        assert_eq!(when("2026-11-22", "10:00").as_deref(), Some("1 day ago"));
-        assert_eq!(when("2026-11-21", "10:00").as_deref(), Some("2 days ago"));
-        assert_eq!(when("2026-11-16", "16:43").as_deref(), Some("6 days ago"));
-        assert_eq!(
-            when("2026-11-16", "16:42").as_deref(),
-            Some("16/11/2026 16:42 UTC")
-        );
-        // A tag's date alone counts whole days.
-        assert_eq!(when("2026-11-23", "").as_deref(), Some("today"));
-        assert_eq!(when("2026-11-22", "").as_deref(), Some("yesterday"));
-        assert_eq!(when("2026-11-17", "").as_deref(), Some("6 days ago"));
-        assert_eq!(when("2026-11-16", "").as_deref(), Some("16/11/2026"));
-        assert_eq!(when("not a date", "16:42"), None);
     }
 
     #[test]

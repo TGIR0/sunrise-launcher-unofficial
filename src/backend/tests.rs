@@ -1384,9 +1384,9 @@ fn selected_architecture_uses_available_assets_and_only_the_safe_fallback() {
 }
 
 #[test]
-fn sidebar_starts_collapsed_and_remembers_both_positions() {
+fn sidebar_starts_open_and_remembers_both_positions() {
     let mut settings = Settings::parse("{}");
-    assert!(!settings.sidebar_expanded);
+    assert!(settings.sidebar_expanded);
     for expanded in [true, false] {
         settings.sidebar_expanded = expanded;
         let saved = serde_json::to_string(&settings).unwrap();
@@ -1848,37 +1848,6 @@ fn the_language_follows_the_system_unless_picked() {
 }
 
 #[test]
-fn glass_and_blur_default_to_the_mockups_and_stay_in_range() {
-    let unset = Settings::parse("{}");
-    assert_eq!((unset.glass_tint(), unset.glass_blur()), (0.06, 24.));
-    let set = Settings::parse(r#"{"glass": 12, "blur": 8.5}"#);
-    assert_eq!((set.glass_tint(), set.glass_blur()), (0.12, 8.5));
-    let wild = Settings::parse(r#"{"glass": 90, "blur": -3}"#);
-    assert_eq!((wild.glass_tint(), wild.glass_blur()), (0.16, 0.));
-    // Not a number: the default, and the other settings survive.
-    let wrong = Settings::parse(r#"{"glass": "frosty", "blur": null, "game_args": "--x"}"#);
-    assert_eq!(
-        (
-            wrong.glass_tint(),
-            wrong.glass_blur(),
-            wrong.game_args.as_str()
-        ),
-        (0.06, 24., "--x")
-    );
-}
-
-#[test]
-fn reduced_graphics_turns_off_blur_without_forgetting_its_value() {
-    let mut s = Settings::parse(r#"{"blur":8.5,"performance":true}"#);
-    assert_eq!(s.glass_blur(), 0.);
-    let saved = serde_json::to_string(&s).unwrap();
-    s = Settings::parse(&saved);
-    assert_eq!(s.glass_blur(), 0.);
-    s.reduced_graphics = Some(false);
-    assert_eq!(s.glass_blur(), 8.5);
-}
-
-#[test]
 fn a_malformed_sidebar_choice_keeps_every_other_setting_through_a_save() {
     for bad in ["null", "\"yes\"", "1", "[true]"] {
         let saved = format!(
@@ -1887,10 +1856,10 @@ fn a_malformed_sidebar_choice_keeps_every_other_setting_through_a_save() {
         );
         // What the sidebar's toggle does: load, flip, save, and what the next start reads.
         let mut loaded = Settings::parse(&saved);
-        assert!(!loaded.sidebar_expanded, "{bad} starts collapsed");
+        assert!(loaded.sidebar_expanded, "{bad} starts open");
         loaded.sidebar_expanded = !loaded.sidebar_expanded;
         let again = Settings::parse(&serde_json::to_string(&loaded).unwrap());
-        assert!(again.sidebar_expanded);
+        assert!(!again.sidebar_expanded);
         assert_eq!(again.instance.as_deref(), Some("skyblock"), "{bad}");
         assert!(again.ping_off, "{bad} must not turn the ping back on");
         assert_eq!(
@@ -1922,10 +1891,12 @@ fn a_new_install_is_dawn_and_an_unknown_accent_keeps_the_rest() {
         (teal.accent, teal.background.as_deref()),
         (Accent::TEAL, Some("background-0123456789ab.png"))
     );
+    // An accent this launcher doesn't know is dropped alone: on Sunrise's look that is the
+    // theme's own orange, never the old violet (which painted Play blue).
     let future = Settings::parse(r#"{"accent": "plaid", "game_args": "--x"}"#);
     assert_eq!(
         (future.accent, future.game_args.as_str()),
-        (Accent::VIOLET, "--x")
+        (crate::themes::DAWN_THEME.accent.accent(), "--x")
     );
 }
 
@@ -1949,7 +1920,7 @@ fn an_old_appearance_moves_to_a_theme_and_an_unknown_one_keeps_the_rest() {
             "{text}"
         );
     }
-    // Dark and the system's keep the saved theme's look.
+    // Dark and the system's keep the saved theme's look: a file from before the choice is dark.
     for appearance in ["dark", "system"] {
         let text = format!(r#"{{"appearance": "{appearance}", "theme": "nord"}}"#);
         let kept = Settings::parse(&text);
@@ -1967,9 +1938,25 @@ fn an_old_appearance_moves_to_a_theme_and_an_unknown_one_keeps_the_rest() {
         ),
         (Appearance::Dark, Some("nord"), "--x")
     );
-    // Saved back as dark, so a migrated light stays on Taiga only until the player picks.
+    // Saved back as dark with its look version, so a migrated light stays on Taiga and is not
+    // moved again.
     let text = serde_json::to_string(&Settings::parse(r#"{"appearance": "light"}"#)).unwrap();
     assert!(text.contains(r#""appearance":"dark""#), "{text}");
+    assert!(text.contains(r#""look_version":2"#), "{text}");
+}
+
+#[test]
+fn light_is_the_light_theme_and_the_system_choice_is_dark() {
+    // A light chosen while the mode existed is the Sunrise Light theme now; the system's is dark.
+    let light = Settings::parse(r#"{"appearance": "light", "look_version": 1}"#);
+    assert_eq!(
+        (light.appearance, light.theme.as_deref()),
+        (Appearance::Light, Some("dawn_light"))
+    );
+    let system = Settings::parse(r#"{"appearance": "system", "look_version": 1}"#);
+    assert_eq!(system.appearance, Appearance::Dark);
+    let saved = serde_json::to_string(&light).unwrap();
+    assert_eq!(Settings::parse(&saved).theme.as_deref(), Some("dawn_light"));
 }
 
 #[test]

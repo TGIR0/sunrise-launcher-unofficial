@@ -13,6 +13,10 @@ pub(in crate::mods) struct V2Collection {
     pub(in crate::mods) icon: Option<String>,
     /// Each member's position in the cards, and whether it is picked when the collection opens.
     pub(in crate::mods) members: Vec<(usize, bool)>,
+    /// How many times the collection itself was installed, when the registry says.
+    pub(in crate::mods) downloads: Option<u64>,
+    /// The registry's install counter address, checked by `install_counter` before use.
+    pub(in crate::mods) counter: Option<String>,
 }
 
 impl V2Collection {
@@ -111,6 +115,8 @@ pub(in crate::mods) fn collections(index: &Index, cards: &[V2Card]) -> Vec<V2Col
                 .iter()
                 .filter_map(|m| Some((*at.get(m.project.as_str())?, m.default)))
                 .collect(),
+            downloads: c.downloads,
+            counter: c.counter.clone(),
         })
         .collect()
 }

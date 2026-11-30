@@ -1,5 +1,6 @@
 //! Switching a profile's build: download, prepare, the worker, its questions and its sheet.
 use super::*;
+use crate::widgets::button::{primary, secondary};
 
 impl Launcher {
     pub(crate) fn download_for_switch(&mut self, release: &backend::Release) {
@@ -65,6 +66,52 @@ impl Launcher {
             || self.ui.sheets.switching.ack
     }
 
+    /// A build picked in the chooser. A played profile only records the choice: nothing
+    /// downloads or switches until Play, which says "Install build" while the choice differs
+    /// from the build played, runs `switch_to_chosen_build`. A pack, or a profile with a
+    /// transaction to recover, switches at once as before.
+    pub(in crate::sheets) fn choose_build(&mut self, tag: String, choice: BuildChoice) {
+        let Some(instance) = self.selected_instance().cloned() else {
+            return;
+        };
+        if !can_save_choice(&instance) {
+            self.begin_switch(tag, Some(choice));
+            return;
+        }
+        if self.launch_busy() || self.client.is_some() {
+            return;
+        }
+        let target = match Target::of(&instance) {
+            Ok(target) => target,
+            Err(error) => {
+                self.open_notice(error.into(), Some(WayOut::ProfileFolder(instance.home)));
+                return;
+            }
+        };
+        if let Err(error) = target.save_build_choice(&tag, choice) {
+            self.open_notice(error.into(), Some(WayOut::ProfileFolder(instance.home)));
+            return;
+        }
+        self.reload_instances();
+        self.close_sheet();
+    }
+
+    /// Play's install action: switches the selected profile to the build its saved choice names.
+    pub(crate) fn switch_to_chosen_build(&mut self) {
+        let Some(instance) = self.selected_instance().cloned() else {
+            return;
+        };
+        let Some(tag) = self.pending_build(&instance) else {
+            return;
+        };
+        let choice = if instance.version.is_some() {
+            BuildChoice::Keep
+        } else {
+            BuildChoice::Follow(instance.channel)
+        };
+        self.begin_switch(tag, Some(choice));
+    }
+
     pub(crate) fn begin_switch(&mut self, tag: String, choice: Option<BuildChoice>) {
         self.begin_switch_as(tag, choice, SwitchPolicy::Ask);
     }
@@ -91,20 +138,12 @@ impl Launcher {
             }
         };
         let identity = target.identity();
-        // Changing only the channel/pin preference when the profile is already on `tag` (and has
-        // no pending recovery or first-Play bootstrap) needs no switch modal, registry fetch, or
-        // mod rebuild. Keep artifact hashing off the UI thread.
-        let unplayed_target = self
-            .target_version(instance.version.as_ref(), instance.channel)
-            .map(String::as_str);
+        // Changing only the channel/pin preference (the profile is already on `tag`, or has never
+        // been played) needs no switch modal, download, registry fetch, or mod rebuild: Install
+        // or Play installs what it then names. Keep artifact hashing off the UI thread.
         let already_there = self.profile_target(&instance).as_deref() == Some(tag.as_str());
         let start = switch_start(policy, already_there, || {
-            can_fast_save_choice(
-                &instance,
-                &tag,
-                unplayed_target,
-                self.installed.contains(&tag),
-            )
+            can_fast_save_choice(&instance, &tag)
         });
         match start {
             SwitchStart::Refuse => {
@@ -129,6 +168,14 @@ impl Launcher {
                 return;
             }
             SwitchStart::Switch => {}
+        }
+        // A real switch prepares the build, which may download Minecraft for its owner: with no
+        // ready account (none, or its sign-in expired) the sign-in comes first, and nothing has
+        // started when it opens.
+        if !self.account_ready() {
+            self.close_sheet();
+            self.sign_in_to_install();
+            return;
         }
         let release = self.release_to_install(&tag);
         let from = (instance.home.clone(), self.profile_target(&instance));
@@ -526,7 +573,7 @@ impl Launcher {
             Err(error) if visible || self.ui.sheet.is_none() => {
                 self.open_notice(error, Some(WayOut::ProfileFolder(home.into())))
             }
-            Err(error) => toast::say(error),
+            Err(error) => toast::fail(error),
         }
     }
 
@@ -681,7 +728,13 @@ impl Launcher {
                     .flex()
                     .flex_col()
                     .gap(px(6.))
-                    .children(omissions.then(|| muted(question.omission_summary())))
+                    .children(omissions.then(|| {
+                        crate::widgets::feedback::banner(
+                            crate::widgets::feedback::Tone::Warning,
+                            question.omission_summary(),
+                            None,
+                        )
+                    }))
                     .child(
                         div()
                             .id("switch-mods")
@@ -761,7 +814,7 @@ impl Launcher {
                         .justify_end()
                         .gap(px(8.))
                         .children((omissions || !question.removed.is_empty()).then(|| {
-                            button(
+                            secondary(
                                 "switch-why",
                                 if show {
                                     tr("Hide details")
@@ -775,11 +828,11 @@ impl Launcher {
                             }))
                         }))
                         .child(
-                            button("switch-stay", tr("Cancel"))
+                            secondary("switch-stay", tr("Cancel"))
                                 .on_click(answer(SwitchDecision::Cancel)),
                         )
                         .children(omissions.then(|| {
-                            button(
+                            secondary(
                                 "switch-remove",
                                 if one {
                                     tr("Switch and remove it")
@@ -791,7 +844,7 @@ impl Launcher {
                             .on_click(answer(SwitchDecision::Remove))
                         }))
                         .child(
-                            crate::frame::primary(
+                            primary(
                                 "switch-anyway",
                                 if omissions && one {
                                     tr("Switch and turn it off")
@@ -807,20 +860,47 @@ impl Launcher {
         } else {
             let stopping = running.stop.is_stopped();
             let publishing = running.progress == InstallProgress::Publishing;
-            let cancel = button("cancel-switch", tr("Cancel"));
+            let cancel = secondary("cancel-switch", tr("Cancel"));
             // The step's line, the bar and Cancel keep their places while the steps change, so
-            // the dialog never jumps: one line of text, a bar that shuttles while a step has no
-            // known length, and Cancel dimmed once it can no longer stop the switch.
+            // the dialog never jumps: the step's name with its time left as the figure, a bar
+            // that shuttles while a step has no known length, and Cancel dimmed once it can no
+            // longer stop the switch.
+            let (label, left): (SharedString, Option<SharedString>) = if stopping {
+                (tr("Cancelling…").into(), None)
+            } else if publishing {
+                (tr("Applying the switch.").into(), None)
+            } else {
+                let now = Instant::now();
+                let remaining = match running.progress {
+                    InstallProgress::Minecraft(backend::PrepareStep::Prepare, _) => {
+                        match backend::prepare_step_state() {
+                            (backend::PrepareStep::Prepare, Some(started)) => {
+                                crate::eta::expected_prepare_duration().and_then(|expected| {
+                                    crate::eta::remaining_from_expected(started, expected, now)
+                                })
+                            }
+                            _ => None,
+                        }
+                    }
+                    _ => running.eta.remaining(now),
+                };
+                // The stage and its live detail, as Home's line under the banner says it.
+                let line = self
+                    .switch_line()
+                    .unwrap_or_else(|| crate::eta::stage_label(running.progress).to_string());
+                (
+                    line.into(),
+                    remaining.map(|left| crate::eta::eta_label(left).into()),
+                )
+            };
             div()
                 .flex()
                 .flex_col()
                 .child(title(trf("Switch to {build}", &[("build", &build)])))
-                .child(muted(self.switch_line().unwrap_or_default()).truncate())
-                .child(crate::widgets::progress_bar(
-                    stage_fraction(running.progress)
-                        .filter(|_| !stopping)
-                        .map(|f| (f, f)),
-                    &self.theme,
+                .child(crate::widgets::feedback::progress(
+                    label,
+                    left,
+                    stage_fraction(running.progress).filter(|_| !stopping),
                 ))
                 .child(self.switch_log(running))
                 .child(
@@ -869,27 +949,27 @@ fn switch_start(
     }
 }
 
-/// Whether a picker selection can be saved directly to `instances.json` without running a build
-/// switch: the profile must be ordinary, have no pending transaction recovery or first-Play
-/// bootstrap, and already be on `tag`.
-pub(super) fn can_fast_save_choice(
-    instance: &instances::Instance,
-    tag: &str,
-    unplayed_target: Option<&str>,
-    installed: bool,
-) -> bool {
-    if instance.kind == instances::Kind::Pack {
-        return false;
-    }
-    if !matches!(
-        sunrise_launcher::profile_txn::recovery_pending(&instance.home),
-        Ok(false)
-    ) {
-        return false;
-    }
-    match managed_play::display_active(&instance.home) {
-        Ok(Some(active)) => active.base() == tag,
-        Ok(None) => unplayed_target == Some(tag) && installed,
-        Err(_) => false,
-    }
+/// Whether a build choice can be saved to `instances.json` without running a switch: the
+/// profile must be ordinary, with no pending transaction recovery or first-Play bootstrap, and
+/// its active build readable. What it plays stays as it is; Play then offers the switch
+/// (`Launcher::pending_build`).
+pub(super) fn can_save_choice(instance: &instances::Instance) -> bool {
+    instance.kind != instances::Kind::Pack
+        && matches!(
+            sunrise_launcher::profile_txn::recovery_pending(&instance.home),
+            Ok(false)
+        )
+        && managed_play::display_active(&instance.home).is_ok()
+}
+
+/// Whether the choice of `tag` changes nothing but the saved choice, whatever the profile
+/// plays: it is already on `tag`, or has never been played (nothing downloads or builds until
+/// Install or Play, which installs whatever the profile then names).
+pub(super) fn can_fast_save_choice(instance: &instances::Instance, tag: &str) -> bool {
+    can_save_choice(instance)
+        && match managed_play::display_active(&instance.home) {
+            Ok(Some(active)) => active.base() == tag,
+            Ok(None) => true,
+            Err(_) => false,
+        }
 }

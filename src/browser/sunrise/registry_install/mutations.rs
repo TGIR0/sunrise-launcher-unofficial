@@ -8,7 +8,7 @@ mod gui;
 pub(super) fn enabled(home: &Path) -> Result<BTreeSet<String>, String> {
     let path = home.join(sunrise_launcher_smod::mod_list::FILE);
     match fs::read_to_string(&path) {
-        Ok(text) => Ok(ModList::parse(&text).enabled),
+        Ok(text) => Ok(ModList::parse(&text).active_enabled()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(BTreeSet::new()),
         Err(error) => Err(at(&path, error)),
     }
@@ -140,7 +140,7 @@ impl From<&crate::github_mods::Origin> for ReviewedRelease {
 pub(super) struct ReviewedArchive {
     pub(super) target: ReviewedMod,
     file: String,
-    digest: String,
+    digest: Option<String>,
 }
 
 impl ChangeImpact {
@@ -227,11 +227,10 @@ impl ChangeImpact {
                     .map(|archive| archive.target.label())
                     .collect::<Vec<_>>();
                 lines.push(trf("Remove: {mods}.", &[("mods", &names.join(", "))]));
-                lines.extend(
-                    removed
-                        .iter()
-                        .map(|archive| format!("{}\nSHA-256: {}", archive.file, archive.digest)),
-                );
+                lines.extend(removed.iter().map(|archive| match &archive.digest {
+                    Some(digest) => format!("{}\nSHA-256: {digest}", archive.file),
+                    None => archive.file.clone(),
+                }));
                 if !disabled.is_empty() {
                     lines.push(trf(
                         "These mods need the ones you are removing. They will be turned off, but their files will stay installed: {mods}.",
@@ -403,7 +402,19 @@ pub(super) fn stage_removal<'a>(
                 &[("mod", id)],
             )
         };
-        let item = present.get(id).ok_or_else(unverified)?;
+        let Some(item) = present.get(id) else {
+            let Some(missing) = stage_missing_row(live, home, active, id, &live_rows, &mut rows)?
+            else {
+                return Err(unverified().into());
+            };
+            changed_rows = true;
+            if let Some(held_id) = missing.retired {
+                retired.insert(held_id);
+            }
+            reviewed_leaves.push(missing.leaf);
+            archives.push(missing.archive);
+            continue;
+        };
         let digest = item.digest.as_ref().ok_or_else(unverified)?;
         let relative = item
             .package
@@ -455,7 +466,7 @@ pub(super) fn stage_removal<'a>(
                 id: id.to_owned(),
             },
             file,
-            digest: digest.clone(),
+            digest: Some(digest.clone()),
         });
     }
     if changed_rows {
@@ -467,6 +478,84 @@ pub(super) fn stage_removal<'a>(
         retired,
         reviewed_leaves,
     })
+}
+
+struct MissingRemoval {
+    archive: ReviewedArchive,
+    retired: Option<String>,
+    leaf: (String, String),
+}
+
+/// Forget a Sunrise mod row whose archive is already gone from disk, while still refusing when
+/// any file occupies that path so present-file verification stays intact.
+fn stage_missing_row(
+    live: &Path,
+    home: &Path,
+    active: Option<&managed_play::Active>,
+    id: &str,
+    live_rows: &Document,
+    rows: &mut Document,
+) -> Result<Option<MissingRemoval>, InstallError> {
+    let Some(row) = rows.row(id)? else {
+        return Ok(None);
+    };
+    let source = serde_json::from_value::<SourceId>(row["source"].clone()).ok();
+    let kind = serde_json::from_value::<Kind>(row["kind"].clone()).ok();
+    let Some((normalized, home_path)) = row["file"]
+        .as_str()
+        .and_then(|file| portable_row_path(home, file))
+    else {
+        return Ok(None);
+    };
+    let is_mod_dir = [
+        sunrise_launcher_smod::mod_list::DIR,
+        sunrise_launcher_smod::mod_list::NATIVE_DIR,
+    ]
+    .iter()
+    .any(|dir| Path::new(&normalized).starts_with(dir));
+    if source != Some(SourceId::Sunrise) || kind != Some(Kind::Mod) || !is_mod_dir {
+        return Ok(None);
+    }
+    let live_path = live.join(&normalized);
+    let gone = |path: &Path| {
+        matches!(
+            fs::symlink_metadata(path),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound
+        )
+    };
+    if !gone(&home_path) || !gone(&live_path) {
+        return Ok(None);
+    }
+    live_rows
+        .rows
+        .check_other_claims(live, id, &normalized)
+        .map_err(|error| error.render(trf))?;
+    let mod_id = row["mod_id"].as_str().unwrap_or(id).to_owned();
+    let title = row["title"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .unwrap_or(mod_id.as_str())
+        .to_owned();
+    let retired_id = active.and_then(|active| {
+        active
+            .holds()
+            .find(|hold| hold.id() == id || hold.id() == mod_id)
+            .map(|hold| hold.id().to_owned())
+    });
+    rows.remove(id)?;
+    let archive = ReviewedArchive {
+        target: ReviewedMod {
+            name: title,
+            id: mod_id,
+        },
+        file: normalized.clone(),
+        digest: None,
+    };
+    Ok(Some(MissingRemoval {
+        archive,
+        retired: retired_id,
+        leaf: (id.to_owned(), normalized),
+    }))
 }
 
 /// Match a Sunrise browser row by source, kind and portable archive path directly on the raw JSON
@@ -506,12 +595,17 @@ pub fn remove_mods(
     (hooks.progress)(InstallProgress::Checking);
     let mut profile =
         Profile::open_for(target.home(), None, Some(identity)).map_err(String::from)?;
-    let edit = profile.begin_edit(choose, |f| {
-        (hooks.progress)(InstallProgress::Downloading(f))
-    })?;
+    let edit = profile
+        .begin_edit_cancellable(
+            choose,
+            |phase| (hooks.progress)(phase.into()),
+            hooks.cancellation,
+        )
+        .map_err(|error| super::stopped_or(hooks.cancellation, error))?;
     // The game build is in: say the checks that follow, not its last percentage.
     (hooks.progress)(InstallProgress::Checking);
-    edit.prepare_first(&super::preparation_line(hooks.progress))?;
+    edit.prepare_first_cancellable(&super::preparation_line(hooks.progress), hooks.cancellation)
+        .map_err(|error| super::stopped_or(hooks.cancellation, error))?;
     let old = edit.candidate()?;
     let next = edit.candidate()?;
     let home = next.path();
@@ -528,7 +622,9 @@ pub fn remove_mods(
 
     let unavailable = unavailable_with(&present, &enabled, &ids);
     let disabled: BTreeSet<String> = unavailable.difference(&ids).cloned().collect();
-    let disabled_ids = unavailable.iter().map(String::as_str).collect::<Vec<_>>();
+    let mut to_disable: BTreeSet<&str> = unavailable.iter().map(String::as_str).collect();
+    to_disable.extend(staged.archives.iter().map(|a| a.target.id.as_str()));
+    let disabled_ids: Vec<&str> = to_disable.into_iter().collect();
     mod_list::set_all_enabled(home, &disabled_ids, false)?;
     if let Some(conflict) = manifest_conflict(home, Side::Both, |_| false)? {
         return Err(InstallError::Refused(conflict.reason));

@@ -1,4 +1,5 @@
 use super::*;
+use crate::mod_icons::initial;
 use sunrise_launcher_friends::invite::Invite;
 
 #[test]
@@ -20,35 +21,6 @@ fn the_box_tells_an_address_from_an_invite_code() {
 }
 
 #[test]
-fn a_home_target_matches_only_the_saved_row_that_was_pressed() {
-    let app = gpui::TestAppContext::single();
-    app.update(|cx| {
-        let target = multiplayer_page::Target {
-            index: 2,
-            name: "Second copy".into(),
-            address: "localhost:25566".into(),
-            focus: cx.focus_handle(),
-            revealed: Default::default(),
-        };
-        let mut server = sunrise_launcher::server_list::Server {
-            name: target.name.clone(),
-            ip: target.address.clone(),
-            icon: None,
-        };
-        assert!(target.matches(2, &server));
-        assert!(
-            !target.matches(1, &server),
-            "even an exact duplicate is a different row"
-        );
-        server.name = "First copy".into();
-        assert!(
-            !target.matches(2, &server),
-            "a different row moved into that position"
-        );
-    });
-}
-
-#[test]
 fn a_tile_shows_the_first_letter_in_capitals() {
     assert_eq!(initial("  éclair"), "É");
     assert_eq!(initial(""), "?");
@@ -67,4 +39,41 @@ fn the_featured_pair_is_bundled_and_joins_only_with_an_address() {
     let set = featured_with("play.example.org");
     assert_eq!(set[0].address, Some("play.example.org"));
     assert_eq!(set[1].address, None);
+}
+
+#[test]
+fn hidden_featured_servers_are_kept_beside_the_list_and_come_back() {
+    let home = tempfile::tempdir().expect("a scratch folder");
+    assert!(hidden::load(home.path()).is_empty());
+    let keys: Vec<String> = featured().iter().map(hidden::key).collect();
+    assert_eq!(keys, ["play.playhorizon.dev", "sunrise server"]);
+    hidden::save(home.path(), &keys).expect("saved");
+    assert_eq!(hidden::load(home.path()), keys);
+    hidden::save(home.path(), &[]).expect("cleared");
+    assert!(hidden::load(home.path()).is_empty());
+    assert!(!home.path().join("sunrise-hidden-featured.txt").exists());
+}
+
+#[test]
+fn player_counts_group_their_thousands() {
+    use cards::group_digits;
+    assert_eq!(group_digits(0), "0");
+    assert_eq!(group_digits(999), "999");
+    assert_eq!(group_digits(1000), "1,000");
+    assert_eq!(group_digits(30_494), "30,494");
+    assert_eq!(group_digits(200_000), "200,000");
+    assert_eq!(group_digits(1_234_567), "1,234,567");
+}
+
+#[test]
+fn a_saved_copy_of_a_hidden_featured_server_still_shows_under_your_servers() {
+    let key = hidden::key(&featured_at(HORIZON_ADDRESS).expect("Horizon is bundled"));
+    let shown: Vec<String> = Vec::new();
+    let hid = vec![key];
+    // Horizon's card is on show: its saved copy stays out of "Your servers".
+    assert!(twin_shown("play.playhorizon.dev:25565", &shown));
+    // The player hid the card: the saved copy is the only place left to see it.
+    assert!(!twin_shown("play.playhorizon.dev:25565", &hid));
+    // A server that isn't featured is never a twin.
+    assert!(!twin_shown("play.example.com", &shown));
 }

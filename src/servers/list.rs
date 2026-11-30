@@ -2,6 +2,31 @@
 
 use super::*;
 
+/// Why the list of servers the launcher knows couldn't be changed: the message as the player
+/// reads it. Converting from and into a `String` keeps `?` working and the text unchanged.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ListError(String);
+
+impl std::fmt::Display for ListError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for ListError {}
+
+impl From<String> for ListError {
+    fn from(detail: String) -> Self {
+        Self(detail)
+    }
+}
+
+impl From<ListError> for String {
+    fn from(error: ListError) -> Self {
+        error.0
+    }
+}
+
 /// One server the launcher knows: its name and its folder, on this computer or on `host`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Entry {
@@ -51,7 +76,7 @@ pub fn list() -> Vec<Entry> {
         .collect()
 }
 
-fn save_list(entries: &[Entry]) -> Result<(), String> {
+fn save_list(entries: &[Entry]) -> Result<(), ListError> {
     let path = list_file();
     fs::create_dir_all(backend::data_dir()).map_err(|e| e.to_string())?;
     let text = serde_json::to_string_pretty(entries).map_err(|e| e.to_string())?;
@@ -64,45 +89,64 @@ fn save_list(entries: &[Entry]) -> Result<(), String> {
         .and_then(|()| file.sync_all())
         .map_err(|e| e.to_string())?;
     drop(file);
-    fs::rename(&partial, &path).map_err(|e| e.to_string())
+    fs::rename(&partial, &path).map_err(|e| ListError(e.to_string()))
 }
 
 /// Adds a server folder to the list (once).
-pub fn add(entry: Entry) -> Result<(), String> {
+pub fn add(entry: Entry) -> Result<(), ListError> {
     let mut all = list();
     all.retain(|e| (&e.host, &e.dir) != (&entry.host, &entry.dir));
     all.push(entry);
     save_list(&all)
 }
 
+/// Gives the server in `dir` on this computer a new name in the list; its folder keeps its own.
+pub fn rename(dir: &Path, name: &str) -> Result<(), ListError> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Err(ListError(tr("A server needs a name.").into()));
+    }
+    let mut all = list();
+    let entry = all
+        .iter_mut()
+        .find(|e| e.host.is_none() && e.dir == dir)
+        .ok_or_else(|| ListError(tr("This server is no longer in the launcher’s list.").into()))?;
+    entry.name = name.to_string();
+    save_list(&all)
+}
+
 /// Takes a server on this computer off the list; its folder stays.
-pub fn forget(dir: &Path) -> Result<(), String> {
+pub fn forget(dir: &Path) -> Result<(), ListError> {
     let mut all = list();
     all.retain(|e| e.host.is_some() || e.dir != dir);
     save_list(&all)
 }
 
 /// Takes a server on another computer off the list; nothing there changes.
-pub fn forget_remote(host: &str, dir: &Path) -> Result<(), String> {
+pub fn forget_remote(host: &str, dir: &Path) -> Result<(), ListError> {
     let mut all = list();
     all.retain(|e| e.host.as_deref() != Some(host) || e.dir != dir);
     save_list(&all)
 }
 
 /// Removes a registered, stopped server, retaining its files in the system trash.
-pub fn delete(dir: &Path) -> Result<(), String> {
+pub fn delete(dir: &Path) -> Result<(), ListError> {
     if !list().iter().any(|entry| entry.dir == dir) {
-        return Err(tr("This server is no longer in the launcher’s list.").into());
+        return Err(ListError(
+            tr("This server is no longer in the launcher’s list.").into(),
+        ));
     }
     if service_installed(dir) {
-        return Err(tr("Turn off running in the background before deleting this server.").into());
+        return Err(ListError(
+            tr("Turn off running in the background before deleting this server.").into(),
+        ));
     }
     trash_stopped_server(dir, crate::desktop_seams::to_trash)?;
     forget(dir).map_err(|e| {
-        trf(
+        ListError(trf(
             "The server was moved to the trash, but its list could not be saved: {error}",
             &[("error", &e.to_string())],
-        )
+        ))
     })
 }
 

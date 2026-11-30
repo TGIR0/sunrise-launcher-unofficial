@@ -370,12 +370,19 @@ impl Contents<'_> {
                 .map(|entries| {
                     entries
                         .flatten()
+                        .filter(|entry| !is_staged_builtin(&entry.path()))
                         .filter_map(|entry| entry.file_name().into_string().ok())
                         .collect()
                 });
         let kept: BTreeSet<String> = self.kept.iter().map(|b| b.manifest.id.clone()).collect();
         held == expected && copies.as_ref() == Some(&kept)
     }
+}
+
+fn is_staged_builtin(path: &Path) -> bool {
+    path.is_dir()
+        && sunrise_launcher_smod::manifest::Package::read(path)
+            .is_ok_and(|package| package.manifest.builtin)
 }
 
 /// How many versions a plan tries ([`versions`]) before it gives up.

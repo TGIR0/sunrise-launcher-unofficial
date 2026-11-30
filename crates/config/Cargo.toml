@@ -1,0 +1,10 @@
+[package]
+name = "sunrise-launcher-config"
+version = "0.1.0"
+edition = "2024"
+license = "PolyForm-Shield-1.0.0"
+description = "Hardcoded project configuration for Sunrise Launcher: app IDs, public keys, repositories, and service endpoints."
+publish = false
+
+[dependencies]
+sunrise-launcher-addresses = { path = "../addresses" }

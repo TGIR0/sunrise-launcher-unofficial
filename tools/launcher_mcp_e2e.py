@@ -84,8 +84,8 @@ def scenario(m, out):
     # Generated from the CLI: the same command, its JSON output.
     result, texts, _ = m.call('versions', installed=True)
     assert json.loads(texts[-1])['installed'] == [TAG], texts
-    result, texts, _ = m.call('settings', key='opening-animation', value='off')
-    assert json.loads(texts[-1])['opening_animation'] is False, texts
+    result, texts, _ = m.call('settings', key='cat', value='off')
+    assert json.loads(texts[-1])['cat'] is False, texts
     result, texts, _ = m.call('game_args')
     assert 'game_args' in json.loads(texts[-1]), texts
     result, texts, _ = m.call('remove', tag=TAG)

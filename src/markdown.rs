@@ -211,7 +211,7 @@ pub fn render(source: &str, t: &Theme) -> AnyElement {
                         .flex_none()
                         .mt(px(8.5))
                         .size(px(5.))
-                        .bg(crate::glass_ui::white(0.4)),
+                        .bg(crate::look::white(0.4)),
                     _ => div().flex_none().w(px(16.)).text_color(t.muted).child(
                         number
                             .map(|n| format!("{n}."))
@@ -224,7 +224,7 @@ pub fn render(source: &str, t: &Theme) -> AnyElement {
                 codes += 1;
                 crate::code_box::code_box(format!("md-code-{codes}"), vec![code.into()], None)
                     .rounded(px(if glass {
-                        crate::glass_ui::rad(12.)
+                        crate::look::rad(12.)
                     } else {
                         crate::theme::RADIUS_PLATE
                     }))

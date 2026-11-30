@@ -152,7 +152,7 @@ impl Artifact {
         ] {
             item(&mut hash, name.as_bytes(), tree(&dir.join(name), false)?);
         }
-        for entry in entries(dir)? {
+        for entry in entries(dir).map_err(String::from)? {
             let name = entry.file_name();
             let lower = name.to_string_lossy().to_ascii_lowercase();
             if lower.ends_with(".dll")
@@ -220,6 +220,95 @@ enum Node {
     File(usize),
 }
 
+/// One file discovered while walking a tree, with its metadata and UTF-8 relative path
+/// (if representable in the tab-separated stamp manifest).
+pub(super) struct WalkedFile {
+    pub(super) rel_path: Option<String>,
+    pub(super) path: PathBuf,
+    pub(super) size: u64,
+    pub(super) mtime: Option<(i64, u32)>,
+    #[cfg(unix)]
+    pub(super) ino: u64,
+    #[cfg(unix)]
+    pub(super) ctime: Option<(i64, u32)>,
+}
+
+/// One file's recorded stamp and SHA-256 digest.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct FileStamp {
+    pub(super) rel_path: String,
+    pub(super) size: u64,
+    pub(super) mtime_secs: i64,
+    pub(super) mtime_nanos: u32,
+    #[cfg(unix)]
+    pub(super) ino: u64,
+    #[cfg(unix)]
+    pub(super) ctime_secs: i64,
+    #[cfg(unix)]
+    pub(super) ctime_nanos: u32,
+    pub(super) sha256: [u8; 32],
+}
+
+/// Cached per-file stamp loaded from `stamps.tsv`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct StampEntry {
+    pub(super) size: u64,
+    pub(super) mtime_secs: i64,
+    pub(super) mtime_nanos: u32,
+    #[cfg(unix)]
+    pub(super) ino: u64,
+    #[cfg(unix)]
+    pub(super) ctime_secs: i64,
+    #[cfg(unix)]
+    pub(super) ctime_nanos: u32,
+    pub(super) sha256: [u8; 32],
+}
+
+/// Parsed `stamps.tsv` manifest with its own mtime for Git-style racily-clean detection.
+pub(super) struct StampCache {
+    pub(super) stamps_mtime: (i64, u32),
+    pub(super) entries: std::collections::HashMap<String, StampEntry>,
+}
+
+/// Result of hashing a whole tree, with per-file stamps when every file has a valid key and mtime.
+pub(super) struct TreeHash {
+    pub(super) digest: [u8; 32],
+    pub(super) files: usize,
+    pub(super) stamps: Option<Vec<FileStamp>>,
+}
+
+/// Result of verifying a tree against a [`StampCache`].
+pub(super) struct FastTreeHash {
+    pub(super) digest: [u8; 32],
+    pub(super) files: usize,
+    pub(super) rehashed: usize,
+    pub(super) stamps: Option<Vec<FileStamp>>,
+}
+
+/// Convert a file's modified timestamp to a bijective `(secs, nanos)` pair relative to `UNIX_EPOCH`.
+pub(super) fn mtime_of(meta: &fs::Metadata) -> Option<(i64, u32)> {
+    let mtime = meta.modified().ok()?;
+    match mtime.duration_since(std::time::UNIX_EPOCH) {
+        Ok(d) => Some((i64::try_from(d.as_secs()).ok()?, d.subsec_nanos())),
+        Err(e) => {
+            let d = e.duration();
+            let secs = i64::try_from(d.as_secs()).ok()?;
+            if d.subsec_nanos() == 0 {
+                Some((-secs, 0))
+            } else {
+                Some((-secs - 1, 1_000_000_000 - d.subsec_nanos()))
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+fn ctime_of(meta: &fs::Metadata) -> Option<(i64, u32)> {
+    use std::os::unix::fs::MetadataExt;
+    let nanos = u32::try_from(meta.ctime_nsec()).ok()?;
+    (nanos < 1_000_000_000).then_some((meta.ctime(), nanos))
+}
+
 /// [`tree`] on `workers` threads, with the number of files it hashed. The walk and the fold
 /// run in the one fixed order of the serial digest; only the file hashes run in parallel.
 pub(super) fn tree_with_workers(
@@ -228,16 +317,168 @@ pub(super) fn tree_with_workers(
     workers: usize,
     stop: Option<&Cancellation>,
 ) -> Result<Option<([u8; 32], usize)>, String> {
-    tree_with_progress(path, resources, workers, stop, None)
+    Ok(tree_with_stamps(path, resources, workers, stop, None)?
+        .map(|hashed| (hashed.digest, hashed.files)))
 }
 
-pub(super) fn tree_with_progress(
+pub(super) fn tree_with_stamps(
     path: &Path,
     resources: bool,
     workers: usize,
     stop: Option<&Cancellation>,
     on_done: Option<&(dyn Fn(usize, usize) + Sync)>,
-) -> Result<Option<([u8; 32], usize)>, String> {
+) -> Result<Option<TreeHash>, String> {
+    let Some(WalkedTree { root, files }) =
+        walk_tree(path, resources, stop).map_err(String::from)?
+    else {
+        return Ok(None);
+    };
+    let digests = super::pool::run_with_progress(
+        &files,
+        workers,
+        stop,
+        on_done,
+        || vec![0u8; 64 * 1024],
+        |buffer, file| digest_open(&file.path, buffer),
+    )?;
+    let digest = fold(&root, &digests);
+    let stamps = collect_stamps(&files, &digests);
+    Ok(Some(TreeHash {
+        digest,
+        files: files.len(),
+        stamps,
+    }))
+}
+
+pub(super) fn walk_resources(path: &Path, stop: Option<&Cancellation>) -> Option<Vec<WalkedFile>> {
+    walk_tree(path, true, stop)
+        .ok()
+        .flatten()
+        .map(|tree| tree.files)
+}
+
+/// Verify a tree using cached per-file stamps (size and mtime, plus inode and ctime on Unix),
+/// hashing only files whose stamp changed, is missing, or is racily clean, then folding the full
+/// Merkle tree digest. Returns `None` if the tree is missing, unreadable, or contains invalid entries.
+pub(super) fn tree_with_stamp_cache(
+    path: &Path,
+    resources: bool,
+    workers: usize,
+    cache: &StampCache,
+) -> Option<FastTreeHash> {
+    let WalkedTree { root, files } = walk_tree(path, resources, None).ok()??;
+    let mut digests = vec![[0u8; 32]; files.len()];
+    let mut to_hash = Vec::new();
+    for (index, file) in files.iter().enumerate() {
+        let cached = file
+            .rel_path
+            .as_deref()
+            .and_then(|rel| cache.entries.get(rel))
+            .filter(|entry| stamp_matches(entry, file, cache.stamps_mtime));
+        if let Some(entry) = cached {
+            digests[index] = entry.sha256;
+        } else {
+            to_hash.push(index);
+        }
+    }
+    let rehashed = to_hash.len();
+    if !to_hash.is_empty() {
+        let fresh = super::pool::run_with_progress(
+            &to_hash,
+            workers,
+            None,
+            None,
+            || vec![0u8; 64 * 1024],
+            |buffer, &index| digest_open(&files[index].path, buffer),
+        )
+        .ok()?;
+        for (index, hash) in to_hash.into_iter().zip(fresh) {
+            digests[index] = hash;
+        }
+    }
+    let digest = fold(&root, &digests);
+    let stamps = (rehashed > 0)
+        .then(|| collect_stamps(&files, &digests))
+        .flatten();
+    Some(FastTreeHash {
+        digest,
+        files: files.len(),
+        rehashed,
+        stamps,
+    })
+}
+
+fn stamp_matches(entry: &StampEntry, file: &WalkedFile, stamps_mtime: (i64, u32)) -> bool {
+    let Some((mtime_secs, mtime_nanos)) = file.mtime else {
+        return false;
+    };
+    if entry.size != file.size
+        || entry.mtime_secs != mtime_secs
+        || entry.mtime_nanos != mtime_nanos
+        || (mtime_secs, mtime_nanos) >= stamps_mtime
+    {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        let Some((ctime_secs, ctime_nanos)) = file.ctime else {
+            return false;
+        };
+        if entry.ino != file.ino
+            || entry.ctime_secs != ctime_secs
+            || entry.ctime_nanos != ctime_nanos
+            || (ctime_secs, ctime_nanos) >= stamps_mtime
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn collect_stamps(files: &[WalkedFile], digests: &[[u8; 32]]) -> Option<Vec<FileStamp>> {
+    files
+        .iter()
+        .zip(digests)
+        .map(|(file, &sha256)| {
+            let rel_path = file.rel_path.clone()?;
+            let (mtime_secs, mtime_nanos) = file.mtime?;
+            #[cfg(unix)]
+            let (ctime_secs, ctime_nanos) = file.ctime?;
+            Some(FileStamp {
+                rel_path,
+                size: file.size,
+                mtime_secs,
+                mtime_nanos,
+                #[cfg(unix)]
+                ino: file.ino,
+                #[cfg(unix)]
+                ctime_secs,
+                #[cfg(unix)]
+                ctime_nanos,
+                sha256,
+            })
+        })
+        .collect()
+}
+
+struct TreeError(String);
+
+impl From<TreeError> for String {
+    fn from(error: TreeError) -> Self {
+        error.0
+    }
+}
+
+struct WalkedTree {
+    root: Vec<(std::ffi::OsString, Node)>,
+    files: Vec<WalkedFile>,
+}
+
+fn walk_tree(
+    path: &Path,
+    resources: bool,
+    stop: Option<&Cancellation>,
+) -> Result<Option<WalkedTree>, TreeError> {
     let device = match fs::symlink_metadata(path) {
         Ok(meta) if meta.is_dir() && plain_file(&meta) => {
             #[cfg(unix)]
@@ -250,36 +491,42 @@ pub(super) fn tree_with_progress(
                 0
             }
         }
-        Ok(_) => return Err(at(path, io::ErrorKind::InvalidData.into())),
+        Ok(_) => return Err(TreeError(at(path, io::ErrorKind::InvalidData.into()))),
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(at(path, e)),
+        Err(e) => return Err(TreeError(at(path, e))),
     };
     let mut files = Vec::new();
-    let root = directory(path, 0, device, resources, stop, &mut files)?;
-    let digests = super::pool::run_with_progress(
-        &files,
-        workers,
-        stop,
-        on_done,
-        || vec![0u8; 64 * 1024],
-        |buffer, file| digest_open(file, buffer),
-    )?;
-    Ok(Some((fold(&root, &digests), files.len())))
+    let root = directory(path, Some(""), 0, device, resources, stop, &mut files)?;
+    Ok(Some(WalkedTree { root, files }))
+}
+
+fn child_rel_path(prefix: Option<&str>, name: &std::ffi::OsStr) -> Option<String> {
+    let prefix = prefix?;
+    let name = name.to_str()?;
+    if name.contains(['\t', '\n', '\r']) {
+        return None;
+    }
+    if prefix.is_empty() {
+        Some(name.to_owned())
+    } else {
+        Some(format!("{prefix}/{name}"))
+    }
 }
 
 fn directory(
     path: &Path,
+    prefix: Option<&str>,
     depth: usize,
     _device: u64,
     resources: bool,
     stop: Option<&Cancellation>,
-    files: &mut Vec<PathBuf>,
-) -> Result<Vec<(std::ffi::OsString, Node)>, String> {
+    files: &mut Vec<WalkedFile>,
+) -> Result<Vec<(std::ffi::OsString, Node)>, TreeError> {
     if depth > 64 {
-        return Err(at(path, io::ErrorKind::InvalidData.into()));
+        return Err(TreeError(at(path, io::ErrorKind::InvalidData.into())));
     }
     if let Some(stop) = stop {
-        stop.check()?;
+        stop.check().map_err(TreeError)?;
     }
     let mut nodes = Vec::new();
     for entry in entries(path)? {
@@ -288,20 +535,28 @@ fn directory(
             continue;
         }
         let entry_path = entry.path();
-        let meta = fs::symlink_metadata(&entry_path).map_err(|e| at(&entry_path, e))?;
+        let meta = fs::symlink_metadata(&entry_path).map_err(|e| TreeError(at(&entry_path, e)))?;
         if !plain_file(&meta) {
-            return Err(at(&entry_path, io::ErrorKind::InvalidData.into()));
+            return Err(TreeError(at(
+                &entry_path,
+                io::ErrorKind::InvalidData.into(),
+            )));
         }
         #[cfg(unix)]
         {
             use std::os::unix::fs::MetadataExt;
             if _device != meta.dev() {
-                return Err(at(&entry_path, io::ErrorKind::InvalidData.into()));
+                return Err(TreeError(at(
+                    &entry_path,
+                    io::ErrorKind::InvalidData.into(),
+                )));
             }
         }
+        let rel = child_rel_path(prefix, &name);
         let node = if meta.is_dir() {
             Node::Dir(directory(
                 &entry_path,
+                rel.as_deref(),
                 depth + 1,
                 _device,
                 resources,
@@ -309,10 +564,24 @@ fn directory(
                 files,
             )?)
         } else if meta.is_file() {
-            files.push(entry_path);
+            #[cfg(unix)]
+            use std::os::unix::fs::MetadataExt;
+            files.push(WalkedFile {
+                rel_path: rel,
+                path: entry_path,
+                size: meta.len(),
+                mtime: mtime_of(&meta),
+                #[cfg(unix)]
+                ino: meta.ino(),
+                #[cfg(unix)]
+                ctime: ctime_of(&meta),
+            });
             Node::File(files.len() - 1)
         } else {
-            return Err(at(&entry_path, io::ErrorKind::InvalidData.into()));
+            return Err(TreeError(at(
+                &entry_path,
+                io::ErrorKind::InvalidData.into(),
+            )));
         };
         nodes.push((name, node));
     }
@@ -360,9 +629,9 @@ fn fold(nodes: &[(std::ffi::OsString, Node)], digests: &[[u8; 32]]) -> [u8; 32] 
     hash.finalize().into()
 }
 
-fn entries(path: &Path) -> Result<Vec<fs::DirEntry>, String> {
+fn entries(path: &Path) -> Result<Vec<fs::DirEntry>, TreeError> {
     let read = || fs::read_dir(path)?.collect::<io::Result<Vec<_>>>();
-    let mut entries = read().map_err(|e| at(path, e))?;
+    let mut entries = read().map_err(|e| TreeError(at(path, e)))?;
     entries.sort_unstable_by_key(fs::DirEntry::file_name);
     Ok(entries)
 }

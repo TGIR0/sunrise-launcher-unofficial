@@ -209,21 +209,8 @@ fn build_profile(
         None => target,
     };
     let explicit = folder.is_some() || profile.is_some();
-    let folder = match folder {
-        Some(folder) => folder,
-        None => native_mods::installed_mods(&target.home)?,
-    };
     let profile = explicit.then_some(target.native_profile);
-    let built = match native_mods::build(
-        &base,
-        &folder,
-        &target,
-        profile,
-        false,
-        &native_mods::Cancellation::default(),
-        steps,
-        || backend::releases().ok(),
-    ) {
+    let built = match run_profile_build(&base, folder.as_deref(), &target, profile, steps) {
         // A content mod needs no build: the instance stays as it is.
         Err(nothing @ native_mods::Failed::Nothing) => {
             println!("{nothing}");
@@ -234,6 +221,38 @@ fn build_profile(
     .map_err(|error| build_failure(error, &base))?;
     println!("{built}");
     Ok(0)
+}
+
+fn run_profile_build(
+    base: &str,
+    folder: Option<&Path>,
+    target: &instances::Instance,
+    profile: Option<native_mods::Profile>,
+    steps: impl Fn(native_mods::Step),
+) -> Result<native_mods::ClientBuild, native_mods::Failed> {
+    let cancellation = native_mods::Cancellation::default();
+    let releases = || backend::releases().ok();
+    match folder {
+        Some(folder) => native_mods::build(
+            base,
+            folder,
+            target,
+            profile,
+            false,
+            &cancellation,
+            steps,
+            releases,
+        ),
+        None => native_mods::build_installed(
+            base,
+            target,
+            profile,
+            false,
+            &cancellation,
+            steps,
+            releases,
+        ),
+    }
 }
 
 /// The message for a failed build: what the worlds at stake keep, or how to pin a mod to `base`.

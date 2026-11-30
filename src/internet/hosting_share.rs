@@ -2,13 +2,14 @@
 //! friends type, inviting one of them to this computer, and keeping shared friends to the
 //! server's port. Every action is `internet.rs`'s own; only the drawing is new.
 use super::*;
-use crate::frame::button;
 use crate::paint::palette;
-use crate::settings::{danger, hint, off, warning};
+use crate::settings::{hint, off};
+use crate::widgets::button::secondary;
+use crate::widgets::feedback::{banner, Tone};
 use gpui::rgb;
 
 fn link(id: &'static str, name: &'static str, url: &'static str) -> Stateful<Div> {
-    button(id, tr(name)).on_click(move |_, _, cx| cx.open_url(url))
+    secondary(id, tr(name)).on_click(move |_, _, cx| cx.open_url(url))
 }
 
 impl Launcher {
@@ -20,7 +21,33 @@ impl Launcher {
         cx: &mut Context<Self>,
         action: impl Fn(&mut Self, &mut Context<Self>) + 'static,
     ) -> Stateful<Div> {
-        let b = button(id, text);
+        self.share_action(secondary(id, text), enabled, cx, action)
+    }
+
+    /// A share button that changes who can reach the server: the destructive look.
+    fn share_danger(
+        &self,
+        id: impl Into<ElementId>,
+        text: impl Into<SharedString>,
+        enabled: bool,
+        cx: &mut Context<Self>,
+        action: impl Fn(&mut Self, &mut Context<Self>) + 'static,
+    ) -> Stateful<Div> {
+        self.share_action(
+            crate::widgets::button::danger(id, text),
+            enabled,
+            cx,
+            action,
+        )
+    }
+
+    fn share_action(
+        &self,
+        b: Stateful<Div>,
+        enabled: bool,
+        cx: &mut Context<Self>,
+        action: impl Fn(&mut Self, &mut Context<Self>) + 'static,
+    ) -> Stateful<Div> {
         if enabled {
             b.on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                 action(this, cx);
@@ -43,7 +70,10 @@ impl Launcher {
             true,
             cx,
             move |this, cx| {
-                copy_to_clipboard(cx, gpui::ClipboardItem::new_string(text.clone()));
+                crate::selectable::clipboard::copy_to_clipboard(
+                    cx,
+                    gpui::ClipboardItem::new_string(text.clone()),
+                );
                 this.internet.copied = Some((text.clone(), Instant::now()));
             },
         )
@@ -68,7 +98,7 @@ impl Launcher {
                 palette().input_edge()
             })
             .bg(rgb(palette().field))
-            .text_size(px(13.))
+            .text_size(px(tokens::LABEL))
             .text_color(rgb(palette().text))
     }
 
@@ -88,7 +118,7 @@ impl Launcher {
             .bg(palette().card())
             .child(
                 div()
-                    .text_size(px(11.))
+                    .text_size(px(tokens::CAPTION))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(rgb(palette().muted))
                     .child(tr("Friends over the internet · Tailscale").to_uppercase()),
@@ -186,7 +216,7 @@ impl Launcher {
                                 .flex_1()
                                 .min_w_0()
                                 .font_family(theme::MONO)
-                                .text_size(px(18.))
+                                .text_size(px(tokens::HEADING))
                                 // A long name breaks after a dot, never inside a word: a zero-width
                                 // space after each dot is a place it may wrap. Copy takes the plain one.
                                 .child(address.replace('.', ".\u{200B}")),
@@ -227,7 +257,7 @@ impl Launcher {
     fn share_message(&self, panel: Div) -> Div {
         match &self.internet.message {
             Some(Ok(m)) => panel.child(hint(m.clone())),
-            Some(Err(e)) => panel.child(warning(e.clone())),
+            Some(Err(e)) => panel.child(banner(Tone::Danger, e.clone(), None)),
             None => panel,
         }
     }
@@ -289,9 +319,9 @@ impl Launcher {
         let idle = !self.internet.busy;
         match &self.internet.policy {
             Some(Ok((policy, _))) if tailscale::shares_entire_computer(policy) => {
-                d = d.child(warning(tr(
+                d = d.child(banner(Tone::Danger, tr(
                     "Friends you share this computer with can reach all of it, not only Minecraft.",
-                )));
+                ), None));
             }
             Some(Err(e)) => {
                 d = d.child(hint(trf(
@@ -402,7 +432,7 @@ impl Launcher {
                     );
                 }
             }
-            Some(Err(e)) => d = d.child(warning(e)),
+            Some(Err(e)) => d = d.child(banner(Tone::Danger, e, None)),
             None => {}
         }
 
@@ -439,7 +469,7 @@ impl Launcher {
                                     cx,
                                     |this, _| this.internet.confirm_limit = false,
                                 ))
-                                .child(danger(self.share_button(
+                                .child(self.share_danger(
                                     "share-limit-go",
                                     tr("Change the access controls"),
                                     true,
@@ -453,7 +483,7 @@ impl Launcher {
                                             );
                                         }
                                     },
-                                ))),
+                                )),
                         )
                 }
                 Reach::Everything => div().flex().child(self.share_button(

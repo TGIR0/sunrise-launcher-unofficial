@@ -128,7 +128,7 @@ fn settings_choose_the_look_as_appearance_does() {
     assert_eq!(settings.theme_accents["nord"].rgb(), 0xc2366f);
     set_setting(&mut settings, "theme", "default").unwrap();
     assert_eq!(settings.theme, None);
-    assert_eq!(settings.accent.rgb(), 0xb4552f, "no saved theme is Dawn");
+    assert_eq!(settings.accent.rgb(), 0xc2552d, "no saved theme is Dawn");
     set_setting(&mut settings, "theme", "nord").unwrap();
     assert_eq!(settings.accent.rgb(), 0xc2366f, "its colour is back");
     set_setting(&mut settings, "accent", "theme").unwrap();
@@ -153,30 +153,23 @@ fn settings_choose_the_look_as_appearance_does() {
 }
 
 #[test]
-fn panel_opacity_takes_every_percent_and_can_reset() {
-    let mut settings = backend::Settings::default();
-    assert!(settings_json(&settings)["panel_opacity"].is_null());
-    let cli = Cli::try_parse_from(["sunrise-launcher", "settings", "panel-opacity", "0"]);
-    assert!(cli.is_ok());
-    // 0 is saved as 0, not raised to a floor.
-    set_setting(&mut settings, "panel-opacity", "0").unwrap();
-    assert_eq!(settings_json(&settings)["panel_opacity"], 0);
-    set_setting(&mut settings, "panel-opacity", "40").unwrap();
-    assert_eq!(settings.panel_opacity, Some(40));
-    set_setting(&mut settings, "panel-opacity", "100").unwrap();
-    assert_eq!(settings.panel_opacity, Some(backend::PANEL_OPACITY_MAX));
-    for bad in ["-1", "101", "80.5", "opaque"] {
-        assert!(set_setting(&mut settings, "panel-opacity", bad).is_err());
-        assert_eq!(settings.panel_opacity, Some(backend::PANEL_OPACITY_MAX));
-    }
-    set_setting(&mut settings, "panel-opacity", "default").unwrap();
-    assert!(settings_json(&settings)["panel_opacity"].is_null());
+fn the_light_look_is_a_theme_and_the_appearance_setting_is_gone() {
+    let mut settings = backend::Settings::parse("{}");
+    assert!(settings_json(&settings).get("appearance").is_none());
+    assert!(set_setting(&mut settings, "appearance", "light").is_err());
+    set_setting(&mut settings, "theme", "dawn_light").unwrap();
+    assert_eq!(settings_json(&settings)["theme"], "dawn_light");
+    // Saved and read back, it is still the light theme.
+    settings = backend::Settings::parse(&serde_json::to_string(&settings).unwrap());
+    assert_eq!(settings.appearance, backend::Appearance::Light);
+    set_setting(&mut settings, "theme", "nord").unwrap();
+    assert_eq!(settings.appearance, backend::Appearance::Dark);
 }
 
 #[test]
 fn reduced_graphics_cli_sets_and_reads_the_shared_choice() {
     let mut settings = backend::Settings::parse(
-        r#"{"blur":8.5,"reduce_motion":false,"cat":true,
+        r#"{"reduce_motion":false,"cat":true,
             "scenery":false,"background":"background-0123456789ab.png"}"#,
     );
     assert_eq!(settings_json(&settings)["reduced_graphics"], false);
@@ -196,7 +189,6 @@ fn reduced_graphics_cli_sets_and_reads_the_shared_choice() {
         assert_eq!(serde_json::to_value(&settings).unwrap(), before);
         settings = backend::Settings::parse(&before.to_string());
         assert_eq!(settings_json(&settings)["reduced_graphics"], on);
-        assert_eq!(settings.glass_blur(), if on { 0. } else { 8.5 });
         assert_eq!(settings.reduce_motion, Some(false));
         assert!(settings.show_cat());
         assert!(!settings.scenery());
@@ -477,4 +469,27 @@ fn export_mode_base_is_an_installed_release_not_a_native_build() {
         );
     }
     assert_eq!(native_mods::base_for(None, &[], false), None);
+}
+
+/// #709: the glass look's two settings live on in scripts. `opening-animation` and
+/// `panel-opacity` are still accepted (the latter does nothing), and `--json` still lists both.
+#[test]
+fn the_removed_look_settings_are_still_accepted_and_reported() {
+    let mut settings = backend::Settings::parse("{}");
+    let set = |settings: &mut backend::Settings, key: &str, value: &str| {
+        let cli = Cli::try_parse_from(["sunrise-launcher", "settings", key, value]).unwrap();
+        let Some(Cmd::Settings {
+            key: Some(key),
+            value: Some(value),
+        }) = cli.command
+        else {
+            panic!("expected settings key and value");
+        };
+        set_setting(settings, &key, &value)
+    };
+    set(&mut settings, "opening-animation", "off").unwrap();
+    assert!(settings.skip_opening);
+    assert_eq!(settings_json(&settings)["opening_animation"], false);
+    set(&mut settings, "panel-opacity", "40").unwrap();
+    assert!(settings_json(&settings)["panel_opacity"].is_null());
 }

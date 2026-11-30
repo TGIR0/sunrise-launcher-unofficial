@@ -23,7 +23,7 @@ fn no_saved_theme_and_dawn_are_the_same_dawn() {
     let dawn = Settings::parse(r#"{"theme": "dawn"}"#);
     for settings in [&none, &dawn] {
         assert_eq!(effective_id(settings), "dawn");
-        assert_eq!(accent(settings).rgb(), 0xb4552f);
+        assert_eq!(accent(settings).rgb(), 0xc2552d);
         assert!(!missing(settings));
     }
     // They share one remembered accent, and neither choice is rewritten when it is read.
@@ -43,7 +43,7 @@ fn every_built_in_theme_can_be_chosen_and_brings_its_own_accent() {
         assert_eq!(effective_id(&settings), theme.id);
         assert_eq!(settings.accent, theme.accent.accent(), "{}", theme.id);
     }
-    assert_eq!(themes::THEMES.len(), 10);
+    assert_eq!(themes::THEMES.len(), 17);
     // Twilight is the violet one, and an id from another launcher falls to it.
     select_theme(&mut settings, "twilight").unwrap();
     assert_eq!(
@@ -81,7 +81,20 @@ fn a_choice_that_is_not_there_changes_nothing_and_lists_what_is() {
     ] {
         let said = select_theme(&mut settings, wrong).unwrap_err();
         assert_eq!(saved(&settings), before, "{wrong}");
-        for id in ["twilight", "dawn", "nord", "taiga", "local:tidepool"] {
+        for id in [
+            "twilight",
+            "dawn",
+            "dawn_light",
+            "midnight",
+            "grove",
+            "amethyst",
+            "ember",
+            "graphite",
+            "parchment",
+            "nord",
+            "taiga",
+            "local:tidepool",
+        ] {
             assert!(said.contains(id), "{wrong}: {said}");
         }
         assert!(
@@ -183,7 +196,7 @@ fn a_missing_theme_is_dawn_for_now_and_the_choice_stays() {
     }]);
     assert!(missing(&settings));
     assert_eq!(effective_id(&settings), "dawn");
-    assert_eq!(accent(&settings).rgb(), 0xb4552f);
+    assert_eq!(accent(&settings).rgb(), 0xc2552d);
     // Nothing of the fallback is saved, and its accent can't be edited meanwhile.
     assert!(type_accent(&mut settings, "teal").is_err());
     assert!(reset_accent(&mut settings).is_err());

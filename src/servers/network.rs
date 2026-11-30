@@ -55,7 +55,7 @@ pub fn public_ipv4() -> Result<Ipv4Addr, String> {
         .redirects(0)
         .try_proxy_from_env(false)
         .build();
-    lookup(&agent, "https://api.ipify.org")
+    lookup(&agent, crate::config::PUBLIC_IP_LOOKUP_URL)
 }
 
 fn lookup(agent: &ureq::Agent, url: &str) -> Result<Ipv4Addr, String> {

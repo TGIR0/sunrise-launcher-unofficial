@@ -266,6 +266,46 @@ impl LineEdit {
         self.run = Run::None;
     }
 
+    /// A press at `pos` (`count` clicks; Shift extends the selection), as [`mouse`] handles it,
+    /// for a field kept outside a view. True when the caret moved.
+    pub(super) fn press_at(
+        &mut self,
+        window: &Window,
+        pos: Point<Pixels>,
+        count: usize,
+        shift: bool,
+    ) -> bool {
+        let Some(at) = self.index_at(window, pos) else {
+            return false;
+        };
+        match count {
+            1 => self.move_to(at, shift),
+            2 => self.select_word(at),
+            _ => self.select_all(),
+        }
+        self.dragging = true;
+        true
+    }
+
+    /// The pointer moved to `pos` (`held`: the button is still down), as [`mouse`] handles it.
+    /// True when the selection grew.
+    pub(super) fn drag_at(&mut self, window: &Window, pos: Point<Pixels>, held: bool) -> bool {
+        if !held {
+            self.dragging = false;
+            return false;
+        }
+        if !self.dragging {
+            return false;
+        }
+        match self.index_at(window, pos) {
+            Some(at) => {
+                self.move_to(at, true);
+                true
+            }
+            None => false,
+        }
+    }
+
     /// The start of the word before `from`, or the end of the one after it.
     fn word(&self, from: usize, forward: bool) -> usize {
         let chars: Vec<char> = self.text.chars().collect();
@@ -549,7 +589,14 @@ fn content_at(
 ) -> Div {
     if edit.text.is_empty() && !focused {
         // The glass look's placeholders are white at 40 % (`.hzl input::placeholder`).
-        return div().text_color(rgb(palette().muted)).child(placeholder);
+        // One line, cut short when the field is narrow: a placeholder never wraps.
+        return div()
+            .min_w_0()
+            .overflow_hidden()
+            .whitespace_nowrap()
+            .text_ellipsis()
+            .text_color(rgb(palette().muted))
+            .child(placeholder);
     }
     // The caret blinks as a system field's does, solid again from each move or edit (a new id
     // starts the blink over), and holds still under reduced motion. It needs a frame only when
@@ -569,14 +616,19 @@ fn content_at(
                 |caret, t| caret.opacity(if t < 0.5 { 1. } else { 0. }),
             )
     };
-    // A focused empty glass field keeps its placeholder after the caret, as a browser's does.
-    if edit.text.is_empty() && t.glass {
+    // A focused empty field keeps its placeholder after the caret, as a browser's does: a field
+    // that takes the keyboard as its dialog opens still says what it is for.
+    if edit.text.is_empty() {
         let color = rgb(palette().muted);
-        return div()
-            .flex()
-            .items_center()
-            .child(caret())
-            .child(div().text_color(color).child(placeholder));
+        return div().flex().items_center().child(caret()).child(
+            div()
+                .min_w_0()
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .text_ellipsis()
+                .text_color(color)
+                .child(placeholder),
+        );
     }
     let (before, selected, after, caret_first) = edit.view(whole);
     let text = |s: String| {
@@ -597,9 +649,10 @@ fn content_at(
         .when(focused && caret_first, |d| d.child(caret()))
         .when(!selected.is_empty(), |d| {
             d.child(
+                // The accent, as selected text has everywhere else: plainly visible on any field.
                 text(selected)
-                    .rounded(px(if crate::glass_ui::on() { 2. } else { 0. }))
-                    .bg(rgb(palette().selected)),
+                    .rounded(px(if crate::look::on() { 2. } else { 0. }))
+                    .bg(gpui::Hsla::from(rgb(palette().accent)).opacity(0.35)),
             )
         })
         .when(focused && !caret_first, |d| d.child(caret()))

@@ -19,7 +19,7 @@ pub(super) enum ModsCmd {
         /// Also what was made for other versions or runs only partly, each marked
         #[arg(long)]
         everything: bool,
-        /// Where to search (default: Sunrise's registry for `--kind mod`, Modrinth otherwise)
+        /// Where to search (default: Sunrise's registry for --kind mod, Modrinth otherwise)
         #[arg(long, value_enum)]
         source: Option<SourceArg>,
         /// The profile (default: the selected one)
@@ -28,7 +28,9 @@ pub(super) enum ModsCmd {
     },
     /// Install a pack or a Sunrise mod and what it needs into a profile, by its id or slug
     /// (checksums checked); a data pack goes into the world `--world` names. Installing and
-    /// updating Sunrise modpacks is temporarily unavailable
+    /// updating Sunrise modpacks is temporarily unavailable. Installing a registry project
+    /// also fetches the registry's install counter once, in the background; the request carries
+    /// nothing about the player
     Install {
         project: String,
         /// Install the project's data pack into this world of the profile (its name or folder)
@@ -133,10 +135,13 @@ pub(super) enum ModsCmd {
 
 #[derive(Clone, Copy, clap::ValueEnum)]
 pub(super) enum KindArg {
+    /// Mods from Sunrise's registry
     Mod,
+    /// Resource packs (Modrinth)
     Resource,
+    /// Modpacks: Modrinth's, or the registry's collections with --source sunrise
     Modpack,
-    /// Sunrise's own shader packs (Sunrise's registry only)
+    /// Shader packs in the Iris format (Modrinth), which Sunrise mostly reads
     Shader,
     /// Data packs (Modrinth): install one into a world with `mods install <pack> --world <name>`
     Datapack,
@@ -329,7 +334,8 @@ fn search(
     as_json: bool,
 ) -> Result<(), Error> {
     let Scope { game, .. } = scope;
-    // Modrinth's mods are Java mods, which Sunrise doesn't offer: a mod is the registry's.
+    // Modrinth's mods are Java mods, which Sunrise doesn't offer: a mod is the registry's. A
+    // modpack is Modrinth's unless --source picks the registry's collections.
     let source = source.unwrap_or(match kind {
         KindArg::Mod => SourceArg::Sunrise,
         _ => SourceArg::Modrinth,
@@ -342,7 +348,13 @@ fn search(
         KindArg::Datapack => Kind::DataPack,
     };
     if let SourceArg::Sunrise = source {
-        return search_registry(kind, text, as_json);
+        // The build the profile plays, for each mod's fit: its active one, else its pin.
+        let build = sunrise_launcher::managed_play::display_active(&scope.instance.home)
+            .ok()
+            .flatten()
+            .map(|active| active.base().to_owned())
+            .or_else(|| scope.instance.version.clone());
+        return search_registry(kind, text, build.as_deref(), as_json);
     }
     let query = Query {
         everything,
@@ -684,12 +696,24 @@ fn registry_project<'a>(
         .or_else(|| index.project_by_slug(&swapped))
 }
 
-fn search_registry(kind: Kind, text: Vec<String>, as_json: bool) -> Result<(), Error> {
-    if kind != Kind::Mod {
-        return Err(tr("Sunrise's registry lists only mods: use --kind mod.").into());
+fn search_registry(
+    kind: Kind,
+    text: Vec<String>,
+    build: Option<&str>,
+    as_json: bool,
+) -> Result<(), Error> {
+    if !matches!(kind, Kind::Mod | Kind::Modpack) {
+        return Err(tr(
+            "Sunrise's registry lists mods and modpacks: use --kind mod or --kind modpack.",
+        )
+        .into());
     }
     let catalog = sunrise::v2::index().map_err(|error| error.to_string())?;
     let text = text.join(" ").to_lowercase();
+    if kind == Kind::Modpack {
+        search_collections(&catalog.index.collections, &text, as_json);
+        return Ok(());
+    }
     let found: Vec<_> = catalog
         .index
         .projects
@@ -707,15 +731,22 @@ fn search_registry(kind: Kind, text: Vec<String>, as_json: bool) -> Result<(), E
                 .map(|p| {
                     serde_json::json!({
                         "id": p.id, "slug": p.slug, "title": p.name, "summary": p.summary,
-                        "authors": p.authors,
+                        "authors": p.authors, "downloads": p.downloads,
+                        "fits": build.and_then(|b| fit_of(p, b)),
                     })
                 })
                 .collect(),
         );
     } else {
         for p in found {
+            let fit = match build.map(|b| fit_of(p, b)) {
+                Some(Some(true)) => format!("  · {}", tr("Fits this build")),
+                Some(Some(false)) => format!("  · {}", tr("Not for this build")),
+                Some(None) => format!("  · {}", tr("Not checked for this build yet")),
+                None => String::new(),
+            };
             println!(
-                "{}  ({})  {}\n  {}",
+                "{}  ({})  {}{fit}\n  {}",
                 p.name,
                 p.slug,
                 p.authors.join(", "),
@@ -724,6 +755,56 @@ fn search_registry(kind: Kind, text: Vec<String>, as_json: bool) -> Result<(), E
         }
     }
     Ok(())
+}
+
+/// Whether a release of `p` fits `build`: true when one is listed as fitting it, false when every
+/// release is listed as not, None when it isn't checked yet.
+fn fit_of(p: &sunrise_launcher_smod::index_v2::Project, build: &str) -> Option<bool> {
+    use sunrise_launcher_smod::index_v2::FitVerdict;
+    let verdicts: Vec<FitVerdict> = p.releases.iter().map(|r| r.fit_verdict(build)).collect();
+    if verdicts.contains(&FitVerdict::Fits) {
+        Some(true)
+    } else if !verdicts.is_empty() && verdicts.iter().all(|v| *v == FitVerdict::DoesNotFit) {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+/// The registry's collections (its modpacks) whose name, id or summary holds `text`.
+fn search_collections(
+    collections: &[sunrise_launcher_smod::index_v2::Collection],
+    text: &str,
+    as_json: bool,
+) {
+    let found = collections.iter().filter(|c| {
+        [&c.name, &c.id, &c.summary]
+            .iter()
+            .any(|field| field.to_lowercase().contains(text))
+    });
+    if as_json {
+        json(
+            found
+                .map(|c| {
+                    serde_json::json!({
+                        "id": c.id, "title": c.name, "summary": c.summary,
+                        "publisher": c.publisher, "mods": c.members.len(), "downloads": c.downloads,
+                    })
+                })
+                .collect(),
+        );
+        return;
+    }
+    for c in found {
+        let mods = match c.members.len() {
+            1 => tr("1 mod").to_owned(),
+            n => trf("{count} mods", &[("count", &n.to_string())]),
+        };
+        println!(
+            "{}  ({})  {} · {mods}\n  {}",
+            c.name, c.id, c.publisher, c.summary
+        );
+    }
 }
 
 fn install_registry(
@@ -751,6 +832,7 @@ fn install_registry(
         sunrise::V2InstallOptions::default(),
         || sunrise_launcher::managed_play::headless_first(instance),
         sunrise::V2Hooks {
+            detail: None,
             install: sunrise::InstallHooks {
                 progress: &|step| {
                     if let sunrise::InstallProgress::Downloading(f) = step {
@@ -853,6 +935,7 @@ fn update_registry(
             sunrise::V2InstallOptions::default(),
             || sunrise_launcher::managed_play::headless_first(instance),
             sunrise::V2Hooks {
+                detail: None,
                 install: mutation_hooks(),
                 choose_provider: None,
                 confirm_publisher_change: None,

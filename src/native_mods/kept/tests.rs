@@ -89,6 +89,7 @@ fn work_with(root: &Path, mods: &[(&str, &[u8])]) -> (PathBuf, Built, Vec<Librar
         route: CheckRoute::PrebuiltApi,
         binary: work.join("package/runtime/bin/sunrise-client.exe"),
         libraries: paths,
+        packages: Vec::new(),
         mods: mods.iter().map(|(id, _)| (*id).to_owned()).collect(),
         records,
         internals: Default::default(),

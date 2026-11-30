@@ -632,6 +632,121 @@ pub fn rewrite(
     Ok(enabled)
 }
 
+/// Result of resolving which mods load given the player's saved `disabled` toggles (`mod.<id>:false`).
+///
+/// If an enabled mod requires a compatible built-in mod (directly or transitively on the target
+/// side), that built-in loads even when its saved toggle is off. The saved preference is never
+/// rewritten: when the last dependent is disabled, the built-in returns to the player's choice.
+/// Optional dependencies never turn anything on; missing or incompatible required dependencies
+/// are refused, naming who needs what.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct EffectiveMods {
+    /// Every mod id that will load on `installation_side` (enabled non-built-ins and active built-ins).
+    pub enabled: std::collections::BTreeSet<String>,
+    /// Built-in mod ids that are off by choice but turned on because at least one enabled mod
+    /// requires them. Each value is the sorted list of enabled mod ids that directly declare a
+    /// required dependency on that built-in.
+    pub required_builtins: BTreeMap<String, Vec<String>>,
+}
+
+/// Resolve the effective set of loaded mods for build planning, game startup, and the launcher.
+///
+/// `enabled_explicit` holds ids with an explicit `mod.<id>:true` line in `sunrise-mods.txt`, and
+/// `disabled` holds ids with `mod.<id>:false`. A manifest with `default_enabled = false` starts
+/// off when absent from both sets, turns on when in `enabled_explicit`, and is also turned on
+/// automatically when required (directly or transitively) by an enabled mod.
+pub fn resolve_effective_mods(
+    available: &[&crate::Manifest],
+    enabled_explicit: &std::collections::BTreeSet<String>,
+    disabled: &std::collections::BTreeSet<String>,
+    installation_side: Side,
+    overrides: &Overrides,
+) -> Result<EffectiveMods, Error> {
+    use std::collections::{BTreeSet, VecDeque};
+
+    let runs_on_side = |declared: Side| match declared {
+        Side::Both | Side::Server => true,
+        Side::Client => installation_side == Side::Client,
+    };
+    let dep_on_side = |dep_side: Side| {
+        installation_side == Side::Both || dep_side == Side::Both || dep_side == installation_side
+    };
+    let on_by_choice = |m: &crate::Manifest| {
+        !disabled.contains(&m.id) && (m.default_enabled || enabled_explicit.contains(&m.id))
+    };
+
+    let mut by_id: HashMap<&str, &crate::Manifest> = HashMap::with_capacity(available.len());
+    for manifest in available {
+        if by_id.insert(manifest.id.as_str(), *manifest).is_some() {
+            return Err(Error::Duplicate(manifest.id.clone()));
+        }
+    }
+
+    let mut enabled: BTreeSet<String> = BTreeSet::new();
+    let mut queue: VecDeque<&crate::Manifest> = VecDeque::new();
+    for manifest in available {
+        if runs_on_side(manifest.side) && on_by_choice(manifest) {
+            enabled.insert(manifest.id.clone());
+            queue.push_back(*manifest);
+        }
+    }
+
+    let mut required_builtins: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    while let Some(owner) = queue.pop_front() {
+        for (target_id, dep) in &owner.dependencies {
+            let details = dep.details();
+            if details.optional
+                || !dep_on_side(details.side)
+                || overrides.get(&owner.id, target_id).is_some()
+            {
+                continue;
+            }
+            let note = diagnostic_note(details.reason.as_deref(), details.url.as_deref());
+            let missing = || Error::Missing {
+                owner: owner.id.clone(),
+                target: target_id.clone(),
+                note: note.clone(),
+            };
+            let target = by_id.get(target_id.as_str()).copied().ok_or_else(missing)?;
+            let target_off_by_choice = !on_by_choice(target);
+            if !runs_on_side(target.side) || (target_off_by_choice && !target.builtin) {
+                return Err(missing());
+            }
+            let version = parse_version(&target.version).map_err(|error| Error::Manifest {
+                owner: owner.id.clone(),
+                target: target_id.clone(),
+                reason: format!("invalid installed version {:?}: {error}", target.version),
+            })?;
+            if !details.version.matches(&version) {
+                return Err(Error::Version {
+                    owner: owner.id.clone(),
+                    target: target_id.clone(),
+                    version: target.version.clone(),
+                    requirement: details.version.to_string(),
+                    note,
+                });
+            }
+            if target.builtin && target_off_by_choice {
+                required_builtins
+                    .entry(target_id.clone())
+                    .or_default()
+                    .insert(owner.id.clone());
+            }
+            if enabled.insert(target.id.clone()) {
+                queue.push_back(target);
+            }
+        }
+    }
+
+    Ok(EffectiveMods {
+        enabled,
+        required_builtins: required_builtins
+            .into_iter()
+            .map(|(k, v)| (k, v.into_iter().collect()))
+            .collect(),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     /// A short version with a pre-release or build part is padded before it, not after it.
@@ -1189,5 +1304,61 @@ mod tests {
             resolve(&[item("user", "1.0.0", &required), base]),
             Err(Error::NoApi { .. })
         ));
+    }
+
+    #[test]
+    fn resolve_effective_mods_enables_required_builtins_transitively_and_respects_toggles() {
+        use std::collections::BTreeSet;
+        let builtin_a = crate::Manifest::parse(
+            "id='sunrise_a'\nname='Sunrise A'\nversion='1.0.0'\nbuiltin=true\ndefault_enabled=true\n\
+             [dependencies]\nsunrise_b='^1'\n",
+        )
+        .unwrap();
+        let builtin_b = crate::Manifest::parse(
+            "id='sunrise_b'\nname='Sunrise B'\nversion='1.0.0'\nbuiltin=true\ndefault_enabled=false\n",
+        )
+        .unwrap();
+        let dependent = crate::Manifest::parse(
+            "id='my_mod'\nname='My Mod'\nversion='1.0.0'\napi='0.2'\ncapabilities=['registries']\n\
+             [dependencies]\nsunrise_a='^1'\n",
+        )
+        .unwrap();
+        let available = [&builtin_a, &builtin_b, &dependent];
+        let explicit = BTreeSet::new();
+        let mut disabled = BTreeSet::new();
+        disabled.insert("sunrise_a".to_owned());
+
+        let resolved = resolve_effective_mods(
+            &available,
+            &explicit,
+            &disabled,
+            Side::Client,
+            &Overrides::default(),
+        )
+        .unwrap();
+        assert!(resolved.enabled.contains("my_mod"));
+        assert!(resolved.enabled.contains("sunrise_a"));
+        assert!(resolved.enabled.contains("sunrise_b"));
+        assert_eq!(
+            resolved.required_builtins.get("sunrise_a"),
+            Some(&vec!["my_mod".to_owned()])
+        );
+        assert_eq!(
+            resolved.required_builtins.get("sunrise_b"),
+            Some(&vec!["sunrise_a".to_owned()])
+        );
+
+        // Once the dependent is turned off, both built-ins return to their saved/default state.
+        disabled.insert("my_mod".to_owned());
+        let resolved = resolve_effective_mods(
+            &available,
+            &explicit,
+            &disabled,
+            Side::Client,
+            &Overrides::default(),
+        )
+        .unwrap();
+        assert!(resolved.enabled.is_empty());
+        assert!(resolved.required_builtins.is_empty());
     }
 }

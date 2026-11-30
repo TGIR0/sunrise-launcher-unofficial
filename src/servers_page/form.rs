@@ -2,6 +2,7 @@
 //! edits, and the player heads.
 
 use super::*;
+use crate::widgets::field::field_box;
 
 impl Launcher {
     pub(crate) fn focus_handle(&mut self, f: Field, cx: &mut Context<Self>) -> FocusHandle {
@@ -21,21 +22,18 @@ impl Launcher {
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let t = self.theme;
-        let handle = self.focus_handle(f, cx);
         let focused = self.servers.focused == Some(f);
-        let selected = focused && self.servers.selected == Some(f);
         let invalid = self.servers.invalid.is_some_and(|(g, _)| g == f);
-        self.servers.text(f).show(((width - 24.) / 7.5) as usize);
         // Home's Add server line is in the glass look already; the other fields follow with
         // their pages.
         // The dark appearance draws every field in the glass look.
-        let profile_field = matches!(f, Field::InstanceName | Field::InstanceGroup);
+        let profile_field = matches!(
+            f,
+            Field::InstanceName | Field::InstanceGroup | Field::ImportSearch
+        );
         let glass = t.glass;
         let base = if profile_field {
-            crate::frame::input(focused)
-                .when(invalid, |d| {
-                    d.border_color(gpui::rgb(crate::paint::palette().danger))
-                })
+            crate::widgets::field::field_box(focused, invalid)
                 .h(px(crate::tokens::FIELD))
                 .px(px(12.))
                 .text_size(px(crate::tokens::BODY))
@@ -43,7 +41,7 @@ impl Launcher {
         } else if glass {
             // The mods filter and the log search sit by buttons: the mockup's small `FIELD`, as
             // tall as they are.
-            crate::glass_ui::field(focused, invalid)
+            crate::widgets::field::field_box(focused, invalid)
                 .when(
                     matches!(
                         f,
@@ -56,7 +54,7 @@ impl Launcher {
                     |d| {
                         d.h(px(36.))
                             .px(px(12.))
-                            .rounded(px(crate::glass_ui::rad(radius::CONTROL)))
+                            .rounded(px(crate::look::rad(radius::CONTROL)))
                     },
                 )
                 // The server creation dialog's are the large `FIELD_LG`: 48 px, 15 px text, white
@@ -64,13 +62,13 @@ impl Launcher {
                 .when(!invalid && matches!(f, Field::Name | Field::Seed), |d| {
                     d.h(px(48.))
                         .text_size(px(15.))
-                        .bg(crate::glass_ui::white(if focused { 0.1 } else { 0.06 }))
+                        .bg(crate::look::white(if focused { 0.1 } else { 0.06 }))
                 })
                 // The accent's hex: `h-9 w-[96px] rounded-[10px] px-3 text-[13px] font-medium`.
                 .when(f == Field::AccentHex, |d| {
                     d.h(px(36.))
                         .px(px(12.))
-                        .rounded(px(crate::glass_ui::rad(radius::CONTROL)))
+                        .rounded(px(crate::look::rad(radius::CONTROL)))
                         .text_size(px(13.))
                         .font_weight(FontWeight::MEDIUM)
                 })
@@ -88,24 +86,29 @@ impl Launcher {
                         .text_size(px(13.))
                 })
         } else {
-            div()
-                .flex()
-                .items_center()
-                .h(px(theme::FIELD))
-                .px(px(12.))
-                .overflow_hidden()
-                .rounded(px(theme::RADIUS))
-                .border_1()
-                .border_color(if invalid {
-                    t.danger
-                } else if focused {
-                    t.accent
-                } else {
-                    t.rule
-                })
-                .bg(t.surface)
-                .text_size(px(theme::UI.px))
+            field_box(focused, invalid)
         };
+        self.field_on(f, placeholder, width, base, cx)
+    }
+
+    /// `f`'s text field drawn in `base` (its frame): focus, typing, clicks and keys.
+    pub(super) fn field_on(
+        &mut self,
+        f: Field,
+        placeholder: &'static str,
+        width: f32,
+        base: Div,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let t = self.theme;
+        let handle = self.focus_handle(f, cx);
+        let focused = self.servers.focused == Some(f);
+        let selected = focused && self.servers.selected == Some(f);
+        self.servers.text(f).show(((width - 24.) / 7.5) as usize);
+        let profile_field = matches!(
+            f,
+            Field::InstanceName | Field::InstanceGroup | Field::ImportSearch
+        );
         let line_theme = if profile_field {
             crate::mods::field_theme(t)
         } else {
@@ -150,10 +153,18 @@ impl Launcher {
                         this.save_instance(cx)
                     }
                     Key::Enter => this.field_enter(f),
+                    // The hosted server's message and port save as they are typed, as every
+                    // other setting does.
+                    Key::Edited if matches!(f, Field::Motd | Field::Port) => this.save_as_typed(f),
+                    Key::Escape if f == Field::NewGroup => this.close_new_group(),
                     Key::Escape => {
                         this.servers.confirm_delete = false;
-                        if this.servers.create.is_some() && !this.servers.creating {
+                        if this.servers.create.is_some() {
                             this.servers.create = None;
+                            this.servers.problem = None;
+                        }
+                        if this.ui.sheet == Some(crate::sheets::Sheet::LaunchOptions) {
+                            this.close_sheet();
                         }
                         this.instance_escape();
                         window.blur(cx);
@@ -194,12 +205,31 @@ impl Launcher {
             Field::Port => self.save_port(),
             Field::Token => self.save_token(),
             Field::Email => self.invite_friend(),
-            Field::InstanceName | Field::InstanceGroup | Field::DeleteServer | Field::AccentHex => {
-            }
+            Field::NewGroup => self.commit_new_group(),
+            Field::InstanceName
+            | Field::InstanceGroup
+            | Field::ImportSearch
+            | Field::DeleteServer
+            | Field::AccentHex => {}
             Field::PreLaunch | Field::Wrapper | Field::LaunchEnv | Field::PostExit => {
                 self.save_launch()
             }
-            Field::ServerName | Field::ServerAddress => self.add_server(),
+        }
+    }
+
+    /// The message or the port was edited: a value the server can take is saved at once. An
+    /// empty message waits for the next key, and a port that isn't one says so under the field
+    /// and isn't saved.
+    fn save_as_typed(&mut self, f: Field) {
+        match f {
+            Field::Motd => {
+                let motd = self.servers.value(Field::Motd).trim().to_string();
+                if !motd.is_empty() {
+                    self.set_setting("server.motd", motd);
+                }
+            }
+            Field::Port => self.save_port(),
+            _ => {}
         }
     }
 
@@ -249,7 +279,7 @@ impl Launcher {
             .flex_col()
             .size(px(size))
             .rounded(px(if self.theme.glass {
-                crate::glass_ui::rad(size / 4.).min(size / 2.)
+                crate::look::rad(size / 4.).min(size / 2.)
             } else {
                 3.
             }))

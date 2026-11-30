@@ -42,7 +42,7 @@ pub(super) const PLAYER_FILES: &[&str] = &[crate::paths::OPTIONS, "sunrise-playe
 
 /// Creates an instance named `name`: empty but for the player's options and offline name, or a
 /// copy of `from`'s game folder (its worlds, options and packs). Nothing of `from` changes.
-pub fn create(name: &str, from: Option<&str>) -> Result<Instance, String> {
+pub fn create(name: &str, from: Option<&str>) -> Result<Instance, ProfileError> {
     crate::launcher_log::hide_profile_name(name);
     let from = from.map(find).transpose()?;
     let created = create_whole_in(
@@ -57,16 +57,35 @@ pub fn create(name: &str, from: Option<&str>) -> Result<Instance, String> {
     Ok(created)
 }
 
+/// [`create`] copying `from` (a name or id) with only the parts `options` keep.
+pub fn create_copying(
+    name: &str,
+    from: &str,
+    options: CopyOptions,
+) -> Result<Instance, ProfileError> {
+    let from = find(from)?;
+    create_with_publish(
+        &backend::game_home(),
+        &backend::data_dir(),
+        name,
+        Some(CopyFrom::Selected(&from, options)),
+        None,
+        |_| {},
+        |_| {},
+    )
+}
+
 /// The directory and build the creation picker told the player it would duplicate.
 #[derive(Clone)]
 pub struct CopyPreview {
     instance: Instance,
     base: Option<String>,
+    options: CopyOptions,
 }
 
 impl CopyPreview {
     /// Read only; the worker rechecks both the directory and this build under admission.
-    pub fn read(instance: &Instance) -> Result<Self, String> {
+    pub fn read(instance: &Instance) -> Result<Self, ProfileError> {
         let refs = crate::profile_txn::references(&instance.home)?;
         let base = refs
             .pointer
@@ -80,25 +99,47 @@ impl CopyPreview {
         Ok(Self {
             instance: instance.clone(),
             base,
+            options: CopyOptions::everything(),
         })
+    }
+
+    /// What the copy brings along: everything, play time too, until [`Self::set_options`].
+    pub fn options(&self) -> CopyOptions {
+        self.options
+    }
+
+    pub fn set_options(&mut self, options: CopyOptions) {
+        self.options = options;
     }
 
     pub fn base(&self) -> Option<&str> {
         self.base.as_deref()
     }
+
+    /// The profile it would copy.
+    pub fn source(&self) -> &Instance {
+        &self.instance
+    }
 }
 
 #[derive(Clone, Copy)]
 pub(super) enum CopyFrom<'a> {
-    Selected(&'a Instance),
+    Selected(&'a Instance, CopyOptions),
     Preview(&'a CopyPreview),
 }
 
 impl<'a> CopyFrom<'a> {
     fn instance(self) -> &'a Instance {
         match self {
-            Self::Selected(selected) => selected,
+            Self::Selected(selected, _) => selected,
             Self::Preview(preview) => &preview.instance,
+        }
+    }
+
+    fn options(self) -> CopyOptions {
+        match self {
+            Self::Selected(_, options) => options,
+            Self::Preview(preview) => preview.options,
         }
     }
 }
@@ -112,7 +153,7 @@ pub fn create_with(
     from: Option<&CopyPreview>,
     picture: Option<Option<&[u8]>>,
     choose: impl FnOnce(&mut Meta),
-) -> Result<Instance, String> {
+) -> Result<Instance, ProfileError> {
     crate::launcher_log::hide_profile_name(name);
     if let Some(from) = from {
         register_profile(&from.instance);
@@ -145,12 +186,12 @@ pub(super) fn create_whole_in(
     from: Option<&Instance>,
     picture: Option<Option<&[u8]>>,
     choose: impl FnOnce(&mut Meta),
-) -> Result<Instance, String> {
+) -> Result<Instance, ProfileError> {
     create_with_publish(
         game_home,
         data,
         name,
-        from.map(CopyFrom::Selected),
+        from.map(|from| CopyFrom::Selected(from, CopyOptions::default())),
         picture,
         choose,
         |_| {},
@@ -165,37 +206,152 @@ pub(super) fn create_with_publish(
     picture: Option<Option<&[u8]>>,
     choose: impl FnOnce(&mut Meta),
     after_visible: impl FnOnce(&Path),
-) -> Result<Instance, String> {
+) -> Result<Instance, ProfileError> {
+    let creation = Creation {
+        name,
+        copy,
+        picture,
+    };
+    create_staged(game_home, data, creation, choose, after_visible, |_| Ok(()))
+}
+
+/// What a new profile is made from: its name, the profile it copies, if any, and its picture
+/// (None keeps what a copy brought, `Some(None)` leaves it without one).
+pub(super) struct Creation<'a> {
+    pub(super) name: &'a str,
+    pub(super) copy: Option<CopyFrom<'a>>,
+    pub(super) picture: Option<Option<&'a [u8]>>,
+}
+
+/// Where a new profile is put together and where it is published: the canonical game root, the
+/// folder of own profiles in it, the profile's folder name there and its game folder in staging.
+struct Staged {
+    root: PathBuf,
+    own: PathBuf,
+    slug: String,
+    contents: PathBuf,
+}
+
+/// [`create_with_publish`] with `fill`, which adds to an empty profile's game folder while it is
+/// still being put together (`import`'s files). An error from it, a stop included, leaves
+/// nothing behind: the folder is only published once it is whole.
+pub(super) fn create_staged(
+    game_home: &Path,
+    data: &Path,
+    creation: Creation<'_>,
+    choose: impl FnOnce(&mut Meta),
+    after_visible: impl FnOnce(&Path),
+    fill: impl FnOnce(&Path) -> Result<(), ProfileError>,
+) -> Result<Instance, ProfileError> {
+    let Creation {
+        name,
+        copy,
+        picture,
+    } = creation;
     let name = name.trim();
+    let from = copy.map(CopyFrom::instance);
+    let options = copy.map(CopyFrom::options).unwrap_or_default();
+    refuse_to_make(name, from)?;
+    let create_error = could_not_make(name);
+    fs::create_dir_all(game_home).map_err(&create_error)?;
+    let root = game_home.canonicalize().map_err(&create_error)?;
+    let own = creation_parent(&root, OWN).map_err(&create_error)?;
+    let staging = creation_parent(&root, STAGING).map_err(&create_error)?;
+    refuse_taken_name(game_home, data, name)?;
+    let slug = free_slug(&own, name);
+    // Each attempt owns one private directory. Move its child, not the temp directory's
+    // own path, so dropping the guard can never clean up a reused path after publication.
+    Store::read(data)?;
+    let stage = tempfile::tempdir_in(&staging).map_err(&create_error)?;
+    let staged = Staged {
+        root,
+        own,
+        slug,
+        contents: stage.path().join("home"),
+    };
+    // Held open until the copy is published: an open profile is not deleted from under it.
+    let source = from
+        .map(|from| ManagedProfile::open_instance(game_home, data, from).map_err(String::from))
+        .transpose()?;
+    let (active, kept_build) = match &source {
+        Some(source) => copy_source(source, copy, &options, &staged.contents, &create_error)?,
+        None => {
+            start_empty(game_home, &staged.contents, &create_error)?;
+            fill(&staged.contents)?;
+            (None, None)
+        }
+    };
+    place_picture(&staged.contents, picture, &create_error)?;
+    let mut choices = Meta::default();
+    choices.name = (name != staged.slug).then(|| name.to_string());
+    choices.icon = from.and_then(|f| f.icon.clone());
+    choices.group = from.and_then(|f| f.group.clone());
+    choices.channel = Some(Channel::Stable);
+    choose(&mut choices);
+    if let Some(active) = &active {
+        choices.version = Some(active.base().to_owned());
+    } else if let Some(base) = kept_build {
+        choices.version = Some(base);
+    }
+    if options.play_time {
+        if let Some(from) = from {
+            keep_play_time(&mut choices, from);
+        }
+    }
+    publish_staged(
+        game_home,
+        data,
+        name,
+        &staged,
+        choices,
+        active.as_ref(),
+        after_visible,
+    )
+}
+
+/// Refuses a profile with no name, or a second copy of a pack's profile (it plays its pack's
+/// mods, which only an import of the pack brings).
+fn refuse_to_make(name: &str, from: Option<&Instance>) -> Result<(), ProfileError> {
     if name.is_empty() {
         return Err(crate::i18n::tr("A profile needs a name.").into());
     }
-    let from = copy.map(CopyFrom::instance);
     if let Some(from) = from.filter(|f| f.kind == Kind::Pack) {
         return Err(crate::i18n::trf(
             "{name} plays its pack's mods: import the pack again for a second copy.",
             &[("name", &from.name)],
-        ));
+        )
+        .into());
     }
-    let create_error = |e: std::io::Error| {
+    Ok(())
+}
+
+/// What a failed file operation while making the profile `name` says.
+fn could_not_make(name: &str) -> impl Fn(std::io::Error) -> ProfileError + '_ {
+    move |e: std::io::Error| {
         crate::i18n::trf(
             "Could not make profile {name}: {error}",
             &[("name", name), ("error", &e.to_string())],
         )
-    };
-    fs::create_dir_all(game_home).map_err(create_error)?;
-    let root = game_home.canonicalize().map_err(create_error)?;
-    let own = creation_parent(&root, OWN).map_err(create_error)?;
-    let staging = creation_parent(&root, STAGING).map_err(create_error)?;
+        .into()
+    }
+}
+
+/// Refuses `name` while another profile is called that, in any case.
+fn refuse_taken_name(game_home: &Path, data: &Path, name: &str) -> Result<(), ProfileError> {
     if list_in(game_home, data)
         .iter()
         .any(|i| i.name.eq_ignore_ascii_case(name))
     {
-        return Err(name_taken(name));
+        return Err(name_taken(name).into());
     }
+    Ok(())
+}
+
+/// The first folder name in `own` nothing has: `name`'s slug, then the slug with `-2`, `-3`...
+fn free_slug(own: &Path, name: &str) -> String {
     let base = slug(name);
     let taken = |s: &str| s == DEFAULT || own.join(s).symlink_metadata().is_ok();
-    let slug = (1..)
+    (1..)
         .map(|n| {
             if n == 1 {
                 base.clone()
@@ -204,84 +360,120 @@ pub(super) fn create_with_publish(
             }
         })
         .find(|s| !taken(s))
-        .unwrap();
-    let dir = own.join(&slug);
-    // Each attempt owns one private directory. Move its child, not the temp directory's
-    // own path, so dropping the guard can never clean up a reused path after publication.
-    Store::read(data)?;
-    let stage = tempfile::tempdir_in(&staging).map_err(create_error)?;
-    let contents = stage.path().join("home");
-    let source = from
-        .map(|from| ManagedProfile::open_instance(game_home, data, from).map_err(String::from))
-        .transpose()?;
-    let active = if let Some(source) = &source {
-        let _inputs = source.lock_inputs()?;
-        let active = source.active()?;
-        if let Some(CopyFrom::Preview(preview)) = copy {
-            if active.as_ref().map(crate::managed_play::Active::base) != preview.base() {
-                return Err(lifecycle::changed());
-            }
+        .expect("the numbered names never run out before a free one")
+}
+
+/// Copies `source`'s game folder into `contents`, leaving out what `options` don't keep. Gives
+/// the build the copy is staged with (its mods came along) or, without them, the build it keeps
+/// as its version and prepares on its first play.
+fn copy_source(
+    source: &ManagedProfile,
+    copy: Option<CopyFrom<'_>>,
+    options: &CopyOptions,
+    contents: &Path,
+    create_error: &impl Fn(std::io::Error) -> ProfileError,
+) -> Result<(Option<crate::managed_play::Active>, Option<String>), ProfileError> {
+    let _inputs = source.lock_inputs()?;
+    let active = source.active()?;
+    if let Some(CopyFrom::Preview(preview)) = copy {
+        if active.as_ref().map(crate::managed_play::Active::base) != preview.base() {
+            return Err(lifecycle::changed().into());
         }
-        let worlds = crate::worlds::SavedWorlds::claim(&source.home().join("saves"))?;
-        copy_home(source.home(), &contents, &worlds).map_err(create_error)?;
-        active
-            .map(|active| source.stage_copy(active, &contents))
-            .transpose()?
-    } else {
-        fs::create_dir(&contents).map_err(create_error)?;
-        for f in PLAYER_FILES {
-            let source = game_home.join(f);
-            if source.is_file() {
-                fs::copy(source, contents.join(f)).map_err(create_error)?;
-            }
+    }
+    let worlds = crate::worlds::SavedWorlds::claim(&source.home().join("saves"))?;
+    copy_home_with(source.home(), contents, &worlds, options).map_err(create_error)?;
+    // Without the mods the copy doesn't match the build's record of them, so it starts
+    // without one (the pinned build below still follows) and prepares on its first play.
+    Ok(match active {
+        Some(active) if options.mods => (Some(source.stage_copy(active, contents)?), None),
+        other => (None, other.as_ref().map(|a| a.base().to_owned())),
+    })
+}
+
+/// Starts an empty profile's game folder with the player's own files ([`PLAYER_FILES`]).
+fn start_empty(
+    game_home: &Path,
+    contents: &Path,
+    create_error: &impl Fn(std::io::Error) -> ProfileError,
+) -> Result<(), ProfileError> {
+    fs::create_dir(contents).map_err(create_error)?;
+    for f in PLAYER_FILES {
+        let source = game_home.join(f);
+        if source.is_file() {
+            fs::copy(source, contents.join(f)).map_err(create_error)?;
         }
-        None
-    };
+    }
+    Ok(())
+}
+
+/// Writes or removes the staged profile's picture as [`Creation::picture`] asks.
+fn place_picture(
+    contents: &Path,
+    picture: Option<Option<&[u8]>>,
+    create_error: &impl Fn(std::io::Error) -> ProfileError,
+) -> Result<(), ProfileError> {
     let icon = contents.join(PICTURE);
     match picture {
         Some(Some(png)) => fs::write(icon, png).map_err(create_error)?,
         Some(None) if icon.is_file() => fs::remove_file(icon).map_err(create_error)?,
         _ => {}
     }
-    let mut choices = Meta::default();
-    choices.name = (name != slug).then(|| name.to_string());
-    choices.icon = from.and_then(|f| f.icon.clone());
-    choices.group = from.and_then(|f| f.group.clone());
-    choices.channel = Some(Channel::Stable);
-    choose(&mut choices);
-    if let Some(active) = &active {
-        choices.version = Some(active.base().to_owned());
-    }
+    Ok(())
+}
+
+/// Gives a copy `from`'s play time and when it was last played.
+fn keep_play_time(choices: &mut Meta, from: &Instance) {
+    choices.played_secs = from.played.as_secs();
+    choices.last_played = from
+        .last_played
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_secs());
+}
+/// Publishes the whole staged profile under its name gate: its initial choices are written
+/// beside its files first, so they can be recovered once it is visible even if the launcher
+/// exits, then the folder moves into place and `instances.json` takes the choices.
+fn publish_staged(
+    game_home: &Path,
+    data: &Path,
+    name: &str,
+    staged: &Staged,
+    choices: Meta,
+    active: Option<&crate::managed_play::Active>,
+    after_visible: impl FnOnce(&Path),
+) -> Result<Instance, ProfileError> {
+    let create_error = could_not_make(name);
+    let Staged {
+        root,
+        own,
+        slug,
+        contents,
+    } = staged;
     let bytes = serde_json::to_vec(&choices).map_err(|e| e.to_string())?;
-    fs::write(contents.join(INITIAL), bytes).map_err(create_error)?;
-    durable::flush_tree(&contents).map_err(create_error)?;
-    let _name = NameGate::open(&lifecycle::gate_path(&root, OWN, slug.as_ref())?)?;
-    if list_in(game_home, data)
-        .iter()
-        .any(|i| i.name.eq_ignore_ascii_case(name))
-    {
-        return Err(name_taken(name));
-    }
+    fs::write(contents.join(INITIAL), bytes).map_err(&create_error)?;
+    durable::flush_tree(contents).map_err(&create_error)?;
+    let _name = NameGate::open(&lifecycle::gate_path(root, OWN, slug.as_ref())?)?;
+    refuse_taken_name(game_home, data, name)?;
+    let dir = own.join(slug);
     match fs::symlink_metadata(&dir) {
-        Ok(_) => return Err(name_taken(name)),
+        Ok(_) => return Err(name_taken(name).into()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
         Err(e) => return Err(create_error(e)),
     }
     {
-        let _references = ReferencePublication::begin_at(data, game_home, &root)?;
-        if let Some(active) = &active {
+        let _references = ReferencePublication::begin_at(data, game_home, root)?;
+        if let Some(active) = active {
             active.verify_artifacts()?;
         }
-        crate::run_leases::publish_at(&own, data).map_err(crate::native_mods::cache_error)?;
-        crate::run_leases::publish_at(&contents, data).map_err(crate::native_mods::cache_error)?;
-        creation_parent(&root, OWN).map_err(create_error)?;
-        Store::locked(data, |store| {
+        crate::run_leases::publish_at(own, data).map_err(crate::native_mods::cache_error)?;
+        crate::run_leases::publish_at(contents, data).map_err(crate::native_mods::cache_error)?;
+        creation_parent(root, OWN).map_err(&create_error)?;
+        Store::locked(data, |store| -> Result<(), ProfileError> {
             // Clear the old incarnation's row before the new folder can be observed, and
             // don't let another metadata writer fill that slot before publication.
-            if store.instances.remove(&slug).is_some() {
+            if store.instances.remove(slug).is_some() {
                 store.save(data)?;
             }
-            durable::move_new_directory(&contents, &dir).map_err(create_error)?;
+            durable::move_new_directory(contents, &dir).map_err(&create_error)?;
             after_visible(&dir);
             store.instances.insert(slug.clone(), choices);
             match store.save(data) {
@@ -296,7 +488,7 @@ pub(super) fn create_with_publish(
             Ok(())
         })?;
     }
-    find_in(&list_in(game_home, data), &slug)
+    find_in(&list_in(game_home, data), slug).map_err(ProfileError::from)
 }
 
 /// A real child directory of the canonical game root, not a symlink or a junction.
@@ -356,11 +548,23 @@ pub(crate) fn publish_new_folder(from: &Path, to: &Path) -> std::io::Result<()> 
     }
 }
 
+#[cfg(test)]
 pub(super) fn copy_home(
     from: &Path,
     to: &Path,
     worlds: &crate::worlds::SavedWorlds,
 ) -> std::io::Result<()> {
+    copy_home_with(from, to, worlds, &CopyOptions::default())
+}
+
+/// [`copy_home`], leaving out what `options` don't keep.
+pub(super) fn copy_home_with(
+    from: &Path,
+    to: &Path,
+    worlds: &crate::worlds::SavedWorlds,
+    options: &CopyOptions,
+) -> std::io::Result<()> {
+    let skipped = options.skipped();
     let saves = from.join("saves");
     let mut pending = vec![(from.to_owned(), to.to_owned())];
     while let Some((source, target)) = pending.pop() {
@@ -371,7 +575,8 @@ pub(super) fn copy_home(
         for entry in fs::read_dir(&source)? {
             let entry = entry?;
             let name = entry.file_name();
-            if (source == from && NOT_COPIED.iter().any(|n| name == *n))
+            if (source == from
+                && (NOT_COPIED.iter().any(|n| name == *n) || skipped.iter().any(|n| name == *n)))
                 || (source.parent() == Some(&saves) && name == crate::worlds::LOCK)
             {
                 continue;
@@ -392,6 +597,9 @@ pub(super) fn copy_home(
     }
     // Preserve chosen-versions.json pins while keeping caches inside mod-browser/ out of copies.
     let chosen_dir = from.join("mod-browser");
+    if !options.mods {
+        return worlds.verify_all();
+    }
     if let Ok(dir_meta) = chosen_dir.symlink_metadata() {
         if dir_meta.is_dir() && !crate::native_cache::linked(&dir_meta) {
             let chosen = chosen_dir.join("chosen-versions.json");

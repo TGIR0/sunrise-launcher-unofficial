@@ -48,7 +48,7 @@ pub fn read_native(path: &Path) -> Result<AdjacentManifest, ReadError> {
         path: path.to_owned(),
         reason,
     })?;
-    if !package.is_native() {
+    if !package.is_code() {
         return Err(ReadError::NotNative {
             path: path.to_owned(),
             id: package.manifest.id,

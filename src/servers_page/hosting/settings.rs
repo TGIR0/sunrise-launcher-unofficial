@@ -28,23 +28,8 @@ impl Launcher {
         } else {
             "Used from the next start."
         });
-        let saved = |this: &mut Self,
-                     f: Field,
-                     placeholder: &'static str,
-                     width: f32,
-                     cx: &mut Context<Self>| {
-            div()
-                .child(this.host_field(f, placeholder, width, cx))
-                .child(this.host_button(
-                    SharedString::from(format!("host-save-{f:?}")),
-                    tr("Save"),
-                    true,
-                    cx,
-                    move |this, _| this.field_enter(f),
-                ))
-        };
-        let motd = saved(self, Field::Motd, tr("A Minecraft Server"), 260., cx);
-        let port = saved(self, Field::Port, "25565", 100., cx);
+        let motd = div().child(self.host_field(Field::Motd, tr("A Minecraft Server"), 260., cx));
+        let port = div().child(self.host_field(Field::Port, "25565", 100., cx));
         let port_error = self
             .servers
             .invalid
@@ -208,56 +193,31 @@ impl Launcher {
             None
         };
         let about = tr("Remove this server from Sunrise and move its worlds, settings and backups to the trash.");
-        if !self.servers.confirm_delete {
-            let delete = danger(self.host_button(
-                "host-delete",
-                tr("Delete server…"),
-                ready,
-                cx,
-                |this, cx| {
-                    this.servers.confirm_delete = true;
-                    this.servers.text(Field::DeleteServer).set(String::new());
-                    let _ = this.focus_handle(Field::DeleteServer, cx);
-                    this.servers.focus_soon = Some(Field::DeleteServer);
-                },
-            ));
-            return row(
-                tr("Delete server"),
-                match wait {
-                    Some(why) => format!("{about} {}", tr(why)),
-                    None => about.to_string(),
-                },
-                div().child(delete),
-            );
-        }
-        let matches = self.servers.value(Field::DeleteServer) == name && !name.is_empty();
-        let field = self.host_field(Field::DeleteServer, tr("Server name"), 220., cx);
-        let confirm = danger(self.host_button(
-            "host-delete-yes",
-            tr("Move to trash"),
-            ready && matches,
+        // The same question as the card menu's Delete…: it goes to the trash, so Move to trash
+        // in a dialog is all it takes.
+        let dir = self.servers.open.clone();
+        let delete = self.host_action(
+            crate::widgets::button::Style::Danger,
+            "host-delete",
+            tr("Delete server…"),
+            ready,
             cx,
-            |this, _| {
-                if let Some(dir) = this.servers.open.clone() {
-                    this.servers.busy = Some(crate::i18n::tr_key("Moving server to trash").into());
-                    let tx = this.servers.tx.clone();
-                    std::thread::spawn(move || {
-                        let result = servers::delete(&dir);
-                        let _ = tx.send(Event::Deleted { dir, result });
+            move |this, _| {
+                if let Some(dir) = dir.clone() {
+                    this.servers.dialog = Some(crate::servers_page::state::HostDialog::Delete {
+                        dir,
+                        name: name.clone(),
                     });
                 }
             },
-        ));
-        let cancel = self.host_button("host-delete-no", tr("Keep it"), true, cx, |this, _| {
-            this.servers.confirm_delete = false;
-        });
+        );
         row(
             tr("Delete server"),
-            trf(
-                "{about} Type {name} to confirm.",
-                &[("about", about), ("name", &name)],
-            ),
-            div().child(field).child(cancel).child(confirm),
+            match wait {
+                Some(why) => format!("{about} {}", tr(why)),
+                None => about.to_string(),
+            },
+            div().child(delete),
         )
     }
 }

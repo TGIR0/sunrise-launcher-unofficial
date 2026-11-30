@@ -7,6 +7,8 @@ use super::*;
 pub(super) enum Menu {
     Category,
     Sort,
+    /// The "Adding to" profile picker.
+    Profile,
 }
 
 #[derive(PartialEq, Eq)]
@@ -124,14 +126,18 @@ pub(crate) struct ModsState {
     /// The worlds' data packs and the world picker (`data_packs`).
     pub(super) data: data_packs::DataState,
     pub(super) selection: BTreeSet<String>,
+    /// The shelf's ticked packs, by file.
+    pub(super) pack_selection: super::selection::Selection,
+    /// A bulk change was started from Home, where no notice shows: say its result as a toast.
+    pub(super) bulk_toast: bool,
     /// The last clicked archive path, resolved in the current list for Shift-click.
     pub(super) anchor: Option<String>,
     pub(super) snapshot: Option<Snapshot>,
     pub(super) home_mod_labels: Option<HomeModLabels>,
     /// The mods folder's fingerprint, kept between frames (`native_status::Fingerprints`).
     pub(super) fingerprints: native_status::Fingerprints,
-    /// What the last frame of Installed drew, for the benchmark (`installed_bench_target`).
-    pub(super) drawn: Option<InstalledDrawn>,
+    /// "Check for updates" on Home's Mods tab, and the sheet of what it found.
+    pub(crate) update_check: super::updates::Check,
     pub(super) open: Option<Open>,
     pub(super) page_request: u64,
     pub(super) nightly: nightly::State,
@@ -152,13 +158,6 @@ pub(crate) struct ModsState {
     pub(crate) build: Option<build_run::Run>,
     /// Build was pressed and the build has not started yet.
     pub(crate) build_wanted: bool,
-    /// Whether a mod page's Details (who made it, how it is checked) is open.
-    /// Discover or Installed, as the player last chose on Mods and on Packs this session.
-    pub(super) last_mods: Option<Page>,
-    pub(super) last_packs: Option<Page>,
-    /// The row another page opened Installed at, and whether it was scrolled to yet.
-    pub(super) reveal: Option<search::Reveal>,
-    pub(super) revealed: Rc<std::cell::Cell<bool>>,
     /// A gallery picture enlarged over the window.
     pub(super) viewer: Option<viewer::Viewer>,
     /// What the refused-Add modal shows (`refused`).
@@ -170,6 +169,11 @@ pub(crate) struct ModsState {
 }
 
 impl ModsState {
+    /// Shuts the open filter dropdown.
+    pub(crate) fn close_menu(&mut self) {
+        self.menu = None;
+    }
+
     pub(super) fn visible_notice(
         &self,
         shared: Option<&Result<String, String>>,
@@ -203,11 +207,13 @@ impl Default for ModsState {
             packs: Default::default(),
             data: Default::default(),
             selection: BTreeSet::new(),
+            pack_selection: Default::default(),
+            bulk_toast: false,
             anchor: None,
             snapshot: None,
             home_mod_labels: None,
             fingerprints: Default::default(),
-            drawn: None,
+            update_check: Default::default(),
             open: None,
             page_request: 0,
             nightly: Default::default(),
@@ -220,10 +226,6 @@ impl Default for ModsState {
             unfit_details: false,
             build: None,
             build_wanted: false,
-            last_mods: None,
-            last_packs: None,
-            reveal: None,
-            revealed: Default::default(),
             viewer: None,
             refused: None,
             release_builds: None,
@@ -280,7 +282,9 @@ impl Launcher {
             .as_ref()
             .is_none_or(|s| s.key != key)
         {
-            self.mods_state.home_mod_labels = None;
+            if moved {
+                self.mods_state.home_mod_labels = None;
+            }
             // Keep the same profile's confirmed rows and advisory until the worker answers.
             let (rows, backup_notice) = self
                 .mods_state
@@ -309,7 +313,7 @@ impl Launcher {
             });
         }
         let snapshot = self.mods_state.snapshot.as_ref();
-        if matches!(self.ui.page, Page::Installed | Page::Project)
+        if matches!(self.ui.page, Page::Home | Page::Project)
             && snapshot.is_some_and(|s| {
                 s.rows.local.iter().any(|local| {
                     local
@@ -355,6 +359,11 @@ impl Launcher {
     /// The Mods page's own change under way (a Modrinth mod or pack, a data pack, mods turned
     /// on): its line and how far it is, for the status strip.
     pub(crate) fn mods_change(&self) -> Option<(&str, f32)> {
+        // A switch flipped on a Home card shows itself: a strip sliding in and out of the page
+        // for it would move everything under it.
+        if self.ui.home.tabs.quiet && self.ui.page == Page::Home {
+            return None;
+        }
         let (line, fraction) = self.mods_state.busy.as_ref()?;
         Some((line.as_str(), *fraction))
     }

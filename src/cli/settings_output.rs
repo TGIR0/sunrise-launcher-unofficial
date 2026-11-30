@@ -26,7 +26,11 @@ fn settings_json_with_paths(
         "server_dir": backend::server_dir(None),
         "prune_old_versions": s.auto_prune(),
         "keep_versions": s.keep_newest(),
-        "opening_animation": !s.skip_opening,
+        // There is no opening animation any more; false says it never plays. Kept so a script
+        // written for the old launcher still finds the key.
+        "opening_animation": false,
+        // No glass panels to set an opacity on; null keeps the key for older scripts.
+        "panel_opacity": serde_json::Value::Null,
         "cat": s.show_cat(),
         "game_args": s.game_args,
         "proxy": s.proxy,
@@ -38,8 +42,8 @@ fn settings_json_with_paths(
         "theme_choice": s.theme,
         "accent": sunrise_launcher::appearance::accent(s).name(),
         "scenery": s.scenery(),
-        "panel_opacity": s.panel_opacity(),
         "reduced_graphics": s.reduced_graphics(),
+        "header_align": s.header_align.name(),
         "themes_dir": themes.display().to_string(),
         "background": background.map(|kept| kept.display().to_string()),
         "no_ai": backend::no_ai(),

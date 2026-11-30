@@ -43,7 +43,7 @@ pub fn content_packages_read<'a>(
     paths.into_iter().filter_map(move |path| {
         let package = read(&path)?;
         let selected =
-            !package.is_native() && (enabled.contains(&package.manifest.id) || dev.contains(&path));
+            !package.is_code() && (enabled.contains(&package.manifest.id) || dev.contains(&path));
         selected.then_some(SelectedPackage { path, package })
     })
 }

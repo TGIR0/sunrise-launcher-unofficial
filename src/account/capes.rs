@@ -131,12 +131,12 @@ fn texture_id(url: &str) -> Option<&str> {
 
 /// The HTTPS address of a texture: the one a picture is fetched from.
 pub fn https(url: &str) -> Option<String> {
-    // Development builds only: `SUNRISE_MINECRAFT_TEXTURES_ENDPOINT` (an address ending in `/`)
-    // serves the pictures from a local mock, as `SUNRISE_MINECRAFT_SERVICES_ENDPOINT` does the
-    // profile, to see and screenshot the Skins tab.
+    // Development and test builds only: `SUNRISE_MINECRAFT_TEXTURES_ENDPOINT` (an address ending
+    // in `/`) serves the pictures from a local mock, as `SUNRISE_MINECRAFT_SERVICES_ENDPOINT`
+    // does the profile, to see and screenshot the Skins tab.
     let endpoint = std::env::var("SUNRISE_MINECRAFT_TEXTURES_ENDPOINT")
         .ok()
-        .filter(|_| cfg!(debug_assertions));
+        .filter(|_| cfg!(any(test, debug_assertions)));
     texture_url(url, endpoint.as_deref())
 }
 

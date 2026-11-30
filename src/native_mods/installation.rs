@@ -8,6 +8,7 @@ pub(super) fn install(
     target: Target,
     binary: &Path,
     libraries: &[workspace::Library],
+    packages: &[workspace::VerifiedPackageFile],
     about: &serde_json::Value,
     mods: &[Bundle],
     cancellation: &Cancellation,
@@ -32,6 +33,14 @@ pub(super) fn install(
         library.copy_into(&partial).map_err(|error| {
             let _ = append_log(&error.to_string());
             tr("A verified native library couldn't be copied. The build wasn't installed.")
+                .to_owned()
+        })?;
+    }
+    // Package-tree files (e.g. built-in manifests/assets/data/runtime/icons) install unflattened.
+    for file in packages {
+        file.copy_into(&partial).map_err(|error| {
+            let _ = append_log(&error.to_string());
+            tr("A verified native package file couldn't be copied. The build wasn't installed.")
                 .to_owned()
         })?;
     }

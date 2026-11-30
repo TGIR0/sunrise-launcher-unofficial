@@ -72,6 +72,9 @@ pub struct V2InstallOptions {
     /// and provider switches fill it from their profile when it is `None`; a planner given `None`
     /// counts no jar as cached.
     pub jar_cache: Option<PathBuf>,
+    /// Publish additive installs as pending inputs so Play can build the selected set once.
+    /// Replacements and updates still need a proved image before publication.
+    pub defer_additions: bool,
 }
 
 /// One concrete release selected by the v2 planner.
@@ -139,6 +142,8 @@ pub type ConfirmPublisherChange<'a> = &'a dyn Fn(&PublisherChangeQuestion) -> bo
 /// Callbacks for v2 install and update operations.
 #[derive(Clone, Copy)]
 pub struct V2Hooks<'a> {
+    /// Optional details for interactive clients.
+    pub detail: Option<&'a dyn Fn(V2Detail)>,
     pub install: InstallHooks<'a>,
     /// Prompt when a required dependency slot has several fitting providers and no pre-selected
     /// entry in `V2InstallOptions::provider_choices`. Returning `None` aborts with
@@ -148,6 +153,16 @@ pub struct V2Hooks<'a> {
     /// path changed from this computer's remembered pin. Returning `false` (or `None`) aborts with
     /// [`InstallError::PublisherChanged`].
     pub confirm_publisher_change: Option<ConfirmPublisherChange<'a>>,
+}
+
+/// Additional detail from a registry install or update.
+pub enum V2Detail {
+    Download {
+        name: String,
+        version: String,
+        size: u64,
+    },
+    BuildLog(Arc<str>),
 }
 
 /// Callbacks for explicit v2 provider switching.

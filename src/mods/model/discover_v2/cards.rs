@@ -16,6 +16,8 @@ pub(in crate::mods) struct V2Card {
     /// fitting), `YYYY-MM-DD`.
     pub(in crate::mods) updated: String,
     pub(in crate::mods) fit: CardFit,
+    /// How many times the project was downloaded, when the registry says.
+    pub(in crate::mods) downloads: Option<u64>,
     pub(super) name_lc: String,
     pub(super) slug_lc: String,
     pub(super) mod_id_lc: String,
@@ -96,6 +98,7 @@ pub(in crate::mods) fn cards(
                 icon: content_addressed_path(&p.id, &p.icon),
                 updated,
                 fit,
+                downloads: p.downloads,
             })
         })
         .collect()

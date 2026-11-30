@@ -1,4 +1,3 @@
-use super::photo::photo_tone;
 use image::{Rgba, RgbaImage};
 
 /// Runs `test` again in a child process with its own scratch homes; Some(root) inside it.
@@ -33,15 +32,10 @@ fn scratch_child(test: &str) -> Option<std::path::PathBuf> {
     None
 }
 
-#[test]
-fn a_typed_accent_is_taken_when_the_field_is_left_without_enter() {
-    use sunrise_launcher::appearance;
-    use sunrise_launcher::backend::Settings;
-    use sunrise_launcher::themes::Accent;
-    if scratch_child("a_typed_accent_is_taken_when_the_field_is_left_without_enter").is_none() {
-        return;
-    }
-    let mut app = gpui::TestAppContext::single();
+/// Opens Settings › Appearance in a test window.
+fn appearance_window(
+    app: &mut gpui::TestAppContext,
+) -> (gpui::Entity<crate::Launcher>, &mut gpui::VisualTestContext) {
     let (shell, cx) = app.add_window_view(crate::window_root::Shell::new_for_test);
     let launcher = shell.read_with(cx, |shell, _| shell.launcher());
     launcher.update(cx, |l, cx| {
@@ -50,19 +44,131 @@ fn a_typed_accent_is_taken_when_the_field_is_left_without_enter() {
         cx.notify();
     });
     cx.run_until_parked();
-    // The field is below the fold of the test window: give it the keyboard directly.
-    let focus = launcher.read_with(cx, |l, _| {
-        let focus = l.ui.settings.appearance.accent_focus.clone();
-        focus.expect("the accent field is drawn")
+    (launcher, cx)
+}
+
+/// "+ New theme" makes a copy of the theme painted ("Sunrise copy"), chooses it and opens the
+/// Edit dialog on it; a colour set there is painted at once, saved in the settings and kept in
+/// the copy's own theme file, and Done keeps it.
+#[test]
+fn a_colour_set_in_the_edit_dialog_is_painted_and_kept_in_the_new_themes_file() {
+    use sunrise_launcher::backend::Settings;
+    use sunrise_launcher::themes::library;
+    use sunrise_launcher::{appearance, theme_files};
+    let test = "a_colour_set_in_the_edit_dialog_is_painted_and_kept_in_the_new_themes_file";
+    if scratch_child(test).is_none() {
+        return;
+    }
+    let mut app = gpui::TestAppContext::single();
+    let (launcher, cx) = appearance_window(&mut app);
+    cx.update(|window, cx| {
+        launcher.update(cx, |l, cx| {
+            l.theme_new(window);
+            l.colour_set(library::ACCENT, 0x123456, window);
+            cx.notify();
+        })
     });
-    cx.update(|window, cx| window.focus(&focus, cx));
-    cx.simulate_keystrokes("ctrl-a t e a l");
     cx.run_until_parked();
-    let accent = || appearance::accent(&Settings::load());
-    assert_ne!(accent(), Accent::TEAL, "not taken before the field is left");
-    cx.update(|window, cx| window.blur(cx));
+    let slug = launcher.read_with(cx, |l, _| {
+        let edit =
+            l.ui.settings
+                .appearance
+                .edit
+                .as_ref()
+                .expect("the dialog is open");
+        // The copy is now the chosen theme, named after the one it was made from.
+        assert_eq!(edit.start.name, l.current_name());
+        assert!(edit.start.name.ends_with(" copy"), "{}", edit.start.name);
+        assert_eq!(l.ui.sheet, Some(crate::sheets::Sheet::ThemeDialog));
+        edit.slug.clone()
+    });
+    let saved = Settings::load();
+    assert_eq!(saved.theme, Some(format!("local:{slug}")));
+    assert_eq!(appearance::accent(&saved).rgb(), 0x123456);
+    let file = theme_files::dir().join(&slug).join(theme_files::FILE);
+    let text = std::fs::read_to_string(file).unwrap();
+    assert!(text.contains("accent = \"#123456\""), "{text}");
+    cx.update(|window, cx| {
+        launcher.update(cx, |l, cx| {
+            l.edit_done(window);
+            cx.notify();
+        })
+    });
+    launcher.read_with(cx, |l, _| {
+        assert_eq!(l.editor_roles().accent, 0x123456);
+        assert!(l.ui.settings.appearance.edit.is_none());
+        assert!(l.ui.settings.appearance.reverting.is_none());
+        assert_eq!(l.ui.sheet, None);
+    });
+    assert_eq!(Settings::load().theme, Some(format!("local:{slug}")));
+}
+
+/// Cancel (or Escape) deletes the theme made for the dialog and goes back to the look from
+/// before it opened.
+#[test]
+fn cancelling_a_new_theme_deletes_it_and_restores_the_look() {
+    use sunrise_launcher::backend::Settings;
+    use sunrise_launcher::theme_files;
+    use sunrise_launcher::themes::library;
+    let test = "cancelling_a_new_theme_deletes_it_and_restores_the_look";
+    if scratch_child(test).is_none() {
+        return;
+    }
+    let mut app = gpui::TestAppContext::single();
+    let (launcher, cx) = appearance_window(&mut app);
+    let before = Settings::load().theme;
+    cx.update(|window, cx| {
+        launcher.update(cx, |l, cx| {
+            l.theme_new(window);
+            l.colour_set(library::ACCENT, 0x123456, window);
+            l.close_sheet();
+            l.edit_revert(window);
+            cx.notify();
+        })
+    });
     cx.run_until_parked();
-    assert_eq!(accent(), Accent::TEAL);
+    assert_eq!(Settings::load().theme, before);
+    assert!(library::saved(&theme_files::dir()).is_empty());
+    launcher.read_with(cx, |l, _| {
+        assert!(l.ui.settings.appearance.edit.is_none());
+        assert_ne!(l.editor_roles().accent, 0x123456);
+    });
+}
+
+/// Whatever colour the player picks is painted and saved, however it reads on the others.
+#[test]
+fn a_colour_that_reads_badly_is_painted_and_saved_all_the_same() {
+    use sunrise_launcher::backend::Settings;
+    use sunrise_launcher::themes::library::SLOTS;
+    if scratch_child("a_colour_that_reads_badly_is_painted_and_saved_all_the_same").is_none() {
+        return;
+    }
+    let mut app = gpui::TestAppContext::single();
+    let (launcher, cx) = appearance_window(&mut app);
+    cx.update(|window, cx| {
+        launcher.update(cx, |l, cx| {
+            l.theme_new(window);
+            // Mid grey page under white text.
+            l.colour_set(0, 0x777777, window);
+            cx.notify();
+        })
+    });
+    cx.run_until_parked();
+    let slug = launcher.read_with(cx, |l, _| {
+        l.ui.settings
+            .appearance
+            .edit
+            .as_ref()
+            .map(|e| e.slug.clone())
+    });
+    assert_eq!(
+        Settings::load().theme,
+        slug.map(|slug| format!("local:{slug}")),
+        "painted and saved"
+    );
+    launcher.read_with(cx, |l, _| {
+        assert_eq!((SLOTS[0].get)(&l.editor_roles()), 0x777777);
+    });
 }
 
 /// The player's own picture is behind every page, not Home's alone: on Settings it is read
@@ -102,20 +208,4 @@ fn the_players_picture_is_behind_pages_other_than_home() {
             "the picture is decoded for the backdrop on Settings"
         );
     });
-}
-
-#[test]
-fn picture_tone_is_weighted_by_visible_coverage() {
-    let mut image = RgbaImage::from_pixel(3, 1, Rgba([255, 0, 0, 0]));
-    assert_eq!(photo_tone(&image), None);
-    image.put_pixel(1, 0, Rgba([90, 150, 210, 60]));
-    image.put_pixel(2, 0, Rgba([30, 90, 150, 120]));
-    assert_eq!(photo_tone(&image), Some(0x326eaa));
-}
-
-#[test]
-fn complementary_colours_do_not_cancel_a_pictures_tint() {
-    let mut image = RgbaImage::from_pixel(2, 1, Rgba([255, 0, 0, 255]));
-    image.put_pixel(1, 0, Rgba([0, 255, 255, 255]));
-    assert_eq!(photo_tone(&image), Some(0xff0000));
 }

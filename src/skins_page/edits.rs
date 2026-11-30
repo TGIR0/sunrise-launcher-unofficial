@@ -64,17 +64,19 @@ impl Launcher {
                 });
                 (key, png)
             }
-            SkinPick::Default(name) => {
-                let Some(resources) = self.skin_resources() else {
-                    return (String::new(), Png::Missing);
-                };
-                // Keyed by the game files they come from: another install or profile has its own.
-                let key = format!("default:{}:{name}:{slim}", resources.display());
-                let png = self
-                    .skins
-                    .file(&key, || Some(default_skin_path(&resources, name, slim)));
-                (key, png)
-            }
+            SkinPick::Default(name) => match self.default_skins() {
+                Defaults::Read(jar, skins) => {
+                    // Keyed by the jar they come from: another version has its own.
+                    let key = format!("default:{}:{name}:{slim}", jar.display());
+                    let png = skins
+                        .iter()
+                        .find(|skin| skin.name == *name)
+                        .and_then(|skin| skin.png(slim));
+                    (key, png.map_or(Png::Missing, Png::Ready))
+                }
+                Defaults::Reading => (String::new(), Png::Pending),
+                Defaults::None => (String::new(), Png::Missing),
+            },
         }
     }
 
@@ -245,7 +247,7 @@ impl Launcher {
                         &look::Tools {
                             ep: &ep,
                             token,
-                            library: skin_library::folder(&account.uuid),
+                            library: skin_library::folder(&account.uuid).map_err(String::from),
                             fetch: &fetch,
                             record: &record,
                         },
@@ -337,7 +339,7 @@ impl Launcher {
                     Msg::SkinsAdded(account.clone(), added, listing(&account, id))
                 },
                 || {
-                    let listed = (id, Err(stopped()));
+                    let listed = (id, Err(stopped().into()));
                     Msg::SkinsAdded(account.clone(), vec![Err(stopped())], listed)
                 },
             )
@@ -405,28 +407,39 @@ impl Launcher {
         .detach();
     }
 
-    /// Removes the saved skin `id` of the account shown, on the writes queue.
-    pub(super) fn skin_forget(&mut self, id: &str) {
+    /// Removes the saved skin `id` of the account shown, on the writes queue: to the Trash, or
+    /// for good when `permanent` (what the player agreed to after the Trash refused it).
+    pub(super) fn skin_forget(&mut self, id: &str, permanent: bool) {
         let Some(uuid) = self.skins.uuid.clone() else {
             return;
         };
+        self.skins.ask_delete = None;
+        if permanent {
+            self.skins.permanent.insert(id.to_owned());
+        }
         let (tx, account, skin, listed) =
             (self.tx.clone(), uuid.clone(), id.to_owned(), request_id());
         let job = Box::new(move || {
             answer(
                 &tx,
                 || {
-                    let removed = skin_library::folder(&account)
-                        .and_then(|dir| skin_library::remove(&dir, &skin));
+                    let removed = skin_library::folder(&account).and_then(|dir| match permanent {
+                        true => skin_library::remove(&dir, &skin),
+                        false => skin_library::trash(
+                            &dir,
+                            &skin,
+                            &sunrise_launcher::desktop_seams::to_trash,
+                        ),
+                    });
                     Msg::SkinRemoved(
                         account.clone(),
                         skin.clone(),
-                        removed,
+                        removed.map_err(String::from),
                         listing(&account, listed),
                     )
                 },
                 || {
-                    let after = (listed, Err(stopped()));
+                    let after = (listed, Err(stopped().into()));
                     Msg::SkinRemoved(account.clone(), skin.clone(), Err(stopped()), after)
                 },
             )
@@ -455,10 +468,28 @@ impl Launcher {
         let Some(page) = self.skins.page_mut(&uuid) else {
             return;
         };
+        let saved = page.saved.iter().find(|s| s.id == id).cloned();
+        let name = saved.as_ref().map(|s| s.name.clone());
+        let permanent = page.permanent.remove(&id);
         page.listing(listed);
         if let Err(why) = removed {
+            // Still saved after a Trash that refused it: ask before deleting it for good.
+            if !permanent && page.saved.iter().any(|s| s.id == id) {
+                page.ask_delete = Some(id);
+            }
             page.said = vec![Err(why)];
             return;
+        }
+        if shown && !permanent {
+            let name = name
+                .filter(|n| !n.is_empty())
+                .unwrap_or_else(|| tr("Skin").to_string());
+            // A name, not a path: plain text, not the mono a folder gets.
+            let said = trf("Moved {name} to the Trash", &[("name", &name)]);
+            match saved.and_then(|saved| skin_undo(&uuid, saved, name)) {
+                Some(undo) => crate::toast::say_trashed(said, undo),
+                None => crate::toast::say(said),
+            }
         }
         page.removed(&id);
         let chosen = page.edit.skin == Some(SkinPick::Saved(id.clone()));
@@ -471,6 +502,32 @@ impl Launcher {
             page.edit.skin = None;
             page.edit.slim = None;
         }
+    }
+}
+
+/// The Undo for the saved skin `saved` of the account `uuid`, whose picture just went to the
+/// Trash: the picture back, and the skin saved again. A picture's name is its texels' hash, so
+/// any copy of it in the Trash is this skin: no time is needed to tell them apart.
+fn skin_undo(uuid: &str, saved: Saved, name: String) -> Option<crate::toast::Undo> {
+    let dir = skin_library::folder(uuid).ok()?;
+    let picture = skin_library::picture_path(&dir, &saved.id);
+    Some(crate::toast::Undo {
+        items: vec![sunrise_launcher::desktop_seams::restore::Trashed::at(
+            picture, 0,
+        )],
+        name,
+        then: crate::toast::Then::Skin {
+            uuid: uuid.to_owned(),
+            saved,
+        },
+    })
+}
+
+impl Launcher {
+    /// A saved skin came back from the Trash (`toast::Then::Skin`): `uuid`'s skins are listed
+    /// again.
+    pub(crate) fn skins_restored(&mut self, uuid: &str) {
+        self.skins_list(uuid);
     }
 }
 

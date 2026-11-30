@@ -12,7 +12,7 @@ pub(super) fn show(lines: usize, crash: bool, as_json: bool) -> Result<(), Error
 }
 
 pub(super) fn share(instance: Option<String>, as_json: bool) -> Result<(), Error> {
-    use sunrise_launcher::game_log;
+    use sunrise_launcher::game_log::{self, store};
     let i = match instance {
         Some(name) => instances::find(&name)?,
         None => instances::selection()?,
@@ -22,6 +22,12 @@ pub(super) fn share(instance: Option<String>, as_json: bool) -> Result<(), Error
     let names = game_log::names(&[&i.home, &backend::game_home()]);
     let text = game_log::private(&text, dirs::home_dir().as_deref(), &names);
     let shared = game_log::share(&game_log::api(), &text)?;
+    // Keep the delete token where the window's "Shared" popover finds it too; the link is
+    // already shared, so a store that can't be written is no reason to fail.
+    let _ = store::record(
+        &store::path(),
+        store::Entry::new(&shared, store::now(), &i.name, "latest.log"),
+    );
     if as_json {
         json(serde_json::json!({
             "url": shared.url, "delete": format!("{}:{}", shared.id, shared.token),
@@ -37,18 +43,30 @@ pub(super) fn share(instance: Option<String>, as_json: bool) -> Result<(), Error
 }
 
 pub(super) fn unshare(shared: String) -> Result<(), Error> {
-    let (id, token) = shared
-        .split_once(':')
-        .ok_or("Give the \"<id>:<token>\" share-log printed.")?;
-    let api = sunrise_launcher::game_log::api();
-    sunrise_launcher::game_log::unshare(
-        &api,
-        &sunrise_launcher::game_log::Shared {
+    use sunrise_launcher::game_log::{self, store};
+    let path = store::path();
+    // A bare id is looked up among the logs this launcher shared; `<id>:<token>` works as before.
+    let (id, token) = match shared.split_once(':') {
+        Some((id, token)) => (id.to_string(), token.to_string()),
+        None => {
+            let kept = store::load(&path);
+            let entry = kept
+                .iter()
+                .find(|e| e.id == shared)
+                .ok_or("Give the \"<id>:<token>\" share-log printed.")?;
+            (entry.id.clone(), entry.token.clone())
+        }
+    };
+    let done = game_log::unshare(
+        &game_log::api(),
+        &game_log::Shared {
             url: String::new(),
-            id: id.into(),
-            token: token.into(),
+            id: id.clone(),
+            token,
         },
-    )?;
+    );
+    store::forget_if_deleted(&path, &id, &done)?;
+    done?;
     println!("Deleted the shared log {id}.");
     Ok(())
 }

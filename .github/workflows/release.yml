@@ -101,7 +101,7 @@ jobs:
     env:
       RUSTFLAGS: ${{ matrix.rustflags }}
       BIN: ${{ matrix.target && format('target/{0}/release', matrix.target) || 'target/release' }}
-      # Sunrise's Azure app for Microsoft sign-in: a repository variable, not a secret; unset, sign-in says it isn't configured.
+      # Optional override for the built-in Azure app ID in crates/config/src/lib.rs; unset, builds use the hardcoded default.
       SUNRISE_MSA_CLIENT_ID: ${{ vars.SUNRISE_MSA_CLIENT_ID }}
       # The release's version and tag, built in (backend::VERSION and own_tag): no version-bump commits.
       SUNRISE_LAUNCHER_VERSION: ${{ needs.decide.outputs.version }}

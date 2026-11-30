@@ -37,4 +37,26 @@ impl Sticky {
         let room = f32::from(row.size.height - panel.size.height).max(0.);
         past.clamp(0., room)
     }
+
+    /// Like [`Sticky::shift`], for a panel that pins `margin` below the top of the view. A panel
+    /// too tall for the view pins its bottom `margin` above the view's bottom instead, so the
+    /// rest of it shows as the page scrolls on.
+    pub fn shift_in(&self, page: &ScrollHandle, index: usize, panel: usize, margin: f32) -> f32 {
+        let (Some(row), Some(panel)) =
+            (page.bounds_for_item(index), self.row.bounds_for_item(panel))
+        else {
+            return 0.;
+        };
+        let scrolled = f32::from(-page.offset().y).clamp(0., f32::from(page.max_offset().y));
+        let view = f32::from(page.bounds().size.height);
+        let height = f32::from(panel.size.height);
+        let top = f32::from(row.top() - page.bounds().top());
+        let want = if height + 2. * margin > view {
+            scrolled + view - margin - height - top
+        } else {
+            scrolled + margin - top
+        };
+        let room = f32::from(row.size.height - panel.size.height).max(0.);
+        want.clamp(0., room)
+    }
 }

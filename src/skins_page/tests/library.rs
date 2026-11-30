@@ -97,7 +97,7 @@ fn only_the_latest_listing_counts_and_a_failed_keep_stays_shown() {
         "an older listing changes nothing"
     );
     skins.keep_error = Some("disk full".into());
-    skins.listing((6, Err("unreadable".into())));
+    skins.listing((6, Err(String::from("unreadable").into())));
     assert_eq!(skins.library_error.as_deref(), Some("unreadable"));
     skins.listing((7, Ok(vec![one])));
     assert_eq!(skins.library_error, None);

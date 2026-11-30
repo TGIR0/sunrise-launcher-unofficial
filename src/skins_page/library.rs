@@ -21,7 +21,7 @@ pub(super) fn default_skin_path(resources: &Path, name: &str, slim: bool) -> Pat
 pub(super) fn add_files(uuid: &str, paths: &[PathBuf]) -> Vec<Result<Saved, String>> {
     let dir = match skin_library::folder(uuid) {
         Ok(dir) => dir,
-        Err(why) => return vec![Err(why)],
+        Err(why) => return vec![Err(why.into())],
     };
     paths
         .iter()
@@ -39,7 +39,7 @@ pub(super) fn add_files(uuid: &str, paths: &[PathBuf]) -> Vec<Result<Saved, Stri
                         .unwrap_or_default();
                     trf(
                         "{file} couldn't be added: {why}",
-                        &[("file", &file), ("why", &why)],
+                        &[("file", &file), ("why", &why.to_string())],
                     )
                 })
         })

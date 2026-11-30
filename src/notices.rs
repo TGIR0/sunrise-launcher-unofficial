@@ -32,7 +32,7 @@ pub const FILES: &[(&str, &str)] = &[
     ),
     (
         "MIT-Hugeicons.txt",
-        include_str!("../crates/theme/icons/glass/LICENSE-hugeicons.txt"),
+        include_str!("../crates/theme/icons/line/LICENSE-hugeicons.txt"),
     ),
     (
         "Apache-Sigstore.txt",

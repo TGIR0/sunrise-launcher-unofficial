@@ -5,14 +5,82 @@ use super::*;
 /// Maximum accepted `.sigstore.json` attestation bundle size (1 MiB).
 const MAX_ATTESTATION_BYTES: u64 = 1 << 20;
 
+/// Why a registry release couldn't be fetched: the message as the player reads it. Converting
+/// from and into a `String` keeps `?` working and the text unchanged.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StageError(String);
+
+impl std::fmt::Display for StageError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for StageError {}
+
+impl From<String> for StageError {
+    fn from(detail: String) -> Self {
+        Self(detail)
+    }
+}
+
+impl From<StageError> for String {
+    fn from(error: StageError) -> Self {
+        error.0
+    }
+}
+
 /// Default production HTTPS byte fetcher for v2 release `.smod` archives and `.sigstore.json`
 /// attestation bundles.
-pub(crate) fn fetch_release_bytes(url: &str, max_bytes: u64) -> Result<Vec<u8>, String> {
+pub(crate) fn fetch_release_bytes(url: &str, max_bytes: u64) -> Result<Vec<u8>, StageError> {
+    read_release_bytes(url, max_bytes, None)
+}
+
+/// [`fetch_release_bytes`], which gives up within about 50 ms of `stop` being asked: the
+/// request runs on a worker the caller stops waiting for, and the body is read in chunks that
+/// each check `stop`, so the worker ends soon after and nothing is kept.
+pub(crate) fn fetch_release_bytes_cancellable(
+    url: &str,
+    max_bytes: u64,
+    stop: Option<&native_mods::Cancellation>,
+) -> Result<Vec<u8>, String> {
+    let Some(stop) = stop else {
+        return read_release_bytes(url, max_bytes, None).map_err(String::from);
+    };
+    stop.check()?;
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    let worker_url = url.to_owned();
+    let worker_stop = stop.clone();
+    std::thread::spawn(move || {
+        let _ = tx.send(read_release_bytes(
+            &worker_url,
+            max_bytes,
+            Some(&worker_stop),
+        ));
+    });
+    loop {
+        stop.check()?;
+        match rx.recv_timeout(std::time::Duration::from_millis(50)) {
+            Ok(result) => return result.map_err(String::from),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                stop.check()?;
+                return Err(crate::i18n::tr("Download worker stopped unexpectedly").into());
+            }
+        }
+    }
+}
+
+fn read_release_bytes(
+    url: &str,
+    max_bytes: u64,
+    stop: Option<&native_mods::Cancellation>,
+) -> Result<Vec<u8>, StageError> {
     if !download::github_release_asset(url) {
-        return Err(trf(
+        return Err(StageError(trf(
             "{url} is not a GitHub release asset URL allowed by the Sunrise v2 registry.",
             &[("url", url)],
-        ));
+        )));
     }
     let agent = download::agent(url)?;
     let response = agent.get(url).call().map_err(|e| {
@@ -21,19 +89,31 @@ pub(crate) fn fetch_release_bytes(url: &str, max_bytes: u64) -> Result<Vec<u8>, 
             &[("url", url), ("error", &e.to_string())],
         )
     })?;
-    let mut limited = response.into_reader().take(max_bytes.saturating_add(1));
+    let limited = response.into_reader().take(max_bytes.saturating_add(1));
     let mut bytes = Vec::new();
-    limited.read_to_end(&mut bytes).map_err(|e| {
+    let read = match stop {
+        Some(stop) => stop.reader(limited).read_to_end(&mut bytes),
+        None => {
+            let mut limited = limited;
+            limited.read_to_end(&mut bytes)
+        }
+    };
+    read.map_err(|e| {
+        if let Some(stop) = stop {
+            if let Err(stopped) = stop.check() {
+                return stopped;
+            }
+        }
         trf(
             "reading {url}: {error}",
             &[("url", url), ("error", &e.to_string())],
         )
     })?;
     if bytes.len() as u64 > max_bytes {
-        return Err(trf(
+        return Err(StageError(trf(
             "{url} exceeded maximum allowed size of {max_bytes} bytes",
             &[("url", url), ("max_bytes", &max_bytes.to_string())],
-        ));
+        )));
     }
     Ok(bytes)
 }

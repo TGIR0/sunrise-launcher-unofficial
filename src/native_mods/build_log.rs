@@ -43,6 +43,32 @@ pub fn clear_log() -> Result<(), String> {
     fs::write(log_path(), "").map_err(|e| format!("{}: {e}", log_path().display()))
 }
 
+/// The build before the last one's log: [`rotate_log`] moves the last build's here before a new
+/// one starts, so a failure can be compared with the attempt before it. (The launcher's own: the
+/// game's builder keeps one log.)
+pub fn previous_log_path() -> PathBuf {
+    root().join("build.log.1")
+}
+
+/// Keeps the last build's log as [`previous_log_path`] before [`clear_log`] starts a new one.
+pub(crate) fn rotate_log() -> Result<(), String> {
+    fs::create_dir_all(root()).map_err(|e| e.to_string())?;
+    rotate_in(&root())
+}
+
+/// Moves `dir`'s `build.log` over `build.log.1` when it holds anything; an empty log (a build that
+/// stopped before writing) leaves the previous one as it is.
+fn rotate_in(dir: &std::path::Path) -> Result<(), String> {
+    let log = dir.join("build.log");
+    match fs::metadata(&log) {
+        Ok(meta) if meta.len() > 0 => {
+            let previous = dir.join("build.log.1");
+            fs::rename(&log, &previous).map_err(|e| format!("{}: {e}", previous.display()))
+        }
+        _ => Ok(()),
+    }
+}
+
 /// Appends `message` (with a newline) to the build log, so a failure before any command is recorded.
 pub fn append_log(message: &str) -> Result<(), String> {
     fs::create_dir_all(root()).map_err(|e| format!("{}: {e}", root().display()))?;
@@ -150,8 +176,6 @@ pub fn compiling(id: &str) -> String {
 /// Why a build can't use the prebuilt game.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Refusal {
-    /// A mod has a build script, which the prebuilt route doesn't run.
-    BuildScript { mod_id: String },
     /// A mod declares Cargo features, or asks the mod API for features of its own.
     Features { mod_id: String },
 }
@@ -159,10 +183,6 @@ pub enum Refusal {
 impl std::fmt::Display for Refusal {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let text = match self {
-            Self::BuildScript { mod_id } => trf(
-                "E_NATIVE_BUILD_SCRIPT: {mod} has a build script; remove it and ship generated source in the mod",
-                &[("mod", mod_id)],
-            ),
             Self::Features { mod_id } => trf(
                 "E_NATIVE_FEATURES: {mod} requests Cargo features; use the pinned SDK feature set",
                 &[("mod", mod_id)],
@@ -173,13 +193,10 @@ impl std::fmt::Display for Refusal {
 }
 
 impl Refusal {
-    /// What the player reads about it; the code and its remedy for the mod's author stay in the build log.
+    /// What the player reads about it, in the words of a mod that doesn't compile: the code and
+    /// its remedy for the mod's author stay in the build log ([`Display`](std::fmt::Display)).
     pub fn plain(&self) -> String {
         let why = match self {
-            Self::BuildScript { mod_id } => trf(
-                "{mod} can't be built here: it brings build steps of its own, which Sunrise doesn't run.",
-                &[("mod", mod_id)],
-            ),
             Self::Features { mod_id } => trf(
                 "{mod} can't be built here: it asks for build options Sunrise's game doesn't offer.",
                 &[("mod", mod_id)],
@@ -191,5 +208,30 @@ impl Refusal {
                 "The problem is in the mod, not in your game. Switch it off to play, or send the log to its author."
             )
         )
+    }
+}
+
+#[cfg(test)]
+mod rotation_tests {
+    use super::rotate_in;
+    use std::fs;
+
+    /// A new build keeps the last one's log as build.log.1; an empty log never replaces it.
+    #[test]
+    fn a_new_build_keeps_the_last_log_as_the_previous_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let (log, previous) = (dir.path().join("build.log"), dir.path().join("build.log.1"));
+        rotate_in(dir.path()).unwrap();
+        assert!(!previous.exists());
+        fs::write(&log, "first build\n").unwrap();
+        rotate_in(dir.path()).unwrap();
+        assert_eq!(fs::read_to_string(&previous).unwrap(), "first build\n");
+        assert!(!log.exists());
+        fs::write(&log, "").unwrap();
+        rotate_in(dir.path()).unwrap();
+        assert_eq!(fs::read_to_string(&previous).unwrap(), "first build\n");
+        fs::write(&log, "second build\n").unwrap();
+        rotate_in(dir.path()).unwrap();
+        assert_eq!(fs::read_to_string(&previous).unwrap(), "second build\n");
     }
 }

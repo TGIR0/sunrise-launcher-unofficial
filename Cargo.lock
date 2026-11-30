@@ -6437,6 +6437,7 @@ dependencies = [
  "sunrise-attestation",
  "sunrise-launcher-addresses",
  "sunrise-launcher-bench",
+ "sunrise-launcher-config",
  "sunrise-launcher-domain",
  "sunrise-launcher-friends",
  "sunrise-launcher-jar-fetch",
@@ -6481,6 +6482,13 @@ dependencies = [
  "serde",
  "serde_json",
  "sunrise-launcher-system",
+]
+
+[[package]]
+name = "sunrise-launcher-config"
+version = "0.1.0"
+dependencies = [
+ "sunrise-launcher-addresses",
 ]
 
 [[package]]

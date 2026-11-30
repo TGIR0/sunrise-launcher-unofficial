@@ -64,15 +64,14 @@ fn run_launcher() {
     if let Some(code) = sunrise_launcher::installer::run_quiet() {
         std::process::exit(code);
     }
-    // Do not copy earlier launchers' data into fallback roots for a broken configured location.
+    // Initialize logging and clean up any leftover partial carry-over staging folder without
+    // finishing it. Horizon data is never copied automatically at start; the window offers an
+    // opt-in import after it opens.
     let location_error = sunrise_launcher::data_location::startup_error();
-    let carry_over_error = if location_error.is_none() {
-        sunrise_launcher::carry_over::at_start().err()
-    } else {
-        None
-    };
-    if location_error.is_none() && carry_over_error.is_none() {
-        sunrise_launcher::launcher_log::init(&backend::data_dir().join("logs"));
+    if location_error.is_none() {
+        let data = backend::data_dir();
+        sunrise_launcher::launcher_log::init(&data.join("logs"));
+        sunrise_launcher::carry_over::cleanup_partial_in(&data);
     }
     perf::process_started();
     backend::exe_path();
@@ -82,6 +81,11 @@ fn run_launcher() {
     #[cfg(windows)]
     backend::remove_replaced_binaries();
     backend::cleanup_launcher_updates();
+    // The colour editor used to paint a hidden "my-colours" theme; it is a theme of the library
+    // now, called Custom.
+    sunrise_launcher::appearance::editor::migrate_working_copy_at_start();
+    // A theme made for the Edit dialog that a crash or a kill left unconfirmed is dropped.
+    sunrise_launcher::appearance::editor::drop_unsaved_at_start();
     // What the launcher downloads goes through the player's proxy, if they set one: the parts
     // that build their own agents (`sunrise-port-pack`) are told before anything starts.
     sunrise_launcher::proxy::announce(sunrise_launcher::backend::Settings::load().proxy);
@@ -97,9 +101,7 @@ fn run_launcher() {
         let _ = sunrise_launcher::installer::ensure_notices();
     }
     if setup_window.is_none() {
-        // When carry-over failed on a fresh install, skip creating the default profile root so
-        // fixing the earlier location or reconnecting its drive lets the next start import it.
-        if location_error.is_none() && carry_over_error.is_none() {
+        if location_error.is_none() {
             backend::recover_game_installations();
             if let Err(error) = sunrise_launcher::instances::initialize_default() {
                 sunrise_launcher::elog!("{error}");
@@ -112,7 +114,7 @@ fn run_launcher() {
     // The GPU's texture limit, which caps the pictures made from disk (`picture_cache`).
     sunrise_launcher::pictures::probe_gpu_limit();
     gpui_platform::application()
-        .with_assets(blocks::Assets)
+        .with_assets(crate::assets::Assets)
         // `move`: the closure owns `setup_window`; `run` wants it to outlive this frame.
         .run(move |cx: &mut App| {
             cx.text_system()
@@ -192,8 +194,17 @@ fn run_launcher() {
                     ..Default::default()
                 },
                 |window, cx| {
-                    window.on_window_should_close(cx, |_, cx| !profile_delete::defer_shutdown(cx));
-                    cx.new(|cx| crate::window_root::Shell::new(window, cx))
+                    let shell = cx.new(|cx| crate::window_root::Shell::new(window, cx));
+                    let root = shell.clone();
+                    window.on_window_should_close(cx, move |window, cx| {
+                        // An Edit theme dialog still open on a new copy is cancelled, which
+                        // deletes the copy, before the window goes.
+                        root.read(cx).launcher().update(cx, |launcher, cx| {
+                            launcher.cancel_theme_edit(window, cx);
+                        });
+                        !profile_delete::defer_shutdown(cx)
+                    });
+                    shell
                 },
             )
             .expect("window");

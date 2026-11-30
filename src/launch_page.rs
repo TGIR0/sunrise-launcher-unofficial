@@ -1,25 +1,71 @@
-//! Launch… on Home's Instance row: what runs around the selected instance's game
-//! (`sunrise_launcher::launch`): a command before it, a wrapper, and environment variables.
+//! Launch options, from the gear's profile menu on Home: what runs around a profile's game
+//! (`sunrise_launcher::launch`): a command before it, a wrapper, an after-exit command,
+//! environment variables and, on Linux, the GameMode, MangoHud and dedicated-card switches. The
+//! dialog is `launch_page/dialog.rs`; Save writes through `instances::edit`, as
+//! `instance launch` does on the command line.
 use super::servers_page::Field;
 use super::*;
 
+use sunrise_launcher::instances::Instance;
 use sunrise_launcher::launch;
 
+mod dialog;
+
+/// The open Launch options dialog's state besides its text fields.
 pub(super) struct LaunchPanel {
-    /// The instance it is for: picking another closes it.
+    /// The profile it is for.
     instance: String,
-    /// What Save did: Ok with the summary of what runs (None when nothing runs), or Err with reason.
-    saved: Option<Result<Option<String>, String>>,
-    /// The Linux switches (GameMode, MangoHud, dedicated card) as flipped, kept with Save like
-    /// the commands: None until one is flipped.
-    switches: Option<[bool; 3]>,
+    /// Its name, for the title.
+    name: String,
+    /// Why the last Save did not keep the options.
+    error: Option<String>,
+    /// GameMode, MangoHud and the dedicated card, as flipped.
+    switches: [bool; 3],
+    /// Which of the switches this computer can use.
+    found: launch::Found,
 }
 
 impl Launcher {
-    /// What the hook fields hold now, when the panel is open for `id`: the commands before and
+    /// Opens the dialog for `instance`, its fields holding what is saved and the first one the
+    /// keyboard's.
+    pub(super) fn open_launch_options(
+        &mut self,
+        instance: &Instance,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let l = &instance.launch;
+        for (field, text) in [
+            (Field::PreLaunch, l.pre_launch.clone()),
+            (Field::Wrapper, l.wrapper.clone()),
+            (Field::LaunchEnv, launch::env_line(&l.env)),
+            (Field::PostExit, l.post_exit.clone()),
+        ] {
+            self.servers.text(field).set(text);
+        }
+        self.launch = Some(LaunchPanel {
+            instance: instance.id.clone(),
+            name: instance.name.clone(),
+            error: None,
+            switches: [l.gamemode, l.mangohud, l.dedicated_gpu],
+            found: launch::Found::here(),
+        });
+        self.open_sheet(crate::sheets::Sheet::LaunchOptions);
+        let first = self.focus_handle(Field::PreLaunch, cx);
+        window.focus(&first, cx);
+    }
+
+    /// The panel, while its dialog is open for `id`.
+    fn panel_for(&self, id: &str) -> Option<&LaunchPanel> {
+        self.launch.as_ref().filter(|p| {
+            p.instance == id && self.ui.sheet == Some(crate::sheets::Sheet::LaunchOptions)
+        })
+    }
+
+    /// What the hook fields hold now, when the dialog is open for `id`: the commands before and
     /// after the game, the wrapper and the variables, as typed.
     pub(super) fn hooks_typed(&self, id: &str) -> Option<[String; 4]> {
-        self.launch.as_ref().filter(|p| p.instance == id)?;
+        self.panel_for(id)?;
         let typed = |f: Field| self.servers.value(f).trim().to_string();
         Some([
             typed(Field::PreLaunch),
@@ -29,9 +75,9 @@ impl Launcher {
         ])
     }
 
-    /// The Linux switches as flipped in the open panel for `id`, when one was.
+    /// The Linux switches as flipped in the dialog open for `id`.
     pub(super) fn switches_typed(&self, id: &str) -> Option<[bool; 3]> {
-        self.launch.as_ref().filter(|p| p.instance == id)?.switches
+        self.panel_for(id).map(|p| p.switches)
     }
 
     /// Parse the open command fields (and the flipped switches) without writing any instance
@@ -39,19 +85,39 @@ impl Launcher {
     pub(super) fn parsed_launch(&self, id: &str) -> Option<Result<launch::Launch, String>> {
         let fields = self.hooks_typed(id)?;
         let saved = self.instances.list.iter().find(|i| i.id == id)?;
-        let switches = self.switches_typed(id);
+        let [gamemode, mangohud, dedicated_gpu] = self.switches_typed(id)?;
         Some(
             parse_commands(saved.launch.clone(), fields).map(|mut launch| {
-                if let Some([gamemode, mangohud, gpu]) = switches {
-                    launch.gamemode = gamemode;
-                    launch.mangohud = mangohud;
-                    launch.dedicated_gpu = gpu;
-                }
+                launch.gamemode = gamemode;
+                launch.mangohud = mangohud;
+                launch.dedicated_gpu = dedicated_gpu;
                 launch
             }),
         )
     }
 
+    /// Whether any field or switch differs from what the profile has saved.
+    pub(super) fn launch_changed(&self) -> bool {
+        let Some(panel) = self.launch.as_ref() else {
+            return false;
+        };
+        let Some(saved) = self.instances.list.iter().find(|i| i.id == panel.instance) else {
+            return false;
+        };
+        let l = &saved.launch;
+        if panel.switches != [l.gamemode, l.mangohud, l.dedicated_gpu] {
+            return true;
+        }
+        let Some([pre, wrapper, post, env]) = self.hooks_typed(&panel.instance) else {
+            return false;
+        };
+        pre != l.pre_launch.trim()
+            || wrapper != l.wrapper.trim()
+            || post != l.post_exit.trim()
+            || env != launch::env_line(&l.env).trim()
+    }
+
+    /// Save: writes the options and closes the dialog, or keeps it open with the reason.
     pub(super) fn save_launch(&mut self) {
         let Some(id) = self.launch.as_ref().map(|p| p.instance.clone()) else {
             return;
@@ -59,13 +125,17 @@ impl Launcher {
         let Some(parsed) = self.parsed_launch(&id) else {
             return;
         };
-        let saved = parsed.and_then(|launch| instances::edit(&id, |m| m.launch = launch));
-        let saved = saved.map(|i| {
-            self.reload_instances();
-            launch::summary(&i.launch)
-        });
-        if let Some(p) = &mut self.launch {
-            p.saved = Some(saved);
+        match parsed.and_then(|draft| instances::edit(&id, |m| m.launch = draft)) {
+            Ok(_) => {
+                self.reload_instances();
+                self.launch = None;
+                self.close_sheet();
+            }
+            Err(error) => {
+                if let Some(p) = &mut self.launch {
+                    p.error = Some(error);
+                }
+            }
         }
     }
 }

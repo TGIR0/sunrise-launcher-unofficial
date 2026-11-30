@@ -1,40 +1,92 @@
-//! Settings › Appearance: the section's state and defaults, the look a change is saved
-//! against, and the themes it lists.
+//! Settings › Appearance: the section's state and defaults, and the look a change is saved
+//! against.
 use super::*;
-use crate::paint::Palette;
+use crate::widgets::colour_picker::{Areas, Part};
 use gpui::RenderImage;
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::Arc;
-use sunrise_launcher::appearance::{self, Behind};
-use sunrise_launcher::theme_files::{self, Entry};
-use sunrise_launcher::themes::{self, Accent};
-
-pub(super) struct Choice {
-    /// What `select_theme` takes.
-    pub(super) id: String,
-    pub(super) name: SharedString,
-    pub(super) about: SharedString,
-    /// Its colours with the accent it would start with, for the preview.
-    pub(super) palette: Palette,
-}
+use sunrise_launcher::appearance::Behind;
+use sunrise_launcher::themes::hsv::Hsv;
+use sunrise_launcher::themes::library;
+use sunrise_launcher::themes::Accent;
 
 type BehindKey = (Option<String>, Option<String>, bool);
 
+/// What the theme library's one open dialog (a sheet over the window) is for.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) enum Dialog {
+    /// Editing the saved theme in `State::edit`: its name and its colours, painted as they
+    /// change.
+    Edit,
+    /// Taking a pasted code.
+    Import,
+    /// Showing the code for these themes.
+    Export {
+        code: String,
+        themes: Vec<library::Custom>,
+    },
+}
+
+/// The theme the Edit dialog is working on, and what to put back when it is cancelled.
+pub(super) struct Edit {
+    /// Its folder.
+    pub(super) slug: String,
+    /// Its name and colours when the dialog opened.
+    pub(super) start: library::Custom,
+    /// Made for this dialog ("+ New theme", Customize): Cancel deletes it again.
+    pub(super) created: bool,
+    /// The look before the dialog painted the theme: Cancel goes back to it.
+    pub(super) before: Look,
+}
+
 pub(crate) struct State {
-    /// The themes to choose from, made again when the folder is read or a choice changes.
-    pub(super) choices: Option<Vec<Choice>>,
-    pub(super) accent: line_edit::LineEdit,
-    pub(super) accent_focus: Option<FocusHandle>,
-    /// Whether the accent field had the keyboard when last drawn: leaving it takes what is typed.
-    pub(super) accent_editing: bool,
-    pub(super) panel_opacity: crate::slider::Slider,
+    /// The hex of the colour being picked, and which colour that is (an index into
+    /// `themes::library::SLOTS`): the colour whose picker is open.
+    pub(super) hex: line_edit::LineEdit,
+    pub(super) hex_focus: Option<FocusHandle>,
+    pub(super) editing: Option<usize>,
+    /// The open picker: its colour as hue, saturation and value (a grey keeps its hue), the
+    /// colour it was when it opened, where its square and bar were drawn, the part being
+    /// dragged and where the keyboard is while it is open.
+    pub(super) hsv: Hsv,
+    pub(super) before: u32,
+    pub(super) areas: Areas,
+    pub(super) dragging: Option<Part>,
+    /// A drag painted colours not written yet: they are written when it ends.
+    pub(super) unsaved: bool,
+    pub(super) picker_focus: Option<FocusHandle>,
+    /// Whether the hex field had the keyboard when last drawn: leaving it takes what is typed.
+    pub(super) hex_was_focused: bool,
+    /// The name being typed in the Edit dialog, and the code pasted for Import.
+    pub(super) name: line_edit::LineEdit,
+    pub(super) name_focus: Option<FocusHandle>,
+    pub(super) code: line_edit::LineEdit,
+    pub(super) code_focus: Option<FocusHandle>,
+    pub(super) dialog: Option<Dialog>,
+    /// Why the dialog's button failed, said in the dialog.
+    pub(super) dialog_error: Option<String>,
+    /// The dialog just opened: its text box takes the keyboard when it is first drawn.
+    pub(super) dialog_focus: bool,
+    /// The library's themes ticked for export, by folder.
+    pub(super) ticked: BTreeSet<String>,
+    /// Delete was pressed for the ticked themes and waits for its one confirmation.
+    pub(super) confirm_delete: bool,
+    /// The theme the Edit dialog is open on.
+    pub(super) edit: Option<Edit>,
+    /// A dialog closed without Done (Escape, a press outside) and what it was editing, put
+    /// back when the page is next drawn, which has the window.
+    pub(super) reverting: Option<Edit>,
+    /// The folder whose "…" menu is open, and whether Home header's menu is.
+    pub(super) more: Option<String>,
+    pub(super) header_open: bool,
     /// The keyboard's place on "Worlds on Home", and the search's request to be taken to it:
     /// whether that was done yet.
     pub(super) worlds_focus: Option<FocusHandle>,
     pub(super) worlds_asked: Option<std::rc::Rc<std::cell::Cell<bool>>>,
     /// What the last action could not do.
     pub(super) error: Option<String>,
-    /// What Reload found.
+    /// What the last action did, or why a colour isn't painted yet.
     pub(super) note: Option<String>,
     /// What is behind the pages for the settings it was worked out from (theme, picture, scenery).
     pub(super) behind: Option<(BehindKey, Behind)>,
@@ -52,11 +104,34 @@ pub(crate) struct State {
 impl Default for State {
     fn default() -> Self {
         State {
-            choices: None,
-            accent: line_edit::LineEdit::new(String::new(), 32, 18),
-            accent_focus: None,
-            accent_editing: false,
-            panel_opacity: crate::slider::Slider::default(),
+            hex: line_edit::LineEdit::new(String::new(), 8, 9),
+            hex_focus: None,
+            editing: None,
+            hsv: Hsv {
+                h: 0.,
+                s: 0.,
+                v: 0.,
+            },
+            before: 0,
+            areas: Areas::default(),
+            dragging: None,
+            unsaved: false,
+            picker_focus: None,
+            hex_was_focused: false,
+            name: line_edit::LineEdit::new(String::new(), 64, 40),
+            name_focus: None,
+            // A code for a few themes is a few hundred characters.
+            code: line_edit::LineEdit::new(String::new(), 40_000, 60),
+            code_focus: None,
+            dialog: None,
+            dialog_error: None,
+            dialog_focus: false,
+            ticked: BTreeSet::new(),
+            confirm_delete: false,
+            edit: None,
+            reverting: None,
+            more: None,
+            header_open: false,
             worlds_focus: None,
             worlds_asked: None,
             error: None,
@@ -79,6 +154,7 @@ impl State {
 
 pub(super) struct Look {
     pub(super) theme: Option<String>,
+    pub(super) appearance: backend::Appearance,
     pub(super) accent: Accent,
     pub(super) accents: std::collections::BTreeMap<String, Accent>,
     pub(super) background: Option<String>,
@@ -90,6 +166,7 @@ impl Launcher {
     pub(super) fn look(&self) -> Look {
         Look {
             theme: self.settings.theme.clone(),
+            appearance: self.settings.appearance,
             accent: self.settings.accent,
             accents: self.settings.theme_accents.clone(),
             background: self.settings.background.clone(),
@@ -97,65 +174,17 @@ impl Launcher {
             reduced_graphics: self.settings.reduced_graphics,
         }
     }
+}
 
-    /// The themes to choose from: Dawn first, Sunrise's own violet, the other built-in ones,
-    /// then the player's.
-    pub(super) fn appearance_choices(&mut self) {
-        if self.ui.settings.appearance.choices.is_some() {
-            return;
-        }
-        let tint = self.settings.glass_tint();
-        let in_use = appearance::effective_id(&self.settings);
-        let choice = |id: String, name: SharedString, about: SharedString, night, tone| {
-            // Each preview wears its theme's own accent; the one in use, the accent in use.
-            let accent = if id == in_use {
-                appearance::accent(&self.settings).rgb()
-            } else {
-                themes::own_accent(Some(&id)).rgb()
-            };
-            Choice {
-                palette: Palette::plain(night, accent, tint, tone),
-                id,
-                name,
-                about,
-            }
-        };
-        let builtin = |t: &themes::Theme| {
-            choice(
-                t.id.into(),
-                tr(t.name).into(),
-                tr(t.description).into(),
-                t.palette.copied().unwrap_or(theme::night::NIGHT),
-                Some(theme::sky_tone(t.sky)),
-            )
-        };
-        let mut all = vec![
-            builtin(&themes::DAWN_THEME),
-            choice(
-                themes::TWILIGHT.into(),
-                tr(themes::TWILIGHT_NAME).into(),
-                tr(themes::TWILIGHT_DESCRIPTION).into(),
-                theme::night::NIGHT,
-                Some(theme::twilight_tone()),
-            ),
-        ];
-        all.extend(
-            themes::THEMES
-                .iter()
-                .filter(|t| t.id != themes::DAWN_THEME.id)
-                .map(builtin),
-        );
-        for entry in theme_files::loaded().iter() {
-            if let Entry::Good(local) = entry {
-                all.push(choice(
-                    local.id(),
-                    local.name.clone().into(),
-                    trf("Your theme · {folder}", &[("folder", &local.slug)]).into(),
-                    local.roles.night(),
-                    None,
-                ));
-            }
-        }
-        self.ui.settings.appearance.choices = Some(all);
+impl Look {
+    /// Puts this look back into `settings`.
+    pub(super) fn restore(self, settings: &mut backend::Settings) {
+        settings.theme = self.theme;
+        settings.appearance = self.appearance;
+        settings.accent = self.accent;
+        settings.theme_accents = self.accents;
+        settings.background = self.background;
+        settings.scenery_on = self.scenery;
+        settings.reduced_graphics = self.reduced_graphics;
     }
 }

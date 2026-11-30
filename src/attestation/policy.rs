@@ -3,9 +3,9 @@
 use super::*;
 
 /// The shared Sunrise release workflow path trusted for registry releases.
-pub const RELEASE_WORKFLOW_PATH: &str = "sunrise-org/sunrise-mods/.github/workflows/release.yml";
+pub const RELEASE_WORKFLOW_PATH: &str = crate::config::MOD_RELEASE_WORKFLOW_PATH;
 /// Required git ref prefix on [`RELEASE_WORKFLOW_PATH`] (`refs/tags/release-v<number>`).
-pub const RELEASE_WORKFLOW_REF_PREFIX: &str = "refs/tags/release-v";
+pub const RELEASE_WORKFLOW_REF_PREFIX: &str = crate::config::MOD_RELEASE_WORKFLOW_REF_PREFIX;
 
 /// What a v2 registry release claims its attestation proves.
 #[derive(Clone, Debug, PartialEq, Eq)]

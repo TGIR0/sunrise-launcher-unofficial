@@ -2,7 +2,6 @@
 use super::discover::install_fact;
 use super::ui::*;
 use super::*;
-use crate::frame::button;
 use std::time::{Duration, SystemTime};
 pub(super) use sunrise_launcher::browser::sunrise::sources::Source;
 use sunrise_launcher::browser::sunrise::sources::{self, Catalogue};
@@ -12,7 +11,7 @@ mod jobs;
 mod project;
 
 pub(super) use jobs::Event;
-pub(super) use project::{short_sha, source_error};
+pub(super) use project::short_sha;
 
 const FRESH: Duration = Duration::from_secs(600);
 pub(super) const SOURCE_ID_CONFLICT: &str =

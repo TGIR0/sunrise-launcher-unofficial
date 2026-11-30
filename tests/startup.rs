@@ -160,18 +160,18 @@ fn cli_settings_work_with_one_mib_process_stack() {
             .output()
             .unwrap()
     };
-    let output = run(&["--json", "settings", "opening-animation", "off"]);
+    let output = run(&["--json", "settings", "cat", "off"]);
     assert_eq!(output.status.code(), Some(0), "{output:?}");
     let settings: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(settings["opening_animation"], false);
+    assert_eq!(settings["cat"], false);
     let saved: serde_json::Value =
         serde_json::from_slice(&fs::read(root.join("launcher/settings.json")).unwrap()).unwrap();
-    assert_eq!(saved["skip_opening"], true);
+    assert_eq!(saved["cat"], false);
     // Command failures still leave the process with their original exit code.
-    let refused = run(&["--json", "settings", "opening-animation", "invalid"]);
+    let refused = run(&["--json", "settings", "cat", "invalid"]);
     assert_eq!(refused.status.code(), Some(1), "{refused:?}");
     assert!(refused.stdout.is_empty(), "{refused:?}");
     let saved: serde_json::Value =
         serde_json::from_slice(&fs::read(root.join("launcher/settings.json")).unwrap()).unwrap();
-    assert_eq!(saved["skip_opening"], true);
+    assert_eq!(saved["cat"], false);
 }

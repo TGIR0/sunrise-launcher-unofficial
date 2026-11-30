@@ -35,6 +35,11 @@ fn release(fixture: &mut Fixture, version: &str, pin: char, source: &[u8]) -> Ve
 pub(super) fn configure_tool(fixture: &Fixture) {
     let runtime = fixture.root.join("sdk/runtime/bin");
     fs::create_dir_all(&runtime).unwrap();
+    fs::write(
+        fixture.root.join("sdk/sunrise-prebuilt.json"),
+        b"fixture package",
+    )
+    .unwrap();
     fs::copy(
         backend::version_dir(BUILD).join(backend::CLIENT),
         runtime.join(backend::CLIENT),

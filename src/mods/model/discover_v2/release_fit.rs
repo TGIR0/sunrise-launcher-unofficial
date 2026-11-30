@@ -47,20 +47,6 @@ impl CardFit {
         }
     }
 
-    /// The fit pill a fitting card shows.
-    pub(in crate::mods) fn fit_pill(&self) -> Option<String> {
-        match self {
-            CardFit::Fits { version } => {
-                Some(trf("{version} · Fits build", &[("version", version)]))
-            }
-            CardFit::FitsHere { version } => Some(trf(
-                "{version} · Fits build (checked on this computer)",
-                &[("version", version)],
-            )),
-            _ => None,
-        }
-    }
-
     /// Whether a card that can't be installed is drawn faded: not while its fit is being
     /// checked.
     pub(in crate::mods) fn faded(&self) -> bool {

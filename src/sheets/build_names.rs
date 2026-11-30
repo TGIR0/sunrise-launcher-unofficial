@@ -21,7 +21,7 @@ pub(crate) fn build_name(tag: &str) -> String {
     )
 }
 
-fn channel_name(channel: instances::Channel) -> &'static str {
+pub(crate) fn channel_name(channel: instances::Channel) -> &'static str {
     match channel {
         instances::Channel::Nightly => tr("Nightly"),
         instances::Channel::Stable => tr("Stable"),
@@ -48,64 +48,22 @@ pub(crate) fn dated_channel(tag: &str) -> Option<&'static str> {
         .map(|(channel, _)| channel_name(channel))
 }
 
-/// What the build menu calls a channel: the newest build it publishes.
-pub(super) fn latest_name(channel: instances::Channel) -> &'static str {
-    match channel {
-        instances::Channel::Stable => tr("Latest stable"),
-        instances::Channel::Nightly => tr("Latest nightly"),
-        instances::Channel::Dev => tr("Latest dev"),
-    }
-}
-
-/// When a build was published, from its `YYYY-MM-DD` date and `HH:MM` UTC time (empty when
-/// unknown): "13 minutes ago", "1 hour ago", "2 days ago" within a week, else "23/11/2026 16:42
-/// UTC". Without a time it counts whole days: "today", "yesterday", "2 days ago", else the date.
-pub(super) fn built_when(
-    date: &str,
-    time: &str,
-    now: chrono::DateTime<chrono::Utc>,
-) -> Option<String> {
-    use chrono::{NaiveDate, NaiveTime};
-    let day = NaiveDate::parse_from_str(date, "%Y-%m-%d").ok()?;
-    let count = |n: i64| n.to_string();
-    let Ok(clock) = NaiveTime::parse_from_str(time, "%H:%M") else {
-        return Some(match (now.date_naive() - day).num_days() {
-            ..=0 => tr("today").into(),
-            1 => tr("yesterday").into(),
-            days @ 2..=6 => trf("{days} days ago", &[("days", &count(days))]),
-            _ => day.format("%d/%m/%Y").to_string(),
-        });
-    };
-    let at = day.and_time(clock).and_utc();
-    let ago = now - at;
-    Some(match ago.num_minutes() {
-        // A clock a little behind the publisher's reads as now, not as the future.
-        ..=0 => tr("just now").into(),
-        1 => tr("1 minute ago").into(),
-        minutes @ 2..=59 => trf("{count} minutes ago", &[("count", &count(minutes))]),
-        _ => match ago.num_hours() {
-            1 => tr("1 hour ago").into(),
-            hours @ 2..=23 => trf("{count} hours ago", &[("count", &count(hours))]),
-            _ => match ago.num_days() {
-                1 => tr("1 day ago").into(),
-                days @ 2..=6 => trf("{days} days ago", &[("days", &count(days))]),
-                _ => at.format("%d/%m/%Y %H:%M UTC").to_string(),
-            },
-        },
-    })
-}
-
 impl Launcher {
-    /// When `tag` was published: the catalogue's time when it lists the build, else the date
-    /// in a dated tag.
-    pub(crate) fn build_when(&self, tag: &str) -> Option<String> {
-        let now = chrono::Utc::now();
-        match self.game_releases().iter().find(|r| r.tag == tag) {
-            Some(release) => built_when(&release.date, &release.time, now),
+    /// How old the build `tag` is, as the profile banner says it: "built today", "1 day old",
+    /// "6 days old". `None` when its date isn't known.
+    pub(crate) fn build_age(&self, tag: &str) -> Option<String> {
+        let date = match self.game_releases().iter().find(|r| r.tag == tag) {
+            Some(release) => release.date.clone(),
             None => backend::dev_date(tag)
-                .or_else(|| sunrise_launcher::nightly::date_of(tag))
-                .and_then(|date| built_when(date, "", now)),
-        }
+                .or_else(|| sunrise_launcher::nightly::date_of(tag))?
+                .to_string(),
+        };
+        let day = chrono::NaiveDate::parse_from_str(&date, "%Y-%m-%d").ok()?;
+        Some(match (chrono::Utc::now().date_naive() - day).num_days() {
+            ..=0 => tr("built today").into(),
+            1 => tr("1 day old").into(),
+            days => trf("{days} days old", &[("days", &days.to_string())]),
+        })
     }
 }
 

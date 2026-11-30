@@ -1,5 +1,7 @@
 //! Settings › Game: how the game starts.
 use super::*;
+use crate::widgets::button::secondary;
+use gpui::SharedString;
 
 impl Launcher {
     pub(super) fn settings_game(&mut self, cx: &mut Context<Self>) -> Div {
@@ -12,28 +14,27 @@ impl Launcher {
         if cfg!(target_os = "macos") {
             ways.push((WhilePlaying::Hide, crate::i18n::tr_key("Hide")));
         }
-        let ways = ways
+        let ways: Vec<(WhilePlaying, SharedString)> = ways
             .into_iter()
-            .map(|(way, label)| {
-                let pick: Choose = Rc::new(move |this, _| {
+            .map(|(way, label)| (way, tr(label).into()))
+            .collect();
+        let this = cx.entity();
+        let picker = div().child(choices(
+            "alt-while-playing",
+            &ways,
+            current,
+            move |way, _, cx| {
+                this.update(cx, |this, cx| {
                     this.settings.while_playing = way;
                     this.save_settings();
-                });
-                (tr(label).into(), way == current, pick)
-            })
-            .collect();
-        let picker = div().child(choices("alt-while-playing", ways, cx).gap(px(6.)));
+                    cx.notify();
+                })
+            },
+        ));
+        // One line for every choice, so the row keeps its height as the choice changes.
         let while_playing = row(
             tr("While you play"),
-            tr(match current {
-                WhilePlaying::Stay => "The launcher stays open beside the game.",
-                WhilePlaying::Minimize => {
-                    "The launcher goes down when the game starts, and comes back when it closes."
-                }
-                WhilePlaying::Hide => {
-                    "The launcher hides when the game starts, and comes back when it closes."
-                }
-            }),
+            tr("What the launcher does while the game runs. It comes back when the game closes."),
             picker,
         );
         let minecraft = self.settings.minecraft_dir.as_deref().map_or_else(
@@ -43,20 +44,32 @@ impl Launcher {
             },
             short,
         );
-        let source = row(
-            tr("Minecraft folder"),
-            minecraft,
-            div().child(
-                button("alt-minecraft-folder", tr("Choose…"))
-                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.choose_folder(cx))),
-            ),
-        );
+        let source =
+            row(
+                tr("Minecraft folder"),
+                minecraft,
+                div()
+                    .flex_wrap()
+                    .children(self.settings.minecraft_dir.is_some().then(|| {
+                        secondary("alt-minecraft-folder-reset", tr("Use the detected folder"))
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                // The same reset as `settings minecraft-dir default`.
+                                this.settings.minecraft_dir = None;
+                                this.save_settings();
+                                cx.notify();
+                            }))
+                    }))
+                    .child(secondary("alt-minecraft-folder", tr("Choose…")).on_click(
+                        cx.listener(|this, _: &ClickEvent, _, cx| this.choose_folder(cx)),
+                    )),
+            );
         let args = self.settings_field(
             "alt-game-args",
             self.args_focus.clone(),
             self.args_focused,
             &self.args_input,
             "For example --server-thread",
+            72.,
             |this| &mut this.args_input,
             |this| {
                 this.settings.game_args = this.args_input.text().to_string();
@@ -64,89 +77,29 @@ impl Launcher {
             },
             cx,
         );
+        // The arguments get the row's width under its words, with the copy button beside the
+        // box: laid over it, the button covered the placeholder and the text.
+        let copy = crate::widgets::motion_bits::copy_button(
+            "alt-game-args-copy",
+            tr("Copy"),
+            self.settings.game_args.clone(),
+        );
         let args = stacked(
             tr("Game arguments"),
             tr("Extra arguments for the game, passed through as they are. They apply the next time it starts."),
-            args,
-        );
-        let asking = self.ui.settings.setup;
-        let mut setup = row(
-            tr("Profiles"),
-            tr("A profile keeps its own mods, worlds and servers. Switch between profiles in the sidebar."),
-            div().child(
-                button("alt-create", tr(if asking { "Cancel" } else { "New profile…" })).on_click(
-                    cx.listener(|this, _: &ClickEvent, _, cx| {
-                        this.ui.settings.setup = !this.ui.settings.setup;
-                        this.ui.settings.note = None;
-                        cx.notify();
-                    }),
-                ),
-            ),
-        );
-        if asking {
-            let input = self.field(
-                servers_page::Field::InstanceName,
-                tr("Profile name"),
-                250.,
-                cx,
-            );
-            setup = div().flex().flex_col().gap(px(12.)).child(setup).child(
-                div().flex().items_center().gap(px(8.)).child(input).child(
-                    button("alt-create-empty", tr("Create profile")).on_click(cx.listener(
-                        |this, _: &ClickEvent, _, cx| {
-                            let name = this.servers.value(servers_page::Field::InstanceName).trim();
-                            match instances::create(name, None) {
-                                Ok(_) => {
-                                    this.reload_instances();
-                                    this.ui.settings.setup = false;
-                                    this.servers
-                                        .text(servers_page::Field::InstanceName)
-                                        .set(String::new());
-                                    this.ui.settings.note = Some(
-                                        tr("Profile created. Select it in the sidebar.").into(),
-                                    );
-                                }
-                                Err(e) => this.ui.settings.note = Some(e),
-                            };
-                            cx.notify();
-                        },
-                    )),
-                ),
-            );
-        }
-        if let Some(note) = self.ui.settings.note.clone() {
-            setup = div()
+            div()
+                .w_full()
                 .flex()
-                .flex_col()
+                .items_start()
                 .gap(px(8.))
-                .child(setup)
-                .child(hint(note));
-        }
-        let mut profiles = vec![setup];
-        if let Some(profile) = self
-            .selected_instance()
-            .filter(|p| p.kind == instances::Kind::Own && !self.location_unavailable)
-        {
-            let target = profile.clone();
-            profiles.push(row(
-                trf("Selected profile: {name}", &[("name", &target.name)]),
-                "",
-                div().child(
-                    danger(button("settings-delete-profile", tr("Delete profile…"))).on_click(
-                        cx.listener(move |this, _, _, cx| {
-                            this.confirm_profile_delete(&target);
-                            cx.notify();
-                        }),
-                    ),
-                ),
-            ));
-        }
+                .child(args.flex_1().min_w_0())
+                .child(div().flex_none().child(copy)),
+        );
         div()
             .flex()
             .flex_col()
             .gap(px(14.))
             .child(group(vec![while_playing, args]))
             .child(group(vec![source]))
-            .child(group(profiles))
     }
 }

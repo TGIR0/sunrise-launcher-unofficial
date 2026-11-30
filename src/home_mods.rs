@@ -4,8 +4,8 @@
 //! Home opens no file of a mod or a pack. It is read again when the files it was read from
 //! change ([`stamp`]).
 use super::*;
-use crate::frame::{button, Page};
-use crate::home::tabs::{self, Content};
+use crate::frame::Page;
+use crate::home::tabs::{self, Collection, Content};
 use crate::mod_icons::tile;
 use gpui::RenderImage;
 use std::collections::{HashMap, HashSet};
@@ -19,6 +19,7 @@ use sunrise_launcher::packs::{self, Kind as PackKind};
 pub(crate) enum Kind {
     Mod,
     Resource,
+    Shader,
 }
 
 /// Where a row's picture comes from.
@@ -38,7 +39,17 @@ pub(crate) enum Picture {
 pub(crate) struct PackPicture {
     path: PathBuf,
     kind: PackKind,
+    /// When the pack's file last changed, as read with the list: a later read of the same
+    /// unchanged file keeps this picture rather than decoding it again.
+    changed: Option<std::time::SystemTime>,
     thumbnail: Mutex<Thumbnail>,
+}
+
+impl PackPicture {
+    /// Whether `other` shows the same file as it was when this was read.
+    fn same_file(&self, other: &Self) -> bool {
+        self.path == other.path && self.kind == other.kind && self.changed == other.changed
+    }
 }
 
 #[derive(Default)]
@@ -114,9 +125,9 @@ fn pack_thumbnail(bytes: Vec<u8>) -> Option<Arc<RenderImage>> {
 pub(crate) enum Open {
     /// A registry mod's page, by its id.
     Project(String),
-    /// A mod the registry doesn't know: Mods › Installed, at the mod with this ID.
+    /// A mod the registry doesn't know: its own page, from the installed mod with this ID.
     Installed(String),
-    /// A pack: its shelf, at the pack that is this file.
+    /// A pack: its details sheet, for the pack that is this file.
     Pack(PackKind, String),
 }
 
@@ -134,12 +145,28 @@ pub(crate) struct Item {
     mod_version: Option<String>,
 }
 
-/// Order is carried in from the inventory: mods by name; packs by priority, then name.
+/// Order is carried in from the inventory: mods by name; resource packs by priority, then name;
+/// shader packs as the folder lists them.
 #[derive(Default)]
 struct Collections {
+    /// The mods that are on: what the launch summary and the "enabled" count read.
     mods: Vec<Item>,
     mods_off: usize,
+    /// Every mod, on or off, by name: the Mods tab lists them all, each with its switch.
+    all_mods: Vec<Item>,
     resources: Vec<Item>,
+    shaders: Vec<Item>,
+}
+
+impl Collections {
+    /// The rows of the tab of `collection`, every mod or pack on it.
+    fn items(&self, collection: Collection) -> &[Item] {
+        match collection {
+            Collection::Mods => &self.all_mods,
+            Collection::Resource => &self.resources,
+            Collection::Shader => &self.shaders,
+        }
+    }
 }
 
 impl FromIterator<Item> for Collections {
@@ -147,9 +174,16 @@ impl FromIterator<Item> for Collections {
         let mut tabs = Self::default();
         for item in items {
             match item.kind {
-                Kind::Mod if item.on => tabs.mods.push(item),
-                Kind::Mod => tabs.mods_off += 1,
+                Kind::Mod if item.on => {
+                    tabs.all_mods.push(item.clone());
+                    tabs.mods.push(item);
+                }
+                Kind::Mod => {
+                    tabs.all_mods.push(item);
+                    tabs.mods_off += 1;
+                }
                 Kind::Resource => tabs.resources.push(item),
+                Kind::Shader => tabs.shaders.push(item),
             }
         }
         tabs
@@ -226,8 +260,14 @@ pub(crate) fn read(home: &Path) -> Vec<Item> {
     }
     mods.sort_by_key(|item| item.name.to_lowercase());
     let pack = |pack: packs::Pack| Item {
-        kind: Kind::Resource,
+        kind: match pack.kind {
+            PackKind::Resource => Kind::Resource,
+            PackKind::Shader => Kind::Shader,
+        },
         picture: Picture::Pack(Arc::new(PackPicture {
+            changed: std::fs::metadata(&pack.path)
+                .and_then(|m| m.modified())
+                .ok(),
             path: pack.path,
             kind: pack.kind,
             thumbnail: Mutex::default(),
@@ -247,8 +287,10 @@ pub(crate) fn read(home: &Path) -> Vec<Item> {
         .map(|(i, file)| (file, i))
         .collect();
     resource.sort_by_key(|p| rank.get(&p.file).copied().unwrap_or(usize::MAX));
+    let shaders = packs::list_with(home, PackKind::Shader, packs::Pictures::None);
     mods.into_iter()
         .chain(resource.into_iter().map(pack))
+        .chain(shaders.into_iter().map(pack))
         .collect()
 }
 
@@ -372,6 +414,11 @@ pub(crate) struct Inventory {
     stale: bool,
     drawn: Option<Instant>,
     watched: bool,
+    /// A pack was switched on Home: the next published list keeps the packs' places, so the
+    /// card flipped doesn't move to another row.
+    keep_order: bool,
+    /// The pack Remove… asked about, while its question is up (`details::pack_remove_sheet`).
+    remove_pack: Option<(Collection, Item)>,
 }
 
 /// Home drawn again after this long checks the files once more: the player was elsewhere.
@@ -380,6 +427,13 @@ const AWAY: Duration = Duration::from_secs(1);
 const WATCH: Duration = Duration::from_secs(2);
 
 impl Inventory {
+    /// How many items the Home tab `collection` lists, once the files were read.
+    pub(crate) fn count(&self, collection: crate::home::tabs::Collection) -> usize {
+        self.snapshot
+            .as_deref()
+            .map_or(0, |snapshot| snapshot.tabs.items(collection).len())
+    }
+
     pub(crate) fn launch(&self) -> Option<&LaunchSummary> {
         self.snapshot.as_deref().map(|snapshot| &snapshot.launch)
     }
@@ -418,7 +472,13 @@ impl Inventory {
         }
         self.reading = false;
         match read {
-            Some((stamp, snapshot)) => {
+            Some((stamp, mut snapshot)) => {
+                if let Some(old) = &self.snapshot {
+                    if std::mem::take(&mut self.keep_order) {
+                        keep_order(&old.tabs.resources, &mut snapshot.tabs.resources);
+                    }
+                    keep_pictures(old, &mut snapshot);
+                }
                 self.revision += 1;
                 self.stamp = stamp;
                 self.snapshot.replace(Arc::new(snapshot))
@@ -431,10 +491,54 @@ impl Inventory {
     }
 }
 
-/// Release superseded pack thumbnails from the window's sprite atlas on its next frame.
-fn retire(snapshot: &Snapshot, pictures: &mut crate::picture_cache::Pictures) {
-    for item in &snapshot.tabs.resources {
+/// Puts `new` in the order of `old` when both hold the same packs.
+fn keep_order(old: &[Item], new: &mut [Item]) {
+    if old.len() != new.len() {
+        return;
+    }
+    let place: HashMap<&str, usize> = old
+        .iter()
+        .enumerate()
+        .map(|(at, item)| (item.id.as_str(), at))
+        .collect();
+    if new.iter().any(|item| !place.contains_key(item.id.as_str())) {
+        return;
+    }
+    new.sort_by_key(|item| place[item.id.as_str()]);
+}
+
+/// Gives each pack in `new` the picture `old` already has of the same unchanged file, so a
+/// read after a switch or a rename shows the cards as they were, with no placeholder between.
+fn keep_pictures(old: &Snapshot, new: &mut Snapshot) {
+    let had: HashMap<&str, &Arc<PackPicture>> = old
+        .tabs
+        .resources
+        .iter()
+        .chain(&old.tabs.shaders)
+        .filter_map(|item| match &item.picture {
+            Picture::Pack(art) => Some((item.id.as_str(), art)),
+            _ => None,
+        })
+        .collect();
+    let tabs = &mut new.tabs;
+    for item in tabs.resources.iter_mut().chain(tabs.shaders.iter_mut()) {
         if let Picture::Pack(art) = &item.picture {
+            if let Some(kept) = had.get(item.id.as_str()).filter(|kept| kept.same_file(art)) {
+                item.picture = Picture::Pack(Arc::clone(kept));
+            }
+        }
+    }
+}
+
+/// Release superseded pack thumbnails from the window's sprite atlas on its next frame; a
+/// picture the shown snapshot still uses (`keep_pictures`) stays.
+fn retire(snapshot: &Snapshot, pictures: &mut crate::picture_cache::Pictures) {
+    for item in snapshot.tabs.resources.iter().chain(&snapshot.tabs.shaders) {
+        if let Picture::Pack(art) = &item.picture {
+            // Held by the new snapshot too: still on screen.
+            if Arc::strong_count(art) > 1 {
+                continue;
+            }
             if let Thumbnail::Ready(Some(image)) = &*recover(&art.thumbnail) {
                 pictures.retire(image.clone());
             }
@@ -442,585 +546,15 @@ fn retire(snapshot: &Snapshot, pictures: &mut crate::picture_cache::Pictures) {
     }
 }
 
-const PICTURE: f32 = 30.;
+/// A card's picture, as large as a world's.
+const PICTURE: f32 = 40.;
 
-impl Launcher {
-    fn open_home_item(&mut self, open: Open) {
-        match open {
-            Open::Project(id) => self.mods_show_project(id),
-            Open::Installed(id) => self.open_installed(crate::mods::Installed::Mod(id)),
-            Open::Pack(kind, file) => self.open_installed(crate::mods::Installed::Pack(kind, file)),
-        }
-    }
-
-    /// Refresh what the selected profile has installed off-thread. Home and the status strip
-    /// read the same answer; no launch summary reads a file while drawing.
-    pub(crate) fn refresh_home_inventory(&mut self, cx: &mut Context<Self>) {
-        let Some(instance) = self.selected_instance() else {
-            if let Some(old) = self.ui.home.mods.snapshot.take() {
-                retire(&old, &mut self.pictures);
-            }
-            // Invalidate any answer for the previously selected profile.
-            if self.ui.home.mods.query.take().is_some() {
-                self.ui.home.mods.generation += 1;
-            }
-            return;
-        };
-        let query = Query {
-            home: instance.home.clone(),
-            version: self.version_of(instance).cloned(),
-            profile: instance.native_profile,
-        };
-        let mods = &mut self.ui.home.mods;
-        if mods.query.as_ref() != Some(&query) {
-            if let Some(old) = mods.snapshot.take() {
-                retire(&old, &mut self.pictures);
-            }
-        }
-        if let Some((generation, known)) = mods.draw(&query, Instant::now()) {
-            let task = cx
-                .background_executor()
-                .spawn(async move { read_changed(&query, &known) });
-            cx.spawn(async move |this, cx| {
-                let read = task.await;
-                let _ = this.update(cx, |this, cx| {
-                    if this.ui.home.mods.generation != generation {
-                        return;
-                    }
-                    let changed = read.is_some();
-                    if let Some(old) = this.ui.home.mods.took(generation, read) {
-                        retire(&old, &mut this.pictures);
-                    }
-                    if changed {
-                        cx.notify();
-                    }
-                });
-            })
-            .detach();
-        }
-        if !std::mem::replace(&mut self.ui.home.mods.watched, true) {
-            // While Home shows, its files are looked at now and then, never while drawing: a
-            // change made elsewhere (the game, the command line) reaches the column.
-            cx.spawn(async move |this, cx| loop {
-                cx.background_executor().timer(WATCH).await;
-                let Ok(shown) = this.update(cx, |this, _| {
-                    let mods = &this.ui.home.mods;
-                    if this.ui.page != Page::Home || mods.reading {
-                        return None;
-                    }
-                    Some((mods.query.clone()?, mods.generation, mods.stamp.clone()))
-                }) else {
-                    break;
-                };
-                let Some((query, generation, known)) = shown else {
-                    continue;
-                };
-                let now = cx
-                    .background_executor()
-                    .spawn(async move { stamp(&query) })
-                    .await;
-                if now != known {
-                    let _ = this.update(cx, |this, cx| {
-                        if this.ui.home.mods.generation == generation {
-                            this.ui.home.mods.stale = true;
-                            cx.notify();
-                        }
-                    });
-                }
-            })
-            .detach();
-        }
-    }
-
-    /// Home reads the same row facts as Installed, once per inventory or registry change.
-    pub(crate) fn home_installed_tab(&mut self, packs: bool, cx: &mut Context<Self>) -> Content {
-        use crate::mods::Installed;
-        let manage = if packs {
-            button("home-manage-resource", tr("Manage resource packs")).on_click(cx.listener(
-                |this, _, _, cx| {
-                    this.open_installed(Installed::Shelf(PackKind::Resource));
-                    cx.notify();
-                },
-            ))
-        } else {
-            button("home-manage-mods", tr("Manage mods")).on_click(cx.listener(|this, _, _, cx| {
-                this.open_installed(Installed::Mods);
-                cx.notify();
-            }))
-        };
-        let Some(snapshot) = self.ui.home.mods.snapshot.clone() else {
-            return Content {
-                count: None,
-                turned_off: 0,
-                manage: Some(manage),
-                items: div(),
-            };
-        };
-        let list = if packs {
-            &snapshot.tabs.resources
-        } else {
-            &snapshot.tabs.mods
-        };
-        let turned_off = if packs { 0 } else { snapshot.tabs.mods_off };
-        if list.is_empty() {
-            let items = if packs {
-                tabs::empty(
-                    "package-01",
-                    tr("No resource packs yet"),
-                    tr("Resource packs you add to this profile show up here."),
-                    Some(
-                        button("home-find-packs", tr("Find resource packs")).on_click(cx.listener(
-                            |this, _, _, cx| {
-                                this.show_resource_pack_discover();
-                                cx.notify();
-                            },
-                        )),
-                    ),
-                )
-            } else if turned_off == 0 {
-                tabs::empty(
-                    "puzzle",
-                    tr("No mods yet"),
-                    tr("Mods you add to this profile show up here."),
-                    Some(
-                        button("home-browse-mods", tr("Find mods")).on_click(cx.listener(
-                            |this, _, _, cx| {
-                                this.show_discover();
-                                cx.notify();
-                            },
-                        )),
-                    ),
-                )
-            } else {
-                div()
-                    .flex_1()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(crate::home::muted(tr("No mods turned on")))
-            };
-            return Content {
-                count: Some(0),
-                turned_off,
-                manage: (turned_off > 0).then_some(manage),
-                items,
-            };
-        }
-        let mod_facts = (!packs).then(|| self.home_mod_facts(self.ui.home.mods.revision));
-        let (built, place) = self.home_installed_list(packs, list.len());
-        let index = (!packs).then(sunrise::v2::shown_index).flatten();
-        // No catalogue read yet this run: fetch it so registry mods get their icons, as the Mods
-        // pages do.
-        if !packs
-            && index.is_none()
-            && list[built.clone()]
-                .iter()
-                .any(|item| matches!(item.picture, Picture::Project(_)))
-        {
-            self.ensure_v2_catalog(false);
-        }
-        let mut rows = div().flex().flex_col();
-        let mut priority = list[..built.start].iter().filter(|item| item.on).count();
-        for item in &list[built] {
-            let picture = match &item.picture {
-                Picture::Project(project) => tile(
-                    index
-                        .as_ref()
-                        .and_then(|catalog| Some(catalog.index.project(project)?.icon.clone()))
-                        .and_then(|icon| {
-                            self.v2_mod_image(
-                                project,
-                                &icon,
-                                sunrise_launcher::browser::images::ROW,
-                            )
-                        }),
-                    &item.id,
-                    &item.name,
-                    PICTURE,
-                ),
-                Picture::Local { package, source } => {
-                    let listing = if let Some(origin) = source {
-                        self.read_nightly_catalogue(false);
-                        self.source_listing(origin)
-                    } else {
-                        None
-                    };
-                    if let Some(source) = listing {
-                        self.source_tile(
-                            source,
-                            None,
-                            self.nightly_catalogue_current(),
-                            package.clone(),
-                            PICTURE,
-                            cx,
-                        )
-                    } else {
-                        tile(package.clone(), &item.id, &item.name, PICTURE)
-                    }
-                }
-                Picture::Pack(art) => tile(art.show(cx), &item.id, &item.name, PICTURE),
-            };
-            let (detail, badge, state) = if packs {
-                let status = if item.on {
-                    priority += 1;
-                    trf(
-                        "Enabled · {priority}",
-                        &[("priority", &priority.to_string())],
-                    )
-                } else {
-                    tr("Off").to_owned()
-                };
-                (None, None, Some(status))
-            } else {
-                let fact = mod_facts.as_ref().and_then(|facts| facts.get(&item.id));
-                let kind = fact.map(|fact| fact.kind).filter(|kind| !kind.is_empty());
-                let badge = fact.and_then(|fact| fact.badge).or(item.manual_badge);
-                (
-                    kind.map(str::to_owned),
-                    badge,
-                    fact.and_then(|fact| fact.status.clone()),
-                )
-            };
-            let open = item.open.clone();
-            rows = rows.child(self.home_overview_row(
-                tabs::RowDisplay {
-                    id: format!("home-item:{:?}:{}", item.kind, item.id).into(),
-                    picture: picture.into_any_element(),
-                    title: item.name.clone(),
-                    detail,
-                    badge,
-                    tail: state,
-                },
-                cx,
-                move |this, _| this.open_home_item(open.clone()),
-            ));
-        }
-        Content {
-            count: Some(list.len()),
-            turned_off,
-            manage: Some(manage),
-            items: place(rows),
-        }
-    }
-}
+mod add;
+mod cards;
+mod details;
+mod menu;
+mod update_sheet;
+mod view;
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn item(name: &str, kind: Kind, on: bool) -> Item {
-        Item {
-            id: name.to_lowercase(),
-            name: name.into(),
-            kind,
-            picture: Picture::Local {
-                package: None,
-                source: None,
-            },
-            open: Open::Installed(name.into()),
-            on,
-            manual_badge: None,
-            mod_version: (kind == Kind::Mod).then(|| "1.0.0".into()),
-        }
-    }
-
-    fn names(list: &[Item]) -> Vec<&str> {
-        list.iter().map(|i| i.name.as_str()).collect()
-    }
-
-    #[test]
-    fn only_a_paint_sized_thumbnail_reaches_the_renderer() {
-        let png = |wide: u32, tall: u32| {
-            let mut bytes = Vec::new();
-            image::RgbaImage::from_pixel(wide, tall, image::Rgba([220, 80, 40, 255]))
-                .write_to(
-                    &mut std::io::Cursor::new(&mut bytes),
-                    image::ImageFormat::Png,
-                )
-                .unwrap();
-            assert!(
-                bytes.len() < 4 << 20,
-                "under the pack entry's compressed read cap"
-            );
-            bytes
-        };
-        let art = pack_thumbnail(png(1024, 64)).expect("an ordinary large PNG is resized");
-        assert_eq!((art.size(0).width.0, art.size(0).height.0), (60, 60));
-        assert!(
-            pack_thumbnail(png(4097, 1)).is_none(),
-            "reject over-limit dimensions"
-        );
-    }
-
-    #[test]
-    fn the_mod_tab_lists_enabled_mods_and_keeps_off_packs_in_the_pack_tab() {
-        let tabs: Collections = [
-            item("Lanternlight", Kind::Mod, true),
-            item("Trailmarks", Kind::Mod, false),
-            item("Quiet Rain", Kind::Mod, true),
-            item("Soft Edges", Kind::Resource, true),
-            item("Old Paper", Kind::Resource, false),
-        ]
-        .into_iter()
-        .collect();
-        assert_eq!(names(&tabs.mods), ["Lanternlight", "Quiet Rain"]);
-        assert_eq!(tabs.mods_off, 1);
-        assert_eq!(names(&tabs.resources), ["Soft Edges", "Old Paper"]);
-        assert!(!tabs.resources[1].on);
-    }
-
-    fn query(path: impl Into<PathBuf>) -> Query {
-        Query {
-            home: path.into(),
-            version: None,
-            profile: native_mods::Profile::default(),
-        }
-    }
-
-    #[test]
-    fn the_profiles_list_is_read_once_and_again_only_when_asked() {
-        let a = query("/profiles/a");
-        let start = Instant::now();
-        let mut kept = Inventory::default();
-        let (generation, stamp) = kept.draw(&a, start).unwrap();
-        assert!(stamp.is_empty() && kept.snapshot.is_none());
-        assert!(kept.draw(&a, start).is_none(), "one read at a time");
-        kept.took(
-            generation,
-            Some((
-                "one".into(),
-                Snapshot {
-                    tabs: [item("Lanternlight", Kind::Mod, true)]
-                        .into_iter()
-                        .collect(),
-                    launch: LaunchSummary::default(),
-                },
-            )),
-        );
-        let soon = start + Duration::from_millis(100);
-        let shown = kept.snapshot.clone().unwrap();
-        assert!(kept.draw(&a, soon).is_none(), "a redraw reads nothing");
-        kept.stale = true;
-        let (generation, known) = kept.draw(&a, soon).unwrap();
-        assert_eq!(known, "one");
-        kept.took(generation, None);
-        assert!(
-            Arc::ptr_eq(kept.snapshot.as_ref().unwrap(), &shown),
-            "unchanged: kept"
-        );
-        let later = soon + AWAY + Duration::from_millis(1);
-        assert_eq!(kept.draw(&a, later).unwrap().1, "one");
-    }
-
-    #[test]
-    fn going_back_to_a_profile_does_not_accept_its_old_in_flight_answer() {
-        let (a, b) = (query("/profiles/a"), query("/profiles/b"));
-        let now = Instant::now();
-        let mut kept = Inventory::default();
-        let first_a = kept.draw(&a, now).unwrap().0;
-        let for_b = kept.draw(&b, now).unwrap().0;
-        let second_a = kept.draw(&a, now).unwrap().0;
-        kept.took(for_b, None);
-        kept.took(first_a, Some(("old-a".into(), Snapshot::default())));
-        assert!(kept.snapshot.is_none());
-        assert!(
-            kept.reading,
-            "older answers can't clear the new read's flag"
-        );
-        kept.took(second_a, Some(("new-a".into(), Snapshot::default())));
-        kept.took(first_a, Some(("old-a".into(), Snapshot::default())));
-        assert_eq!(kept.stamp, "new-a");
-        assert!(kept.snapshot.is_some() && !kept.reading);
-    }
-
-    /// A profile's game folder with one resource pack and one registry mod, both on.
-    fn profile(name: &str) -> PathBuf {
-        use std::io::Write as _;
-        let home = std::env::temp_dir().join(format!(
-            "sunrise-launcher-home-mods-{name}-{}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&home);
-        std::fs::create_dir_all(home.join("resourcepacks")).unwrap();
-        let file = std::fs::File::create(home.join("resourcepacks/Soft Edges.zip")).unwrap();
-        let mut zip = zip::ZipWriter::new(file);
-        zip.start_file("pack.mcmeta", zip::write::SimpleFileOptions::default())
-            .unwrap();
-        zip.write_all(br#"{"pack":{"pack_format":99,"description":"made for the test"}}"#)
-            .unwrap();
-        zip.finish().unwrap();
-        std::fs::write(
-            home.join("options.txt"),
-            "resourcePacks:[\"vanilla\",\"file/Soft Edges.zip\"]\n",
-        )
-        .unwrap();
-        std::fs::create_dir_all(home.join("sunrise-native-mods")).unwrap();
-        std::fs::write(
-            home.join("sunrise-native-mods/lanternlight.smod"),
-            b"placeholder",
-        )
-        .unwrap();
-        std::fs::write(home.join("sunrise-mods.txt"), "mod.lanternlight:true\n").unwrap();
-        std::fs::write(
-            home.join("mod-browser.json"),
-            serde_json::json!({"entries": [{
-                "source": "sunrise", "project": "lanternlight", "slug": "lanternlight",
-                "title": "Lanternlight", "kind": "mod", "version": "1.0.0", "number": "1.0.0",
-                "file": "sunrise-native-mods/lanternlight.smod",
-                "checksum": format!("SHA-256:{}", "0".repeat(64)), "page": "", "dependency": false,
-            }]})
-            .to_string(),
-        )
-        .unwrap();
-        home
-    }
-
-    #[test]
-    fn the_watched_snapshot_updates_pack_mod_and_launch_state_together() {
-        let home = profile("cli");
-        let mut query = query(&home);
-        query.version = Some("test-base".into());
-        std::fs::write(
-            home.join("native-left-out.json"),
-            r#"{
-            "base": "test-base",
-            "left_out": [
-                {"id": "lanternlight", "version": "1.0.0", "why": "did-not-build"},
-                {"id": "lanternlight", "version": "0.9.0", "why": "did-not-build"},
-                {"id": "absent", "version": "1.0.0", "why": "did-not-build"}
-            ]
-        }"#,
-        )
-        .unwrap();
-        let mut kept = Inventory::default();
-        let now = Instant::now();
-        let (generation, known) = kept.draw(&query, now).unwrap();
-        kept.took(generation, read_changed(&query, &known));
-        let snapshot = kept.snapshot.as_deref().unwrap();
-        assert_eq!(names(&snapshot.tabs.mods), ["Lanternlight"]);
-        assert_eq!(names(&snapshot.tabs.resources), ["Soft Edges.zip"]);
-        assert_eq!(snapshot.tabs.mods_off, 0);
-        assert!(snapshot.tabs.resources[0].on);
-        assert_eq!(
-            snapshot.launch.mods_off, 1,
-            "only the enabled recorded version"
-        );
-        assert!(read_changed(&query, &kept.stamp).is_none());
-
-        // `sunrise-launcher packs off` and `mods disable` use these same setters.
-        let pack = packs::find(&home, PackKind::Resource, "Soft Edges.zip").unwrap();
-        packs::set_enabled(&home, &pack, false).unwrap();
-        mod_list::set_enabled(&home, "lanternlight", false).unwrap();
-        assert_eq!(
-            kept.launch().unwrap().mods_off,
-            1,
-            "launch redraw reads only its current snapshot"
-        );
-        assert_ne!(stamp(&query), kept.stamp);
-        kept.stale = true;
-        let (generation, known) = kept.draw(&query, now).unwrap();
-        kept.took(generation, read_changed(&query, &known));
-        let snapshot = kept.snapshot.as_deref().unwrap();
-        assert!(snapshot.tabs.mods.is_empty());
-        assert_eq!(snapshot.tabs.mods_off, 1);
-        assert!(!snapshot.tabs.resources[0].on);
-        assert_eq!(snapshot.launch.mods_off, 0);
-        std::fs::remove_dir_all(&home).unwrap();
-    }
-
-    #[test]
-    fn home_read_marks_manual_from_source_and_local_mods_with_badges() {
-        use sunrise_launcher::github_mods::{
-            install_local_packages, read_local_folder, read_local_smod,
-        };
-        use sunrise_launcher_smod::Package;
-
-        let dir = tempfile::tempdir().unwrap();
-        let home = dir.path().join("profile");
-        let smod = dir.path().join("local-mod.smod");
-        let bytes = Package::write_files(
-            "id = 'local_mod'\nname = 'Local Mod'\nversion = '0.1.0'\napi = '0.2'\nside = 'both'\n",
-            &[],
-        )
-        .unwrap();
-        std::fs::write(&smod, &bytes).unwrap();
-        let local_pkg = read_local_smod(&smod).unwrap();
-
-        let repo = dir.path().join("repo-mod");
-        std::fs::create_dir_all(&repo).unwrap();
-        std::fs::write(
-            repo.join("sunrise-mod.toml"),
-            "id = 'repo_mod'\nname = 'Repo Mod'\nversion = '0.2.0'\napi = '0.2'\nside = 'both'\n",
-        )
-        .unwrap();
-        let folder_pkgs = read_local_folder(&repo).unwrap();
-
-        install_local_packages(&home, &[local_pkg]).unwrap();
-        install_local_packages(&home, &folder_pkgs).unwrap();
-
-        let items = read(&home);
-        let local_item = items.iter().find(|i| i.id == "local_mod").unwrap();
-        let repo_item = items.iter().find(|i| i.id == "repo_mod").unwrap();
-        assert_eq!(
-            local_item.manual_badge,
-            Some(crate::mods::ManualBadge::Local)
-        );
-        assert_eq!(
-            repo_item.manual_badge,
-            Some(crate::mods::ManualBadge::FromSource)
-        );
-    }
-
-    #[test]
-    fn switch_held_mods_count_as_turned_off_on_home() {
-        let home = profile("held");
-        let extra = sunrise_launcher_smod::Package::write_files(
-            "id='creature'\nname='Creature Library'\nversion='1.0.0'\napi='0.2'\nside='both'\ncapabilities=['registries']\n",
-            &[],
-        )
-        .unwrap();
-        let mods_dir = home.join("sunrise-mods");
-        std::fs::create_dir_all(&mods_dir).unwrap();
-        std::fs::write(mods_dir.join("creature.smod"), &extra).unwrap();
-        std::fs::create_dir_all(home.join("mod-browser")).unwrap();
-        std::fs::write(
-            home.join("mod-browser/active-build.json"),
-            serde_json::json!({
-                "version": 1,
-                "profile": vec![1u8; 16],
-                "generation": 1,
-                "base": {"tag": "dev-2026-11-22-bbbbbbb", "executable": vec![2u8; 32], "runtime": vec![2u8; 32]},
-                "executable": {"tag": "dev-2026-11-22-bbbbbbb", "executable": vec![2u8; 32], "runtime": vec![2u8; 32]},
-                "resources": {"primary": vec![3u8; 32], "accelerator": null},
-                "inputs": vec![4u8; 32],
-                "receipts": [{
-                    "id": vec![5u8; 16],
-                    "waiting_for_update": [{
-                        "id": "creature",
-                        "title": "Creature Library",
-                        "digest": vec![6u8; 32],
-                        "root": "content",
-                        "leaf": "creature.smod",
-                        "source": {"kind": "local", "version": "1.0.0"},
-                        "enabled_before": true,
-                        "reason": {"kind": "unproved", "build": "dev-2026-11-22-bbbbbbb"}
-                    }],
-                    "removed": [],
-                    "acknowledged": false
-                }]
-            })
-            .to_string(),
-        )
-        .unwrap();
-        assert!(
-            sunrise_launcher::managed_play::Active::read_pointer(&home)
-                .unwrap()
-                .is_some(),
-            "fixture pointer must parse"
-        );
-        let tabs: Collections = read(&home).into_iter().collect();
-        assert_eq!(names(&tabs.mods), ["Lanternlight"]);
-        assert_eq!(tabs.mods_off, 1);
-        std::fs::remove_dir_all(&home).unwrap();
-    }
-}
+mod tests;

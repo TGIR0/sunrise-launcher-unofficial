@@ -16,7 +16,7 @@ use std::sync::OnceLock;
 /// the identity platform's end-session page for personal accounts, the endpoint the sign-in's own
 /// device code and token requests use. It signs out of login.live.com and comes back to
 /// Microsoft's own signed-out page; `login.live.com/logout.srf` opened alone goes on to msn.com.
-pub const LOGOUT_URL: &str = "https://login.microsoftonline.com/consumers/oauth2/v2.0/logout";
+pub const LOGOUT_URL: &str = crate::config::MICROSOFT_LOGOUT_URL;
 
 /// A browser that has a private-window flag.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

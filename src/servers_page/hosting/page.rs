@@ -1,48 +1,82 @@
-//! The hosting page's layout: the list of servers, one server's page and its tabs.
+//! One hosted server's page and its tabs (the list of servers is Home's Servers tab).
 use super::widgets::*;
 use super::*;
+use crate::widgets::button::secondary;
+use crate::widgets::{chip, nav};
+use gpui::SharedString;
 
 impl Launcher {
-    /// Escape closes the Create dialog, or takes back a delete that was being confirmed.
+    /// Escape closes the card menu or its dialog, the Create dialog, or takes back a delete that
+    /// was being confirmed.
     pub(crate) fn hosting_escape(&mut self) -> bool {
+        if self.servers.menu.take().is_some() {
+            crate::widgets::tooltip::menus_changed();
+            return true;
+        }
+        if self.servers.dialog.take().is_some() {
+            return true;
+        }
         if self.servers.confirm_delete {
             self.servers.confirm_delete = false;
             return true;
         }
-        if self.servers.create.is_none() || self.servers.creating {
+        if self.servers.create.is_none() {
             return false;
+        }
+        // An open dropdown of the Create dialog goes first.
+        if self
+            .servers
+            .create
+            .as_mut()
+            .is_some_and(|c| c.menu.take().is_some())
+        {
+            return true;
         }
         self.servers.create = None;
         self.servers.problem = None;
         true
     }
 
+    /// Whether a hosted server's page has a server to show: it opens from a card on Home's
+    /// Servers tab, and the page has nothing without one.
+    pub(crate) fn hosted_open(&self) -> bool {
+        self.servers
+            .open
+            .as_ref()
+            .is_some_and(|dir| self.servers.list.iter().any(|e| &e.dir == dir))
+    }
+
+    /// The open server's name, for the page's title.
+    pub(crate) fn hosted_title(&self) -> String {
+        let open = self.servers.open.as_ref();
+        self.servers
+            .list
+            .iter()
+            .find(|e| Some(&e.dir) == open)
+            .map(|e| e.name.clone())
+            .unwrap_or_default()
+    }
+
+    /// Back to Home's Servers tab, where the server's card is.
+    pub(crate) fn leave_hosted(&mut self) {
+        self.servers.open = None;
+        self.servers.reset_public_lookup();
+        self.servers.polled = None;
+        self.servers.problem = None;
+        self.servers.note = None;
+        self.show_saved_servers();
+    }
+
     pub(crate) fn hosting(&mut self, cx: &mut Context<Self>) -> AnyElement {
-        if !self.servers.loaded {
-            self.servers.list = servers::list();
-            self.servers.modes.clear();
-            self.servers.loaded = true;
-            if self.servers.open.is_none() && self.servers.list.len() == 1 {
-                let dir = self.servers.list[0].dir.clone();
-                self.open_server(dir);
-            }
-        }
+        self.load_hosted();
         let open = self
             .servers
             .open
             .clone()
             .filter(|dir| self.servers.list.iter().any(|e| &e.dir == dir));
-        // The list of servers fills the page, as Versions' does; one server's page keeps its
-        // width.
-        let listing = open.is_none();
         let body = match open {
             Some(dir) => self.host_server(&dir, cx),
-            None => {
-                if self.servers.open.take().is_some() {
-                    self.servers.reset_public_lookup();
-                }
-                self.host_list(cx)
-            }
+            None => div(),
         };
         crate::scrollbar::Scrollbar::page("host")
             .wrap(
@@ -55,19 +89,14 @@ impl Launcher {
                     .pt(px(18.))
                     .pb(px(24.))
                     .text_color(rgb(palette().text))
-                    .child(
-                        body.when(!listing, |b| b.max_w(px(1180.)))
-                            .flex()
-                            .flex_col()
-                            .gap(px(18.)),
-                    ),
+                    .child(body.max_w(px(1180.)).flex().flex_col().gap(px(18.))),
                 &self.theme,
             )
             .size_full()
             .into_any_element()
     }
 
-    fn host_problem(&self, cx: &mut Context<Self>) -> Option<Div> {
+    pub(super) fn host_problem(&self, cx: &mut Context<Self>) -> Option<Div> {
         let (p, settings_for) = if let Some(problem) = &self.servers.problem {
             (problem.clone(), None)
         } else {
@@ -109,102 +138,10 @@ impl Launcher {
                 self.servers.problem = None;
                 self.servers.create = None;
                 self.navigate(crate::frame::Page::Home);
-                self.play_game(crate::launcher_play::PlayDestination::Home);
+                self.play_from_home();
             }
             fix => self.fix(fix, cx),
         }
-    }
-
-    fn host_list(&mut self, cx: &mut Context<Self>) -> Div {
-        let creating = self.servers.creating;
-        let mut page = div()
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(4.))
-                    .child(hint(tr(
-                        "Host a world for your friends on this computer. Create a server, press Start, and give them the address.",
-                    ))),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(8.))
-                    .child(primary(self.host_button(
-                        "host-create",
-                        tr("Create a server"),
-                        true,
-                        cx,
-                        |this, cx| this.open_create(cx),
-                    )))
-                    .child(self.host_button(
-                        "host-add",
-                        tr("Add a server folder…"),
-                        !creating,
-                        cx,
-                        |this, cx| this.add_server_folder(cx),
-                    )),
-            )
-            .children(
-                self.host_problem(cx)
-                    .filter(|_| self.servers.create.is_none()),
-            );
-        if self.servers.list.is_empty() {
-            return page.child(card().p(px(20.)).child(hint(tr("No server yet."))));
-        }
-        let mut rows = Vec::new();
-        for (i, e) in self.servers.list.clone().into_iter().enumerate() {
-            let status = self
-                .servers
-                .statuses
-                .get(&e.dir)
-                .cloned()
-                .unwrap_or_else(Status::stopped);
-            let detail = if status.running() {
-                format!(
-                    "{} · {}",
-                    phase_label(&status),
-                    trf(
-                        "{online} of {max} players",
-                        &[
-                            ("online", &status.players.len().to_string()),
-                            ("max", &status.max_players.unwrap_or(0).to_string()),
-                        ]
-                    )
-                )
-            } else {
-                format!("{} · {}", self.servers.stopped_line(&e.dir), short(&e.dir))
-            };
-            let dir = e.dir.clone();
-            rows.push(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(12.))
-                    .child(dot(phase_color(&status)))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .flex()
-                            .flex_col()
-                            .gap(px(2.))
-                            .child(div().font_weight(FontWeight::SEMIBOLD).child(e.name))
-                            .child(hint(detail)),
-                    )
-                    .child(self.host_button(
-                        ElementId::named_usize("host-open", i),
-                        tr("Open"),
-                        true,
-                        cx,
-                        move |this, _| this.open_server(dir.clone()),
-                    )),
-            );
-        }
-        page = page.child(group(rows));
-        page
     }
 
     fn host_server(&mut self, dir: &Path, cx: &mut Context<Self>) -> Div {
@@ -233,12 +170,15 @@ impl Launcher {
             // Only a server the engine reported stopped: an unknown status (not polled yet, or a
             // failed poll) may be a server started elsewhere, which Start would claim as this
             // launcher's and stop when it quits.
-            let stopped = status.phase == "stopped";
-            primary(
-                self.host_button("host-start", tr("Start"), idle && stopped, cx, |this, _| {
+            let why = start_off_reason(&status, idle);
+            let start =
+                self.host_primary("host-start", tr("Start"), why.is_none(), cx, |this, _| {
                     this.start_server()
-                }),
-            )
+                });
+            match why {
+                Some(why) => start.tooltip(crate::widgets::tooltip::tip(tr(why))),
+                None => start,
+            }
         };
         let restart = self.host_button(
             "host-restart",
@@ -260,6 +200,8 @@ impl Launcher {
             },
         );
         let folder = dir.to_path_buf();
+        let (listener, _) = self.servers.share_address(&status);
+        let address = self.share_text(listener);
         let head = div()
             .flex()
             .items_center()
@@ -270,15 +212,40 @@ impl Launcher {
                     .min_w_0()
                     .flex()
                     .flex_col()
-                    .gap(px(4.))
+                    .gap(px(6.))
                     .child(title(name))
                     .child(
                         div()
                             .flex()
+                            .flex_wrap()
                             .items_center()
-                            .gap(px(8.))
-                            .child(dot(phase_color(&status)))
-                            .child(hint(said)),
+                            .gap(px(10.))
+                            .child(chip::tag(
+                                said,
+                                if running {
+                                    chip::Kind::Selected
+                                } else {
+                                    chip::Kind::Neutral
+                                },
+                            ))
+                            .children(address.map(|address| {
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.))
+                                    .child(
+                                        div()
+                                            .font_family(theme::MONO)
+                                            .text_size(px(tokens::LABEL))
+                                            .text_color(rgb(palette().muted))
+                                            .child(address.clone()),
+                                    )
+                                    .child(crate::widgets::motion_bits::copy_button(
+                                        "host-header-copy",
+                                        tr("Copy"),
+                                        address,
+                                    ))
+                            })),
                     ),
             )
             .child(
@@ -288,7 +255,7 @@ impl Launcher {
                     .gap(px(6.))
                     // One height along the row: Start is the field's height, so are the rest.
                     .child(
-                        button("host-folder", tr("Open folder"))
+                        secondary("host-folder", tr("Open folder"))
                             .h(px(tokens::FIELD))
                             .on_click(move |_, _, cx| crate::toast::open(cx, &folder)),
                     )
@@ -302,31 +269,6 @@ impl Launcher {
                     ),
             );
         let mut page = div();
-        if self.servers.list.len() > 1 {
-            page = page.child(
-                div().flex().child(
-                    div()
-                        .id("host-back")
-                        .reach()
-                        .flex()
-                        .items_center()
-                        .gap(px(8.))
-                        .text_size(px(tokens::LABEL))
-                        .text_color(rgb(palette().muted))
-                        .cursor_pointer()
-                        .child("‹")
-                        .child(tr("All servers"))
-                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                            this.servers.open = None;
-                            this.servers.reset_public_lookup();
-                            this.servers.polled = None;
-                            this.servers.problem = None;
-                            this.servers.note = None;
-                            cx.notify();
-                        })),
-                ),
-            );
-        }
         page = page.child(head);
         if status.crashes > 0 {
             let last = status
@@ -334,13 +276,43 @@ impl Launcher {
                 .as_ref()
                 .map(|c| trf(" Last: {crash}.", &[("crash", c)]))
                 .unwrap_or_default();
-            page = page.child(hint(format!(
+            let said = hint(format!(
                 "{}{last}",
                 trf(
                     "The game crashed {count} times and was restarted by itself.",
                     &[("count", &status.crashes.to_string())],
                 )
-            )));
+            ));
+            // A server that is down after a crash can be started again, and its log says why.
+            page = page.child(if running {
+                said
+            } else {
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(12.))
+                    .child(said)
+                    .child(self.host_button(
+                        "host-crash-log",
+                        tr("Open the logs"),
+                        true,
+                        cx,
+                        |this, cx| this.host_fix(Fix::ShowLog, cx),
+                    ))
+            });
+        }
+        if status.phase == "unknown" {
+            page = page.child(notice(
+                palette().warning,
+                tr("The server's status can't be read right now, so Start stays off in case it is already running."),
+                div().child(self.host_button(
+                    "host-status-retry",
+                    tr("Check again"),
+                    true,
+                    cx,
+                    |this, _| this.refresh_hosted(),
+                )),
+            ));
         }
         if let Some(doing) = &self.servers.busy {
             let last = self.servers.job_log.back().cloned().unwrap_or_default();
@@ -381,22 +353,23 @@ impl Launcher {
             ));
         }
         let chosen = self.servers.tab;
-        let tabs = TABS
+        let tabs: Vec<(Tab, SharedString)> = TABS
             .into_iter()
-            .map(|(tab, name)| {
-                let pick: Choose = Rc::new(move |this, _| {
+            .map(|(tab, name)| (tab, tr(name).into()))
+            .collect();
+        let this = cx.entity();
+        let tabs = div()
+            .flex()
+            .child(nav::tabs("host-tab", &tabs, chosen, move |tab, _, cx| {
+                this.update(cx, |this, cx| {
                     if this.servers.tab == Tab::Overview && tab != Tab::Overview {
                         this.servers.reset_public_lookup();
                     }
                     this.servers.tab = tab;
                     this.servers.confirm_restore = None;
-                });
-                (tr(name).into(), tab == chosen, pick)
-            })
-            .collect();
-        let tabs = div()
-            .flex()
-            .child(choices("host-tab", tabs, cx).gap(px(6.)));
+                    cx.notify();
+                })
+            }));
         let body = match self.servers.tab {
             Tab::Overview => self.host_overview(&status, cx),
             Tab::Players => self.host_players(dir, &status, cx),
@@ -433,8 +406,8 @@ impl Launcher {
                 if on {
                     format!(
                         "{} / {}",
-                        status.players.len(),
-                        status.max_players.unwrap_or(0)
+                        crate::join::group_digits(status.players.len() as u64),
+                        crate::join::group_digits(status.max_players.unwrap_or(0))
                     )
                 } else {
                     dash()
@@ -463,13 +436,7 @@ impl Launcher {
                 }),
                 tr("Memory"),
             ));
-        let mut right = div()
-            .flex_1()
-            .min_w_0()
-            .flex()
-            .flex_col()
-            .gap(px(14.))
-            .child(stats);
+        let mut right = div().flex_1().min_w_0().flex().flex_col().gap(px(14.));
         if !status.players.is_empty() {
             let mut who = div().flex().flex_wrap().gap(px(14.));
             for p in status.players.clone() {
@@ -492,21 +459,23 @@ impl Launcher {
         }
         right = right.child(self.host_console(on, cx));
         let sharing = self.hosting_share(listener, cx);
-        div()
-            .flex()
-            .items_start()
-            .gap(px(14.))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .flex()
-                    .flex_col()
-                    .gap(px(14.))
-                    .child(here)
-                    .child(sharing),
-            )
-            .child(right)
+        div().flex().flex_col().gap(px(14.)).child(stats).child(
+            div()
+                .flex()
+                .items_start()
+                .gap(px(14.))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap(px(14.))
+                        .child(here)
+                        .child(sharing),
+                )
+                .child(right),
+        )
     }
 
     fn host_backups(&mut self, status: &Status, cx: &mut Context<Self>) -> Div {
@@ -521,7 +490,7 @@ impl Launcher {
             } else {
                 "Zips the world and the server's settings into its backups folder."
             }),
-            div().child(primary(self.host_button(
+            div().child(self.host_primary(
                 "host-backup-now",
                 tr("Back up now"),
                 idle,
@@ -529,7 +498,7 @@ impl Launcher {
                 |this, _| {
                     this.server_command(crate::i18n::tr_key("Backing up"), vec!["backup".into()])
                 },
-            ))),
+            )),
         );
         if self.older_sunrise() {
             return div()
@@ -568,7 +537,12 @@ impl Launcher {
                 "The world is back as it was on {when}. The one it replaced is in the backups folder.",
                 &[("when", &when)],
             );
-            let restore = self.host_button(
+            let restore = self.host_action(
+                if confirming {
+                    crate::widgets::button::Style::Danger
+                } else {
+                    crate::widgets::button::Style::Secondary
+                },
                 ElementId::named_usize("host-restore", i),
                 tr(if confirming {
                     "Replace the world"
@@ -615,7 +589,7 @@ impl Launcher {
                 } else {
                     detail
                 },
-                actions.child(if confirming { danger(restore) } else { restore }),
+                actions.child(restore),
             ));
         }
         div()
@@ -662,7 +636,7 @@ impl Launcher {
             (None, None, None) => trf("Sunrise {release}.", &[("release", &release)]),
         };
         let control = match available {
-            Some(tag) => primary(self.host_button(
+            Some(tag) => self.host_primary(
                 "host-update-now",
                 tr("Update now"),
                 idle,
@@ -680,7 +654,7 @@ impl Launcher {
                             });
                     }
                 },
-            )),
+            ),
             None => {
                 let checking = self.servers.checking;
                 self.host_button(

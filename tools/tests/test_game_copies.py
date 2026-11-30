@@ -124,6 +124,7 @@ SAME_CODE = (
     )),
     ("crates/sunrise-attestation/Cargo.toml", "crates/attestation/Cargo.toml", (
         ("[dependencies]", "publish = false\n[dependencies]"),
+        ("[lints]\nworkspace = true", ""),
     )),
 )
 

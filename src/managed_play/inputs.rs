@@ -161,7 +161,17 @@ pub(super) fn check_browser_rows(home: &Path, packages: &[ScannedPackage]) -> Re
             continue;
         }
         let row: Row = serde_json::from_value(raw.clone()).map_err(|e| at(&path, e))?;
-        let package = by_file.get(relative).ok_or_else(|| unsettled!())?;
+        let Some(package) = by_file.get(relative) else {
+            if !index::browser_state::in_folders(file) {
+                return Err(unsettled!());
+            }
+            let target = home.join(relative);
+            match fs::symlink_metadata(&target) {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Ok(_) => return Err(unsettled!()),
+                Err(e) => return Err(at(&target, e)),
+            }
+        };
         let id = &package.manifest.id;
         let id_ok = if row.mod_id.is_some() {
             row.mod_id.as_deref() == Some(id.as_str()) && row.is_v2_registry()
@@ -235,5 +245,80 @@ mod tests {
         let error = scan_packages(home).unwrap_err();
         assert!(error.contains("cargo sunrise-mod build"), "{error}");
         assert!(error.contains(&native.display().to_string()), "{error}");
+    }
+
+    #[test]
+    fn missing_file_browser_row_does_not_block_play_while_corrupt_or_mismatched_present_file_still_fails(
+    ) {
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path();
+        let mods = home.join(mod_list::DIR);
+        fs::create_dir_all(&mods).unwrap();
+        let body = format!(
+            "id='lantern'\nname='Lantern'\nversion='1.0.0'\napi='{}'\ncapabilities=['registries']\n",
+            manifest::API
+        );
+        let bytes = manifest::Package::write_files(&body, &[]).unwrap();
+        fs::write(mods.join("lantern.smod"), &bytes).unwrap();
+        let rows = serde_json::json!({
+            "entries": [
+                {
+                    "source": "sunrise",
+                    "project": "lantern",
+                    "slug": "lantern",
+                    "title": "Lantern",
+                    "kind": "mod",
+                    "version": "1.0.0",
+                    "number": "1.0.0",
+                    "file": format!("{}/lantern.smod", mod_list::DIR),
+                    "checksum": format!("SHA-256:{}", index::sha256(&bytes)),
+                    "page": "",
+                    "dependency": false,
+                },
+                {
+                    "source": "sunrise",
+                    "project": "ironfurnaces",
+                    "slug": "ironfurnaces",
+                    "title": "Iron Furnaces",
+                    "kind": "mod",
+                    "version": "1.0.0",
+                    "number": "1.0.0",
+                    "file": format!("{}/ironfurnaces.smod", mod_list::NATIVE_DIR),
+                    "checksum": format!("SHA-256:{}", "0".repeat(64)),
+                    "page": "",
+                    "dependency": false,
+                },
+            ]
+        });
+        fs::write(
+            home.join(index::browser_state::MANIFEST),
+            serde_json::to_vec(&rows).unwrap(),
+        )
+        .unwrap();
+
+        // Missing file for ironfurnaces must not block Play; lantern still passes.
+        let packages = scan_packages(home).unwrap();
+        check_browser_rows(home, &packages).unwrap();
+
+        // A corrupt present .smod at the claimed path still fails before Play.
+        let native = home.join(mod_list::NATIVE_DIR);
+        fs::create_dir_all(&native).unwrap();
+        let claimed = native.join("ironfurnaces.smod");
+        fs::write(&claimed, b"corrupt archive bytes").unwrap();
+        assert!(scan_packages(home).is_err());
+
+        // A non-.smod file occupying the claimed path still fails check_browser_rows.
+        fs::remove_file(&claimed).unwrap();
+        let wrong_id = format!(
+            "id='other_mod'\nname='Other'\nversion='1.0.0'\napi='{}'\ncapabilities=['registries']\n",
+            manifest::API
+        );
+        fs::write(
+            &claimed,
+            manifest::Package::write_files(&wrong_id, &[]).unwrap(),
+        )
+        .unwrap();
+        let packages = scan_packages(home).unwrap();
+        assert!(check_browser_rows(home, &packages).is_err());
     }
 }

@@ -142,7 +142,7 @@ pub enum SourceError {
 impl std::fmt::Display for SourceError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Cancelled => f.write_str(tr("Source build canceled. Nothing was changed.")),
+            Self::Cancelled => f.write_str(tr("Source build cancelled. Nothing was changed.")),
             Self::Github(Failure::RepositoryUnavailable) => {
                 f.write_str(tr("This repository is private, removed or moved."))
             }

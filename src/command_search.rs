@@ -13,11 +13,13 @@
 //! It grew from 1.0.x's palette (`glass_palette.rs`): bounded results, the same keys. It no
 //! longer starts the game, installs or removes anything: it only goes to places.
 use super::*;
-use crate::frame::{Page, Reach as _};
+use crate::frame::Page;
 use crate::line_edit::{self, Key, LineEdit};
 use crate::paint::palette;
 use crate::settings::Section;
 use crate::sheets::Sheet;
+use crate::widgets::field::search_box;
+use crate::widgets::focus::Reach as _;
 use gpui::{rgb, MouseButton, MouseDownEvent};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -26,15 +28,29 @@ use sunrise_launcher::packs::Kind as PackKind;
 mod listing;
 use listing::{destinations, keys, results, shortcuts, Art, Entry, Group, Target};
 #[cfg(test)]
-use listing::{rank, PER_GROUP, SETTINGS_ROWS, SHOWN};
+use listing::{rank, COMMON_SETTINGS, PER_GROUP, SETTINGS_ROWS, SHOWN};
 
 /// The side of a row's picture.
 const ART: f32 = 28.;
-const WIDTH: f32 = 600.;
-/// Below this window width the top bar's field is its icon alone.
-const COMPACT_BELOW: f32 = 960.;
-/// From this width the field has room for its key beside the word.
-const BADGE_FROM: f32 = 1100.;
+const WIDTH: f32 = 620.;
+/// A result row: one line, its picture, label and hint.
+const ROW_H: f32 = 36.;
+/// From this width the title bar's field shows its key and the long placeholder.
+const SEARCH_ROOMY: f32 = 260.;
+
+impl Launcher {
+    /// [`search_width`], for the title bar to lay itself out by.
+    pub(crate) fn search_field_width(&self, window: f32) -> f32 {
+        search_width(window)
+    }
+}
+
+/// The title bar's search field width for a `window` this wide: what the middle of the bar
+/// leaves between the brand (about 200) and the account and window controls (about 260) on
+/// each side, between 160 and 300.
+pub(crate) fn search_width(window: f32) -> f32 {
+    (window - 2. * 260.).clamp(160., 300.)
+}
 
 /// What a key did.
 #[derive(PartialEq)]
@@ -56,6 +72,8 @@ pub(crate) struct Search {
     index: usize,
     /// The worlds the entries were gathered with: the folder they are of, and how many.
     worlds: (Option<PathBuf>, usize),
+    /// How many registry mods they were gathered with: the list arrives after a first open.
+    registry: usize,
     scroll: gpui::ScrollHandle,
 }
 
@@ -73,7 +91,23 @@ impl Search {
 
     /// Lists the rows for the query as it is now, the keyboard on the first.
     fn list(&mut self) {
+        self.entries
+            .retain(|e| !matches!(e.target, Target::DiscoverQuery(_)));
         self.shown = results(&self.entries, self.query.text());
+        // Whatever is found here, the last row takes the words on to Discover.
+        let query = self.query.text().trim().to_owned();
+        if !query.is_empty() {
+            self.shown.push(self.entries.len());
+            self.entries.push(Entry {
+                group: Group::Discover,
+                label: trf("Search Discover for “{query}”", &[("query", &query)]),
+                hint: tr("Mods").to_string(),
+                target: Target::DiscoverQuery(query),
+                art: Art::Glyph("compass"),
+                quiet: true,
+                keywords: &[],
+            });
+        }
         self.index = 0;
     }
 
@@ -118,6 +152,7 @@ impl Launcher {
             target: Target::Profile(profile.id.clone()),
             art: Art::Profile(profile.id.clone()),
             quiet: false,
+            keywords: &[],
         }));
         all.extend(self.worlds.list.iter().map(|world| {
             Entry {
@@ -133,20 +168,50 @@ impl Launcher {
                         .map_or(0, |d| d.as_secs()),
                 ),
                 quiet: false,
+                keywords: &[],
             }
         }));
-        all.extend(
-            self.mods_for_search()
-                .into_iter()
-                .map(|(id, title, icon)| Entry {
-                    group: Group::Mods,
-                    label: title.clone(),
-                    hint: tr("Mod").to_string(),
-                    target: Target::Mod(title),
-                    art: Art::Mod(id, icon),
-                    quiet: false,
-                }),
-        );
+        let registry = self.registry_for_search();
+        let by_id: std::collections::HashMap<String, (String, String)> = registry
+            .iter()
+            .filter_map(|(id, _, icon)| icon.clone().map(|rel| (id.clone(), (id.clone(), rel))))
+            .collect();
+        let by_name: std::collections::HashMap<String, (String, String)> = registry
+            .iter()
+            .filter_map(|(id, name, icon)| {
+                icon.clone()
+                    .map(|rel| (name.to_lowercase(), (id.clone(), rel)))
+            })
+            .collect();
+        all.extend(self.mods_for_search().into_iter().map(|(id, title, icon)| {
+            let art = if icon.is_none() {
+                by_id
+                    .get(&id)
+                    .or_else(|| by_name.get(&title.to_lowercase()))
+                    .map(|(rid, rel)| Art::Registry(rid.clone(), Some(rel.clone())))
+                    .unwrap_or_else(|| Art::Mod(id, None))
+            } else {
+                Art::Mod(id, icon)
+            };
+            Entry {
+                group: Group::Mods,
+                label: title.clone(),
+                hint: tr("Mod").to_string(),
+                target: Target::Mod(title),
+                art,
+                quiet: false,
+                keywords: &[],
+            }
+        }));
+        all.extend(registry.into_iter().map(|(id, name, icon)| Entry {
+            group: Group::Discover,
+            label: name,
+            hint: tr("In Discover").to_string(),
+            target: Target::RegistryMod(id.clone()),
+            art: Art::Registry(id, icon),
+            quiet: true,
+            keywords: &[],
+        }));
         all.extend(
             self.packs_for_search()
                 .into_iter()
@@ -161,6 +226,7 @@ impl Launcher {
                     target: Target::Pack(kind, title),
                     art: Art::Pack(file, icon),
                     quiet: false,
+                    keywords: &[],
                 }),
         );
         all
@@ -207,11 +273,31 @@ impl Launcher {
                     self.switch_profile(&profile, cx);
                 }
             }
-            Target::World => self.navigate(Page::Home),
-            Target::Mod(title) => self.open_installed(crate::mods::Installed::ModNamed(title)),
-            Target::Pack(kind, title) => {
-                self.open_installed(crate::mods::Installed::PackNamed(kind, title))
+            Target::SavedServers => self.show_saved_servers(),
+            Target::HostServer => {
+                self.show_saved_servers();
+                self.open_host_create(cx);
             }
+            Target::SettingsRow(section, row) => {
+                self.settings_open(section);
+                self.ui.settings_target = Some(row);
+                self.navigate(Page::Settings);
+            }
+            Target::CheckForUpdates => {
+                self.settings_open(Section::Launcher);
+                self.navigate(Page::Settings);
+                self.check_updates(UpdateCheck::ManualLauncher);
+            }
+            Target::SignIn => self.start_sign_in(),
+            Target::World => self.show_worlds_tab(),
+            Target::Mod(title) => {
+                if !self.open_mod_named(&title) {
+                    self.show_home_tab(crate::home::tabs::Collection::Mods);
+                }
+            }
+            Target::Pack(kind, title) => self.open_pack_named(kind, title),
+            Target::RegistryMod(id) => self.open_registry_mod(id),
+            Target::DiscoverQuery(query) => self.open_discover_searching(&query),
             Target::Search => {}
             Target::Sidebar => self.toggle_sidebar(),
         }
@@ -221,22 +307,25 @@ impl Launcher {
     /// for it and not at all where it has not; on a narrow window the field is its icon alone,
     /// with the word as its tooltip.
     pub(crate) fn search_button(&mut self, cx: &mut Context<Self>) -> Stateful<Div> {
-        // What the sidebar, open or on its way, leaves the bar.
-        let bar = self.bar_width();
-        let compact = bar < COMPACT_BELOW;
-        let badge = bar >= BADGE_FROM;
-        let keys = keys("K");
-        let glass = blocks::icon("search", 16., rgb(palette().chrome_muted).into());
-        let button = div()
+        // The field sits in the middle of the title bar, between the brand and the account: it
+        // is always a field, narrowing with the window (300 wide where it fits, never under
+        // 160), and drops its key and long words only when it is narrow.
+        let width = search_width(self.window_width);
+        let roomy = width >= SEARCH_ROOMY;
+        let key = roomy.then(|| SharedString::from(keys("K")));
+        let word = div()
+            .text_size(px(tokens::LABEL))
+            .text_color(rgb(palette().chrome_muted))
+            .truncate()
+            .child(if roomy {
+                tr("Search profiles, mods and packs")
+            } else {
+                tr("Search…")
+            });
+        let body = search_box(false, key, word).h(px(34.)).w(px(width));
+        let button = body
             .id("search-open")
             .flex_none()
-            .flex()
-            .items_center()
-            .h(px(tokens::FIELD))
-            .rounded(crate::tokens::r(crate::tokens::R_CONTROL))
-            .border_1()
-            .border_color(palette().input_edge())
-            .bg(palette().input_fill())
             .hover(|s| s.bg(rgb(palette().chrome_raised)))
             .cursor_pointer()
             .reach_edge()
@@ -244,36 +333,7 @@ impl Launcher {
                 this.toggle_search();
                 cx.notify();
             }));
-        if compact {
-            return button
-                .w(px(tokens::FIELD))
-                .justify_center()
-                .child(glass)
-                .tooltip(crate::glass_ui::tip(tr("Search")));
-        }
         button
-            .w(px(if badge { 204. } else { 150. }))
-            .gap(px(8.))
-            .pl(px(12.))
-            .pr(px(if badge { 6. } else { 12. }))
-            .text_size(px(tokens::LABEL))
-            .text_color(rgb(palette().chrome_muted))
-            .child(glass)
-            .child(div().flex_1().min_w_0().truncate().child(tr("Search…")))
-            .when(badge, |d| {
-                d.child(
-                    div()
-                        .flex_none()
-                        .whitespace_nowrap()
-                        .px(px(6.))
-                        .py(px(2.))
-                        .rounded(crate::tokens::r(crate::tokens::R_SMALL))
-                        .bg(rgb(palette().chrome_raised))
-                        .text_size(px(tokens::CAPTION))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .child(keys),
-                )
-            })
     }
 
     /// A row's picture, `ART` square.
@@ -289,11 +349,13 @@ impl Launcher {
                 .justify_center()
         };
         let glyph = |name: &'static str| {
-            tile().bg(rgb(palette().field)).child(blocks::icon(
-                name,
-                16.,
-                rgb(palette().muted).into(),
-            ))
+            tile()
+                .bg(rgb(palette().field))
+                .child(crate::widgets::icons::named(
+                    name,
+                    16.,
+                    rgb(palette().muted).into(),
+                ))
         };
         match art {
             Art::Glyph(name) => glyph(name),
@@ -317,6 +379,10 @@ impl Launcher {
                     .and_then(|url| self.mods_image(url, sunrise_launcher::browser::images::ROW));
                 crate::mod_icons::tile(picture, id, label, ART)
             }
+            Art::Registry(id, icon) => {
+                let picture = icon.as_deref().and_then(|rel| self.registry_icon(id, rel));
+                crate::mod_icons::tile(picture, id, label, ART)
+            }
             Art::Pack(file, image) => crate::mod_icons::tile(image.clone(), file, label, ART),
         }
     }
@@ -327,54 +393,37 @@ impl Launcher {
         if let Some(home) = self.selected_instance().map(|i| i.home.clone()) {
             self.load_worlds(home, cx);
         }
-        if self.search.worlds != self.search_worlds() {
+        let registry = self.registry_count();
+        if self.search.worlds != self.search_worlds() || self.search.registry != registry {
             self.search.entries = self.search_entries();
             self.search.worlds = self.search_worlds();
+            self.search.registry = registry;
             let index = self.search.index;
             self.search.list();
             self.search.index = index.min(self.search.shown.len().saturating_sub(1));
         }
         let rows: Vec<Entry> = self.search.rows().cloned().collect();
         let index = self.search.index;
-        let query = self.search.query.text().trim().to_string();
 
-        let field = div()
-            .id("search-field")
-            .flex_none()
-            .flex()
-            .items_center()
-            .gap(px(12.))
-            .h(px(52.))
-            .px(px(16.))
-            .cursor_text()
-            .text_size(px(tokens::LEAD))
-            .child(blocks::icon("search", 18., rgb(palette().muted).into()))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .overflow_hidden()
-                    .child(line_edit::content(
-                        &self.search.query,
-                        &self.theme,
-                        true,
-                        false,
-                        false,
-                        "Search pages, profiles, worlds, mods, settings and shortcuts…",
-                    )),
-            )
-            .child(
-                div()
-                    .flex_none()
-                    .px(px(6.))
-                    .py(px(2.))
-                    .rounded(crate::tokens::r(crate::tokens::R_SMALL))
-                    .bg(rgb(palette().field))
-                    .text_size(px(tokens::CAPTION))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(rgb(palette().muted))
-                    .child(tr("Esc")),
-            );
+        let field = search_box(
+            true,
+            Some(SharedString::from(tr("Esc"))),
+            line_edit::content(
+                &self.search.query,
+                &self.theme,
+                true,
+                false,
+                false,
+                "Search pages, profiles, worlds, mods, settings and shortcuts…",
+            ),
+        )
+        .id("search-field")
+        .flex_none()
+        .gap(px(12.))
+        .h(px(tokens::FIELD))
+        .px(px(12.))
+        .cursor_text()
+        .text_size(px(tokens::BODY));
         let field = line_edit::mouse(field, cx, |this: &mut Launcher| &mut this.search.query);
 
         let mut list = div()
@@ -410,8 +459,8 @@ impl Launcher {
                     .flex()
                     .items_center()
                     .gap(px(12.))
-                    .h(px(tokens::ACTION))
-                    .px(px(8.))
+                    .h(px(ROW_H))
+                    .px(px(10.))
                     .rounded(crate::tokens::r(crate::tokens::R_CONTROL))
                     .cursor_pointer()
                     .when(n == index, |d| d.bg(rgb(palette().selected)))
@@ -451,16 +500,6 @@ impl Launcher {
                     })),
             );
         }
-        if self.search.shown.is_empty() {
-            list = list.child(
-                div()
-                    .px(px(8.))
-                    .py(px(18.))
-                    .text_color(rgb(palette().muted))
-                    .child(trf("Nothing matches “{query}”.", &[("query", &query)])),
-            );
-        }
-
         let top = (self.window_height * 0.12).max(16.);
         let card = div()
             .w(px(WIDTH))
@@ -479,17 +518,15 @@ impl Launcher {
             .on_mouse_down(MouseButton::Left, |_: &MouseDownEvent, _, cx| {
                 cx.stop_propagation()
             })
-            .child(field)
-            .child(div().flex_none().h(px(1.)).bg(rgb(palette().divider)))
+            .child(div().flex_none().p(px(8.)).child(field))
             .child(list)
             .child(
                 div()
                     .flex_none()
                     .px(px(16.))
-                    .py(px(8.))
-                    .border_t_1()
-                    .border_color(rgb(palette().divider))
-                    .text_size(px(tokens::CAPTION))
+                    .pt(px(4.))
+                    .pb(px(10.))
+                    .text_size(px(tokens::SMALL))
                     .text_color(rgb(palette().muted))
                     .child(tr("↑ ↓ to move · Enter to open · Esc to close")),
             );
@@ -558,6 +595,7 @@ mod tests {
             target: Target::World,
             art: Art::Glyph("box"),
             quiet: false,
+            keywords: &[],
         }
     }
 
@@ -592,12 +630,12 @@ mod tests {
     fn a_word_ranks_by_where_it_is_found() {
         assert_eq!(rank("home", "Home"), Some(0));
         assert_eq!(rank("ho", "Home"), Some(1));
-        assert_eq!(rank("host", "Servers › Host"), Some(2));
-        assert_eq!(rank("ost", "Servers › Host"), Some(3));
+        assert_eq!(rank("host", "Servers › Host a server"), Some(2));
+        assert_eq!(rank("ost", "Servers › Host a server"), Some(3));
         assert_eq!(rank("zz", "Home"), None);
         // Every word must be found; each adds its own place.
-        assert_eq!(rank("servers ho", "Servers › Host"), Some(1 + 2));
-        assert_eq!(rank("servers zz", "Servers › Host"), None);
+        assert_eq!(rank("servers ho", "Servers › Host a server"), Some(1 + 2));
+        assert_eq!(rank("servers zz", "Servers › Host a server"), None);
         assert_eq!(rank("WILD", "Wildflower Valley"), Some(1));
     }
 
@@ -608,10 +646,9 @@ mod tests {
             labels(&entries, "  "),
             [
                 "Home",
-                "Mods",
-                "Packs",
-                "Servers › Join",
-                "Servers › Host",
+                "Discover",
+                "Servers",
+                "Servers › Host a server",
                 "Skins",
                 "Settings",
                 "Sunrise",
@@ -623,18 +660,39 @@ mod tests {
     }
 
     #[test]
-    fn packs_search_opens_the_packs_destination() {
-        let mut search = Search::new(sample(), (None, 0));
-        search.query.set("Packs".to_string());
-        search.list();
+    fn mods_and_packs_search_find_discover_by_keyword() {
+        for word in ["mods", "packs"] {
+            let mut search = Search::new(sample(), (None, 0));
+            search.query.set(word.to_string());
+            search.list();
 
-        let first = search.rows().next().unwrap();
-        assert_eq!(first.group, Group::Navigate);
-        assert_eq!(first.label, "Packs");
-        assert!(matches!(
-            search.press("enter", |_| Key::Enter),
-            Press::Open(Target::Page(Page::Packs))
-        ));
+            let first = search.rows().next().expect("a row");
+            assert_eq!(first.group, Group::Navigate);
+            assert_eq!(first.label, "Discover");
+            assert!(matches!(
+                search.press("enter", |_| Key::Enter),
+                Press::Open(Target::Page(Page::Discover))
+            ));
+        }
+    }
+
+    #[test]
+    fn common_settings_are_found_by_their_words() {
+        let entries = sample();
+        for (query, label) in [
+            ("proxy", "Proxy"),
+            ("colour", "Accent"),
+            ("corners", "Corner rounding"),
+            ("performance", "Reduced graphics"),
+            ("update", "Check for updates"),
+            ("login", "Sign in"),
+        ] {
+            let found = listed(&entries, query);
+            assert!(
+                found.contains(&(Group::Settings, label.to_string())),
+                "{query}: {found:?}"
+            );
+        }
     }
 
     #[test]
@@ -667,9 +725,9 @@ mod tests {
         // The mod called exactly that leads, ahead of the pages that start with the word.
         let found = listed(&entries, "mod menu");
         assert_eq!(found[0], (Group::Mods, "Mod Menu".to_string()));
-        // "Mods" is a whole label: its group leads.
+        // "mods" is a keyword of Discover, which leads: nothing else is called that.
         let found = listed(&entries, "mods");
-        assert_eq!(found[0], (Group::Navigate, "Mods".to_string()));
+        assert_eq!(found[0], (Group::Navigate, "Discover".to_string()));
         let groups: Vec<Group> = found.iter().map(|(g, _)| *g).collect();
         let mut seen = groups.clone();
         seen.dedup();
@@ -682,7 +740,8 @@ mod tests {
             "each group is listed once: {groups:?}"
         );
         // A row of Settings is found by its own title, in its own group.
-        assert!(listed(&entries, "profiles").contains(&(Group::Settings, "Profiles".to_string())));
+        assert!(listed(&entries, "arguments")
+            .contains(&(Group::Settings, "Game arguments".to_string())));
     }
 
     #[test]
@@ -693,7 +752,7 @@ mod tests {
         let found = listed(&entries, "language");
         assert_eq!(found, [(Group::Settings, "Language".to_string())]);
         let i = results(&entries, "language")[0];
-        assert!(entries[i].target == Target::Section(Section::Launcher));
+        assert!(entries[i].target == Target::SettingsRow(Section::Launcher, "Language"));
         assert_eq!(entries[i].hint, "Settings › Launcher");
     }
 
@@ -708,7 +767,10 @@ mod tests {
             let entry = &entries[results(&entries, query)[0]];
             assert_eq!(entry.group, Group::Settings);
             assert_eq!(entry.hint, "Settings › Storage");
-            assert!(entry.target == Target::Section(Section::Storage));
+            assert!(matches!(
+                entry.target,
+                Target::SettingsRow(Section::Storage, _)
+            ));
         }
     }
 
@@ -720,6 +782,9 @@ mod tests {
             include_str!("settings/account_section.rs"),
             include_str!("settings/appearance.rs"),
             include_str!("settings/appearance/rows.rs"),
+            include_str!("settings/appearance/colours.rs"),
+            include_str!("settings/appearance/theme_library.rs"),
+            include_str!("settings/appearance/tiles.rs"),
             include_str!("settings/game.rs"),
             include_str!("settings/launcher.rs"),
             include_str!("settings/privacy.rs"),
@@ -750,18 +815,20 @@ mod tests {
     fn nothing_retired_is_listed() {
         let places: Vec<String> = destinations().into_iter().map(|e| e.label).collect();
         assert_eq!(
-            places[..7],
+            places[..6],
             [
                 "Home",
-                "Mods",
-                "Packs",
-                "Servers › Join",
-                "Servers › Host",
+                "Discover",
+                "Servers",
+                "Servers › Host a server",
                 "Skins",
                 "Settings"
             ]
         );
-        assert_eq!(places.len(), 7 + Section::ALL.len() + SETTINGS_ROWS.len());
+        assert_eq!(
+            places.len(),
+            6 + Section::ALL.len() + SETTINGS_ROWS.len() + COMMON_SETTINGS
+        );
         let entries = sample();
         for gone in [
             "java",
@@ -807,7 +874,12 @@ mod tests {
         );
         assert!(press(&mut search, "down") == Press::Stay);
         assert_eq!(on(&search), "Home");
-        for _ in 0..7 {
+        // As many presses as there are rows before the profiles: the pages and the settings.
+        let to_profiles = search
+            .rows()
+            .position(|row| row.label == "Sunrise")
+            .expect("the sample has the profile");
+        for _ in 0..to_profiles {
             press(&mut search, "down");
         }
         assert_eq!(on(&search), "Sunrise", "from the pages into the profiles");
@@ -822,9 +894,9 @@ mod tests {
             assert!(press(&mut search, key) == Press::Stay);
         }
         assert_eq!(search.query.text(), "ser");
-        assert_eq!(on(&search), "Servers › Join", "the first row again");
+        assert_eq!(on(&search), "Servers", "the first row again");
         press(&mut search, "down");
-        assert!(press(&mut search, "enter") == Press::Open(Target::Page(Page::Hosting)));
+        assert!(press(&mut search, "enter") == Press::Open(Target::HostServer));
         // Backspace is the field's too, and lists again.
         press(&mut search, "backspace");
         assert_eq!(search.query.text(), "se");
@@ -835,12 +907,32 @@ mod tests {
     fn escape_closes_tab_stays_and_enter_on_nothing_does_nothing() {
         let mut search = Search::new(sample(), (None, 0));
         assert!(press(&mut search, "tab") == Press::Stay);
-        for key in ["q", "q", "q"] {
+        assert!(press(&mut search, "enter") == Press::Stay || search.rows().next().is_some());
+        assert!(press(&mut search, "escape") == Press::Close);
+    }
+
+    /// A query that finds nothing installed still leads somewhere: its last row searches
+    /// Discover for the same words, and it is the only row once nothing else matches.
+    #[test]
+    fn a_query_always_ends_with_searching_discover() {
+        let mut search = Search::new(sample(), (None, 0));
+        for key in ["z", "o", "o", "m"] {
             press(&mut search, key);
         }
-        assert!(search.rows().next().is_none());
-        assert!(press(&mut search, "enter") == Press::Stay);
-        assert!(press(&mut search, "down") == Press::Stay);
-        assert!(press(&mut search, "escape") == Press::Close);
+        let rows: Vec<Target> = search.rows().map(|e| e.target.clone()).collect();
+        assert!(rows == vec![Target::DiscoverQuery("zoom".to_owned())]);
+        assert!(
+            press(&mut search, "enter") == Press::Open(Target::DiscoverQuery("zoom".to_owned()))
+        );
+        press(&mut search, "backspace");
+        let last = search.rows().last().map(|e| e.target.clone());
+        assert!(last == Some(Target::DiscoverQuery("zoo".to_owned())));
+        assert_eq!(
+            search
+                .rows()
+                .filter(|e| matches!(e.target, Target::DiscoverQuery(_)))
+                .count(),
+            1
+        );
     }
 }

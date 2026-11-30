@@ -65,7 +65,40 @@ impl Draft {
     }
 }
 
+impl Draft {
+    /// What of `saved` the draft would change, in plain words for the discard question.
+    fn parts(&self, saved: &Instance) -> Vec<&'static str> {
+        let build = self
+            .sunrise
+            .as_ref()
+            .is_some_and(|(pin, channel)| *pin != saved.version || *channel != saved.channel);
+        let settings = self.changed(saved).contains(&SheetTab::Hooks);
+        [
+            (self.name != saved.name, tr("name")),
+            (
+                self.group != saved.group.clone().unwrap_or_default(),
+                tr("group"),
+            ),
+            (self.icon != saved.icon || self.picture, tr("icon")),
+            (build, tr("build")),
+            (settings, tr("launch settings")),
+        ]
+        .into_iter()
+        .filter_map(|(changed, word)| changed.then_some(word))
+        .collect()
+    }
+}
+
 impl Launcher {
+    /// What the sheet's unsaved edits touch, as words (name, group, icon, build, launch
+    /// settings); empty for a dialog that is not editing a profile.
+    pub(crate) fn sheet_change_parts(&self) -> Vec<&'static str> {
+        match self.sheet_draft() {
+            Some((draft, saved)) => draft.parts(saved),
+            None => Vec::new(),
+        }
+    }
+
     /// Whether the sheet holds edits its Save has not kept.
     pub(crate) fn sheet_changed(&self) -> bool {
         !self.sheet_changes().is_empty()
@@ -73,16 +106,19 @@ impl Launcher {
 
     /// The sections holding edits Save has not kept.
     pub(super) fn sheet_changes(&self) -> Vec<SheetTab> {
-        let Some(d) = self.instances.dialog.as_ref() else {
-            return Vec::new();
-        };
-        let Some(saved) = d
+        match self.sheet_draft() {
+            Some((draft, saved)) => draft.changed(saved),
+            None => Vec::new(),
+        }
+    }
+
+    /// What the dialog holds as typed or picked, with the profile it edits.
+    fn sheet_draft(&self) -> Option<(Draft, &Instance)> {
+        let d = self.instances.dialog.as_ref()?;
+        let saved = d
             .editing
             .as_ref()
-            .and_then(|id| self.instances.list.iter().find(|i| &i.id == id))
-        else {
-            return Vec::new();
-        };
+            .and_then(|id| self.instances.list.iter().find(|i| &i.id == id))?;
         let draft = Draft {
             name: self.servers.value(Field::InstanceName).trim().to_string(),
             group: self.servers.value(Field::InstanceGroup).to_string(),
@@ -96,7 +132,7 @@ impl Launcher {
             hooks: self.hooks_typed(&saved.id),
             switches: self.switches_typed(&saved.id),
         };
-        draft.changed(saved)
+        Some((draft, saved))
     }
 }
 

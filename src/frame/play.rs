@@ -3,10 +3,20 @@
 use super::*;
 
 impl Launcher {
+    /// Play, with Home as where its outcome is shown.
+    pub(crate) fn play_from_home(&mut self) {
+        self.play_game(launcher_play::PlayDestination::Home);
+    }
+
     /// Also called for world and server destinations. Never send a destination through the
     /// legacy shortcuts, which skip some of the checks on the main Play action.
     pub(crate) fn play_game(&mut self, destination: launcher_play::PlayDestination) {
         if self.client.is_some() || (self.launch_busy() && !self.registry_accepts_play()) {
+            return;
+        }
+        // A switch flipped on a Home card is still writing (a moment): the game must not start
+        // on half a change. The press is let go, as a press during the debounce is.
+        if self.mutating() {
             return;
         }
         self.prepare_error = None;
@@ -14,6 +24,8 @@ impl Launcher {
         self.play_registry_notices.clear();
         self.crash = None;
         self.install_error = None;
+        self.ui.after_list = None;
+        self.ui.no_build_match = false;
         let Some(instance) = self.selected_instance() else {
             return;
         };
@@ -23,12 +35,25 @@ impl Launcher {
         if self.refuse_pack_play(kind) {
             return;
         }
-        if intent.account.is_none() && !sunrise_launcher::developer_offline::selected() {
+        if !self.account_ready() {
+            // Signing in is not pressing Play: the game waits for the next press.
             self.sign_in_to_play();
-            self.ui.after_sign_in = Some(intent);
             return;
         }
         self.resume_play(intent);
+    }
+
+    /// Whether Play has an account to play with: one is chosen and its sign-in still holds (the
+    /// chip says "Signed out" otherwise), or the developer's offline Play is on.
+    pub(crate) fn account_ready(&self) -> bool {
+        if sunrise_launcher::developer_offline::selected() {
+            return true;
+        }
+        self.accounts.selected().is_some_and(|account| {
+            !self.auth_status.get(&account.uuid).is_some_and(|status| {
+                status.state == sunrise_launcher::account::session::State::SignInRequired
+            })
+        })
     }
 
     /// Continue the same accepted Play after a launch step; never recapture the account.
@@ -89,18 +114,14 @@ impl Launcher {
                 self.ui.after_install = Some((intent, release.tag.clone()));
                 self.install(&release);
             } else {
-                self.client_error = Some(match &self.releases {
-                    Load::Loading => {
-                        tr("Checking available builds. Press Play when the list is ready.").into()
+                match &self.releases {
+                    // The list is on its way: Play goes on by itself when it arrives.
+                    Load::Loading => self.ui.after_list = Some(intent),
+                    Load::Failed(e) => {
+                        self.client_error = Some(e.clone());
+                        self.check_updates(UpdateCheck::Startup);
                     }
-                    Load::Failed(e) => e.clone(),
-                    Load::Ready(_) => {
-                        tr("No downloadable build matches this profile. Choose a game build.")
-                            .into()
-                    }
-                });
-                if matches!(self.releases, Load::Failed(_)) {
-                    self.check_updates(UpdateCheck::Startup);
+                    Load::Ready(_) => self.ui.no_build_match = true,
                 }
             }
             return;
@@ -123,6 +144,8 @@ impl Launcher {
     }
 
     pub(crate) fn launch_busy(&self) -> bool {
+        // A card's quick switch is left out (`launch_activity`): nothing dims for it. Play itself
+        // still waits for it, in `play_game`.
         self.launch_activity().busy()
     }
 }

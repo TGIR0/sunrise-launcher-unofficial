@@ -1,24 +1,31 @@
-//! The full-height profiles sidebar. Its middle scrolls independently of its controls.
+//! The sidebar: the navigation (Discover, Servers, Skins), the profiles, and Help & community
+//! and Settings at the bottom, with the launcher's update notice above them when there is one.
+//! Its profiles scroll independently of its controls. The parts are in `rail/nav.rs`,
+//! `rail/profiles.rs` and `rail/update_notice.rs`.
 use super::*;
-use crate::{
-    frame::{Page, Reach},
-    paint::palette,
-};
-use gpui::{rgb, MouseButton, MouseDownEvent};
-use instances::{Icon, Instance, Kind};
-use std::{
-    cell::{Cell, RefCell},
-    rc::Rc,
-};
+use crate::{frame::Page, paint::palette};
+use gpui::rgb;
 
-/// Each drawn profile row that opens a context menu, with its bounds in the window.
-pub(crate) type ProfileRows = Rc<RefCell<Vec<(gpui::Bounds<gpui::Pixels>, Instance)>>>;
+mod nav;
+mod profiles;
+mod update_notice;
+
+pub(crate) use profiles::{group_collapsed, reload_group_folds};
+
+pub(crate) use crate::frame::ProfileRows;
 
 /// How wide the sidebar is closed, and open.
 const CLOSED: f32 = 54.;
-const OPEN: f32 = 204.;
-/// The room a row has inside the closed sidebar: its padding and both borders taken off.
-const CLOSED_ROW: f32 = CLOSED - 2. * 5. - 2. - 2.;
+const OPEN: f32 = 232.;
+/// The sidebar's padding on every side.
+const RAIL_PAD: f32 = 12.;
+/// Where a folded sidebar's icons are centred, from the sidebar's left edge.
+pub(crate) const CLOSED_ICON_CENTRE: f32 = CLOSED / 2.;
+/// The width a closed sidebar's rows and profile columns have inside its padding.
+const CLOSED_ROW: f32 = CLOSED - 2. * RAIL_PAD;
+/// A nav row's icon, and the padding either side of it that centres it in the closed column.
+const ICON: f32 = 20.;
+const ICON_PAD: f32 = (CLOSED_ROW - ICON) / 2.;
 
 /// How wide the sidebar is, `open` of the way from closed (0) to open (1).
 pub(crate) fn rail_width(open: f32) -> f32 {
@@ -30,9 +37,8 @@ fn label_opacity(open: f32) -> f32 {
     ((open - 0.3) / 0.7).clamp(0., 1.)
 }
 
-/// The column a sidebar icon is centred in, open or closed: a closed row's inside (the closed
-/// rail less its 1 px edges, its 5 px padding and the row's own 1 px edges). Labels follow it,
-/// so no icon moves when the sidebar opens or closes.
+/// The column a sidebar icon is centred in, open or closed: the closed sidebar's inside. Labels
+/// follow it, so no icon moves when the sidebar opens or closes.
 fn icon_slot(icon: impl IntoElement) -> Div {
     div()
         .flex_none()
@@ -43,32 +49,18 @@ fn icon_slot(icon: impl IntoElement) -> Div {
         .child(icon)
 }
 
-/// Where the selected profile's actions button is.
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum ActionsAt {
-    /// In the row under the mark, the sidebar closed.
-    Under,
-    /// Beside the name, fading in with it.
-    Beside,
+/// The hairline between the sidebar's sections: 1 px, with 8 px of space above and below.
+fn divider(p: &crate::paint::Palette) -> Div {
+    div().flex_none().h(px(1.)).my(px(8.)).bg(rgb(p.divider))
 }
 
-/// Where the actions button is built `open` of the way, if at all. Closed, it is under the mark.
-/// Opening, it leaves the row for its place beside the name, which it takes once it fades in,
-/// when it is already clear of the mark: until then it would sit, unseen, over the mark, where a
-/// press on the mark could open the profile's menu, so it isn't built.
-fn actions_at(open: f32) -> Option<ActionsAt> {
-    if open <= 0. {
-        Some(ActionsAt::Under)
-    } else if label_opacity(open) > 0. {
-        Some(ActionsAt::Beside)
-    } else {
-        None
-    }
-}
-
-/// The room under the mark the closed actions button took (28 px), `open` of the way.
-fn actions_room(open: f32) -> f32 {
-    28. * (1. - open).clamp(0., 1.)
+/// Whether the selected profile's actions button is built `open` of the way. It sits beside the
+/// name, so it exists once the name starts to show: before that, a closed sidebar's profile is
+/// just its mark in a highlight like a nav row's, and the menu is on a right-click. Opening, the
+/// button is already clear of the mark by the time it fades in; until then it would sit, unseen,
+/// over the mark, where a press on the mark could open the profile's menu, so it isn't built.
+fn actions_shown(open: f32) -> bool {
+    label_opacity(open) > 0.
 }
 
 fn profile_lock_reason(
@@ -94,25 +86,39 @@ fn profile_lock_reason(
 }
 
 /// The heading above each profile in the sidebar: a group's name over its first profile.
-/// `instances::list` keeps the default profile first and sorts the rest by group, so only the
-/// rest are headed: a group the default profile has would otherwise seem to hold the ungrouped
-/// profiles under it. A blank group, as an earlier launcher saved an empty field, is no group.
+/// `instances::list` sorts by group, ungrouped profiles first (the default profile too, until
+/// it is put in a group, when it sorts into that group like the rest). A blank group, as an
+/// earlier launcher saved an empty field, is no group.
 fn group_headings<'a>(groups: impl Iterator<Item = Option<&'a str>>) -> Vec<Option<String>> {
     let mut before: Option<&str> = None;
     groups
         .enumerate()
         .map(|(n, group)| {
             let group = group.filter(|g| !g.trim().is_empty());
-            let heads = n > 0 && group.is_some() && group != before;
-            if n > 0 {
-                before = group;
-            }
+            let heads = group.is_some() && (n == 0 || group != before);
+            before = group;
             heads.then(|| group.unwrap_or_default().to_owned())
         })
         .collect()
 }
 
 impl Launcher {
+    /// Reads the profiles again, with the sidebar's folded groups: after a restore put some back.
+    pub(crate) fn reload_profiles(&mut self) {
+        reload_group_folds();
+        self.refresh_instances_list();
+    }
+
+    /// How wide the sidebar is drawn now, for the title bar to lay itself out by.
+    pub(crate) fn rail_width_now(&self) -> f32 {
+        rail_width(self.rail_open())
+    }
+
+    /// Where a folded sidebar's icons stand, for the title bar's brand to line up with.
+    pub(crate) fn rail_icon_centre(&self) -> f32 {
+        CLOSED_ICON_CENTRE
+    }
+
     pub(super) fn toggle_sidebar(&mut self) {
         let open = !self.settings.sidebar_expanded;
         self.settings.sidebar_expanded = open;
@@ -121,13 +127,6 @@ impl Launcher {
         fade.motion = crate::motion::RAIL;
         self.ui.rail = Some(fade);
         self.save_settings();
-    }
-
-    /// The window's width less what the sidebar takes beyond its closed width, as it is drawn
-    /// now: what the top bar's narrow layouts go by, so they change when the room does, part
-    /// way through an ease, not on the press that starts it.
-    pub(crate) fn bar_width(&self) -> f32 {
-        self.window_width - (rail_width(self.rail_open()) - CLOSED)
     }
 
     /// How open the sidebar is drawn: 0 closed, 1 open, between while it eases. The frame's
@@ -151,411 +150,34 @@ impl Launcher {
             .map_or(at_rest, |fade| fade.value(now).clamp(0., 1.))
     }
 
-    pub(super) fn profile_lock(&self) -> Option<&'static str> {
-        profile_lock_reason(
-            &self.launch_activity(),
-            !self.location_unavailable,
-            self.ui.after_sign_in.is_some() || self.ui.after_install.is_some(),
-        )
-    }
-
-    pub(super) fn switch_profile(&mut self, instance: &Instance, cx: &mut Context<Self>) {
-        if self.profile_lock().is_some() {
-            return;
-        }
-        if !self
-            .selected_instance()
-            .is_some_and(|i| i.id == instance.id)
-        {
-            self.select_instance(instance);
-            self.clear_profile_notices();
-        }
-        self.navigate(Page::Home);
-        cx.notify();
-    }
-
-    pub(super) fn clear_profile_notices(&mut self) {
-        self.client_error = None;
-        self.prepare_error = None;
-        self.install_error = None;
-        self.crash = None;
-    }
-
-    pub(super) fn profile_mark(&mut self, i: &Instance, size: f32) -> Div {
-        let p = palette();
-        let picture = self.icon_image(format!("picture:{}", i.id), size, || {
-            Some(i.home.join(instances::PICTURE))
-        });
-        let texture = match &i.icon {
-            Some(icon @ Icon::Texture(name)) if picture.is_none() => {
-                self.version_of(i).cloned().and_then(|tag| {
-                    self.icon_image(format!("texture:{tag}:{name}"), size, || {
-                        instances::icon_texture(icon, &backend::resources(&tag))
-                    })
-                })
-            }
-            _ => None,
-        };
-        let tile = div()
-            .size(px(size))
-            .flex_none()
-            .rounded(px(size * 0.22))
-            .overflow_hidden()
-            .flex()
-            .items_center()
-            .justify_center();
-        if let Some(image) = picture.or(texture) {
-            return tile.child(
-                gpui::img(image)
-                    .size_full()
-                    .object_fit(gpui::ObjectFit::Contain),
-            );
-        }
-        match &i.icon {
-            Some(Icon::Colour(hex)) => {
-                let colour =
-                    u32::from_str_radix(hex.trim_start_matches('#'), 16).unwrap_or(p.selected);
-                let ink = if sunrise_launcher_theme::contrast(colour, p.text)
-                    > sunrise_launcher_theme::contrast(colour, p.background)
-                {
-                    p.text
-                } else {
-                    p.background
-                };
-                tile.bg(rgb(colour))
-                    .text_color(rgb(ink))
-                    .font_weight(FontWeight::BOLD)
-                    .text_size(px(size * 0.54))
-                    .child(
-                        i.name
-                            .chars()
-                            .next()
-                            .unwrap_or('S')
-                            .to_uppercase()
-                            .to_string(),
-                    )
-            }
-            _ => crate::mark(size),
-        }
-    }
-
+    /// The sidebar: the navigation, a divider, the profiles (which take the room that is left),
+    /// then Help & community and Settings at the foot.
     pub(super) fn sidebar(&mut self, cx: &mut Context<Self>) -> Div {
-        let wide = self.settings.sidebar_expanded;
         let open = self.rail_open();
-        // Labels are drawn once there is any room for them; they fade in as it opens.
-        let labelled = open > 0.;
         let p = palette();
-        let lock = self.profile_lock();
-        let row = |id: ElementId, label: String, on: bool| {
-            div()
-                .id(id)
-                .reach_edge()
-                .h(px(40.))
-                .flex_none()
-                .w_full()
-                .rounded(crate::tokens::r(crate::tokens::R_CONTROL))
-                .border_1()
-                .border_color(if on {
-                    rgb(p.accent_ink).into()
-                } else {
-                    gpui::transparent_black()
-                })
-                // The chrome's own lift, in the theme's hue, under the accent's edge: the
-                // accent washed into the fill stood out in themes whose hue differs from it.
-                .when(on, |d| d.bg(rgb(p.chrome_raised)))
-                .flex()
-                .items_center()
-                // Icons stay in their column (`icon_slot`); the room after the label eases in.
-                .gap(px(4.))
-                .pr(px(8. * open))
-                .when(lock.is_none(), |d| {
-                    d.cursor_pointer().hover(|d| d.bg(rgb(p.chrome_raised)))
-                })
-                .when(lock.is_some(), |d| d.opacity(0.45).tab_stop(false))
-                .when(!labelled || lock.is_some(), |d| {
-                    d.tooltip(crate::glass_ui::tip(lock.map_or(label, str::to_owned)))
-                })
+        let look = profiles::Look {
+            open,
+            lock: self.profile_lock(),
+            on_home: self.ui.page == Page::Home,
         };
-        let txt = |s: String| {
-            div()
-                .min_w_0()
-                .flex_1()
-                .overflow_hidden()
-                .whitespace_nowrap()
-                // An ellipsis would flicker along a label still being uncovered.
-                .when(open >= 1., |d| d.text_ellipsis())
-                .opacity(label_opacity(open))
-                .text_size(px(tokens::LABEL))
-                .child(s)
-        };
-        // A small toolbar button, not a row: it names itself in its tooltip only. Ctrl+B does
-        // the same, and the search lists that key.
-        let me = cx.weak_entity();
-        let toggle = div()
-            .flex()
-            .flex_none()
-            .h(px(32.))
-            .items_center()
-            // In line with the rows' icons, whose rows have a 1 px edge.
-            .px(px(1.))
-            .child(icon_slot(
-                div()
-                    .id("sidebar-toggle")
-                    .reach()
-                    .size(px(28.))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .rounded(crate::tokens::r(crate::tokens::R_SMALL))
-                    .cursor_pointer()
-                    .hover(|d| d.bg(rgb(p.chrome_raised)))
-                    // Read when the tooltip shows: one that was on its way when the toggle was
-                    // pressed would otherwise offer what it just did.
-                    .tooltip(crate::glass_ui::tip_with(move |cx| {
-                        let wide = me
-                            .upgrade()
-                            .map_or(wide, |me| me.read(cx).settings.sidebar_expanded);
-                        if wide {
-                            tr("Hide sidebar")
-                        } else {
-                            tr("Show sidebar")
-                        }
-                        .into()
-                    }))
-                    .child(
-                        div()
-                            .w(px(16.))
-                            .h(px(13.))
-                            .flex()
-                            .rounded(px(3.))
-                            .border_1()
-                            .border_color(rgb(p.chrome_muted))
-                            .child(div().ml(px(4.)).w(px(1.)).h_full().bg(rgb(p.chrome_muted))),
-                    )
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.toggle_sidebar();
-                        cx.notify();
-                    })),
-            ));
-        let add = row("sidebar-create".into(), tr("New profile").into(), false)
-            .child(icon_slot(blocks::icon(
-                "plus",
-                20.,
-                rgb(p.chrome_text).into(),
-            )))
-            .when(labelled, |d| d.child(txt(tr("New profile").into())))
-            .when(lock.is_none(), |d| {
-                d.on_click(cx.listener(|this, _, _, cx| {
-                    if this.profile_lock().is_none() {
-                        this.new_profile(cx);
-                    }
-                }))
-            });
-        let selected = self.selected_instance().map(|i| i.id.clone());
-        let rows = self.ui.profile_rows.clone();
-        rows.borrow_mut().clear();
-        let mut list = div()
-            .id("sidebar-profiles")
-            .flex()
-            .flex_col()
-            .min_h_0()
-            .flex_1()
-            .gap(px(4.))
-            .overflow_y_scroll()
-            .track_scroll(&crate::frame::scrolls("sidebar"));
-        let headings = group_headings(self.instances.list.iter().map(|i| i.group.as_deref()));
-        for (n, i) in self.instances.list.clone().into_iter().enumerate() {
-            if let Some(group) = headings[n].clone() {
-                list = list.child(
-                    div()
-                        .flex_none()
-                        .h(px(22.))
-                        .mt(px(6.))
-                        .px(px(9.))
-                        .flex()
-                        .items_end()
-                        .truncate()
-                        .text_size(px(crate::tokens::SMALL))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(p.chrome_muted))
-                        .opacity(label_opacity(open))
-                        // With the names hidden a short rule still marks where a group begins.
-                        .when(!labelled, |d| {
-                            d.h(px(1.))
-                                .mt(px(4.))
-                                .mx(px(8.))
-                                .bg(rgb(p.chrome_muted))
-                                .opacity(0.5)
-                        })
-                        .when(labelled, |d| d.child(group)),
-                );
-            }
-            let on = selected.as_ref() == Some(&i.id);
-            let deletable = i.kind == Kind::Own && !self.location_unavailable;
-            let more = on && deletable;
-            let profile = row(
-                ElementId::named_usize("sidebar-profile", n),
-                i.name.clone(),
-                on,
-            )
-            .child(
-                icon_slot(self.profile_mark(&i, 28.))
-                    .when(on, |d| d.debug_selector(|| "selected-profile-mark".into())),
-            )
-            .when(labelled, |d| d.child(txt(i.name.clone())))
-            .when(labelled && more, |d| d.pr(px(36.)))
-            .when(deletable, |d| {
-                let (drawn, at) = (i.clone(), rows.clone());
-                let i = i.clone();
-                d.child(
-                    gpui::canvas(
-                        // Only the part of the row the list shows counts: a row scrolled past
-                        // either end lies under the rail's controls.
-                        move |bounds, window, _| {
-                            let visible = bounds.intersect(&window.content_mask().bounds);
-                            if !visible.is_empty() {
-                                at.borrow_mut().push((visible, drawn.clone()));
-                            }
-                        },
-                        |_, _, _, _| {},
-                    )
-                    .absolute()
-                    .inset_0(),
-                )
-                .on_mouse_down(
-                    MouseButton::Right,
-                    cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
-                        this.open_profile_menu(&i, f32::from(ev.position.y));
-                        cx.notify();
-                    }),
-                )
-            });
-            let actions = more.then(|| actions_at(open)).flatten().map(|at| {
-                let top = Rc::new(Cell::new(0.));
-                let read_top = top.clone();
-                let i = i.clone();
-                div()
-                    .id(SharedString::from(format!("profile-actions-{}", i.id)))
-                    .debug_selector(|| "selected-profile-actions".into())
-                    .reach()
-                    .when(at == ActionsAt::Beside, |d| {
-                        d.absolute()
-                            .top(px(6.))
-                            .right(px(5.))
-                            .w(px(28.))
-                            .opacity(label_opacity(open))
-                    })
-                    .h(px(28.))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .cursor_pointer()
-                    .hover(|d| d.bg(rgb(p.chrome_raised)))
-                    .tooltip(crate::glass_ui::tip(tr("Profile actions")))
-                    .child(div().flex().gap(px(2.)).children(
-                        (0..3).map(|_| div().size(px(3.)).rounded_full().bg(rgb(p.chrome_text))),
-                    ))
-                    .child(
-                        gpui::canvas(
-                            move |bounds, _, _| top.set(f32::from(bounds.top())),
-                            |_, _, _, _| {},
-                        )
-                        .absolute()
-                        .inset_0(),
-                    )
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.open_profile_menu(&i, read_top.get());
-                        cx.notify();
-                    }))
-            });
-            list = list.child(
-                div()
-                    .relative()
-                    .flex()
-                    .flex_col()
-                    .flex_none()
-                    .child(profile.when(lock.is_none(), |d| {
-                        d.on_click(cx.listener(move |this, _, _, cx| this.switch_profile(&i, cx)))
-                    }))
-                    .children(actions)
-                    // The room the closed button took under the mark eases away with the
-                    // width, so the profiles below don't jump as it leaves the row.
-                    .when(more && labelled, |d| {
-                        d.child(div().flex_none().h(px(actions_room(open))))
-                    }),
-            );
-        }
-        let mut rail = div()
+        div()
             .flex()
             .flex_col()
             .w(px(rail_width(open)))
             .min_h_0()
             .flex_none()
-            .gap(px(4.))
-            .p(px(5.))
-            .rounded(crate::tokens::r(crate::tokens::R_PANEL))
-            .bg(p.chrome_plate())
-            .border_1()
-            .border_color(p.rule())
+            // No padding on top: the first row's icon sits one row's step under the title bar's
+            // sidebar toggle, as each row sits under the one before it.
+            .px(px(RAIL_PAD))
+            .pb(px(RAIL_PAD))
+            .bg(rgb(p.chrome))
             .text_color(rgb(p.chrome_text))
-            .child(toggle)
-            .child(add)
-            .child(list);
-        for (id, label, icon, url) in [
-            (
-                "sidebar-discord",
-                tr("Discord"),
-                "discord",
-                self.links.discord.clone(),
-            ),
-            (
-                "sidebar-website",
-                tr("Website"),
-                "earth",
-                self.links.website.clone(),
-            ),
-            (
-                "sidebar-logs",
-                tr("Logs"),
-                "computer-terminal-01",
-                String::new(),
-            ),
-            (
-                "sidebar-settings",
-                tr("Settings"),
-                "sliders-horizontal",
-                String::new(),
-            ),
-        ] {
-            let settings = id == "sidebar-settings";
-            let logs = id == "sidebar-logs";
-            rail = rail.child(
-                row(
-                    id.into(),
-                    label.into(),
-                    (settings && self.ui.page == Page::Settings) || (logs && self.logs_open()),
-                )
-                .child(icon_slot(crate::glass_ui::icon(
-                    icon,
-                    18.,
-                    rgb(p.chrome_muted).into(),
-                )))
-                .when(labelled, |d| d.child(txt(label.into())))
-                .when(settings || logs || !url.is_empty(), |d| {
-                    d.on_click(cx.listener(move |this, _, _, cx| {
-                        if logs {
-                            this.toggle_logs();
-                        } else if settings {
-                            this.navigate(Page::Settings);
-                        } else {
-                            Self::open_url(&url, cx);
-                        }
-                        cx.notify();
-                    }))
-                }),
-            );
-        }
-        rail
+            .child(self.nav_section(open, cx))
+            .child(divider(&p))
+            .child(self.profiles_section(look, cx))
+            .children(self.update_notice(open, cx))
+            .child(self.help_section(open, cx))
+            .child(self.settings_row(open, cx))
     }
 }
 
@@ -565,49 +187,29 @@ mod tests {
     use crate::launch_state::Facts;
 
     #[test]
-    fn the_actions_button_is_under_the_mark_closed_beside_the_name_open_and_absent_between() {
-        // Both settled layouts have it.
-        assert_eq!(actions_at(0.), Some(ActionsAt::Under));
-        assert_eq!(actions_at(1.), Some(ActionsAt::Beside));
-        let (mut hidden, mut beside) = (0, false);
+    fn the_actions_button_is_beside_the_name_open_and_absent_before_it_shows() {
+        assert!(!actions_shown(0.));
+        assert!(actions_shown(1.));
+        let (mut hidden, mut shown) = (0, false);
         for step in 1..=1000 {
             let open = step as f32 / 1000.;
-            // Inside the rail's padding (5) and border (1): the button sits 5 px from the
-            // right and is 28 wide. The mark is centred in its column after the row's border,
-            // and the column doesn't move as the sidebar opens.
-            let button_left = rail_width(open) - 2. * 5. - 2. - 5. - 28.;
-            let mark_right = 1. + (CLOSED_ROW - 28.) / 2. + 28.;
-            match actions_at(open) {
-                Some(ActionsAt::Under) => panic!("at {open} the button is back under the mark"),
-                Some(ActionsAt::Beside) => {
-                    beside = true;
-                    assert!(
-                        button_left >= mark_right,
-                        "at {open} the button ({button_left}) is over the mark ({mark_right})"
-                    );
-                    assert!(label_opacity(open) > 0., "at {open} it is built unseen");
-                }
-                None => {
-                    assert!(!beside, "at {open} it went away again after showing");
-                    hidden += 1;
-                }
-            }
-            if button_left < mark_right {
-                assert_eq!(
-                    actions_at(open),
-                    None,
-                    "at {open} it would be over the mark"
+            // Inside the rail's padding: the button sits 6 px from the row's right edge, which
+            // is the rail's inner edge, and is 28 wide. The mark is centred in its column, which
+            // doesn't move as the sidebar opens.
+            let button_left = rail_width(open) - RAIL_PAD - 6. - 28.;
+            let mark_right = RAIL_PAD + (CLOSED_ROW - 28.) / 2. + 28.;
+            if actions_shown(open) {
+                shown = true;
+                assert!(
+                    button_left >= mark_right,
+                    "at {open} the button ({button_left}) is over the mark ({mark_right})"
                 );
+            } else {
+                assert!(!shown, "at {open} it went away again after showing");
+                hidden += 1;
             }
         }
         assert!(hidden > 0, "the start of opening leaves it out");
-        // Closed, the button is in the row under the mark; the room it took eases away.
-        assert_eq!(actions_room(0.), 28.);
-        assert_eq!(actions_room(1.), 0.);
-        assert!(
-            (actions_room(0.001) - 28.).abs() < 0.1,
-            "no jump as opening begins"
-        );
     }
 
     #[cfg(debug_assertions)]
@@ -670,10 +272,12 @@ mod tests {
             launcher.update(cx, |l, cx| {
                 l.ui.rail_pin = Some(open);
                 l.ui.sheets.profile_action = None;
+                l.instances.dialog = None;
                 cx.notify();
             });
             cx.run_until_parked();
         };
+        // The button opens the profile's menu.
         let menu = |cx: &mut gpui::VisualTestContext| {
             launcher.read_with(cx, |l, _| {
                 matches!(
@@ -682,15 +286,13 @@ mod tests {
                 )
             })
         };
-        for open in [0., 1.] {
-            draw(cx, open);
-            let button = cx
-                .debug_bounds("selected-profile-actions")
-                .unwrap_or_else(|| panic!("at {open} the button is drawn"));
-            cx.simulate_click(button.center(), gpui::Modifiers::none());
-            assert!(menu(cx), "at {open} a press on the button opens the menu");
-        }
-        for open in [0.05, 0.15, 0.25] {
+        draw(cx, 1.);
+        let button = cx
+            .debug_bounds("selected-profile-actions")
+            .expect("open, the button is drawn");
+        cx.simulate_click(button.center(), gpui::Modifiers::none());
+        assert!(menu(cx), "a press on the button opens its menu");
+        for open in [0., 0.05, 0.15, 0.25] {
             draw(cx, open);
             // Not drawn, so nothing to hit and no Tab stop.
             assert_eq!(
@@ -708,25 +310,29 @@ mod tests {
 
     #[test]
     fn icons_keep_the_closed_rows_column_and_labels_wait_for_room() {
-        // The icon column is a closed row's inside: the rail less its edges, padding and the
-        // row's own edges, as `icon_slot` was sized from before the sidebar eased.
-        assert_eq!(CLOSED_ROW, rail_width(0.) - 2. * (1. + 5. + 1.));
-        assert_eq!(rail_width(0.), 54.);
-        assert_eq!(rail_width(1.), 204.);
+        // The icon column is a closed row's inside: the closed rail less its padding on each side.
+        assert_eq!(CLOSED_ROW, rail_width(0.) - 2. * RAIL_PAD);
+        // A nav row's icon sits centred in that column, and its label starts where a profile's does.
+        assert_eq!(ICON_PAD * 2. + ICON, CLOSED_ROW);
+        assert_eq!(rail_width(0.), CLOSED);
+        assert_eq!(rail_width(1.), 232.);
         assert_eq!(label_opacity(0.2), 0.);
         assert_eq!(label_opacity(1.), 1.);
     }
 
     #[test]
-    fn groups_head_their_first_profile_and_the_pinned_default_heads_none() {
+    fn groups_head_their_first_profile_even_at_the_top() {
         let heads = |groups: &[Option<&str>]| group_headings(groups.iter().copied());
         let a = || Some("A".to_owned());
         assert_eq!(
             heads(&[None, None, Some("A"), Some("A"), Some("B")]),
             [None, None, a(), None, Some("B".to_owned())]
         );
-        // The default profile in a group, then ungrouped ones: no heading would cover them.
-        assert_eq!(heads(&[Some("A"), None, Some("A")]), [None, None, a()]);
+        // A list that starts in a group (the default profile put in one) heads that group too.
+        assert_eq!(
+            heads(&[Some("A"), Some("A"), Some("B")]),
+            [a(), None, Some("B".to_owned())]
+        );
         // A blank group is no group.
         assert_eq!(heads(&[None, Some(" "), Some("A")]), [None, None, a()]);
     }

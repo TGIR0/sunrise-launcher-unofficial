@@ -29,7 +29,7 @@ Names in this table are relative to [`src/`](../src/). The binary and the shared
 | Mods | `jars.rs`, `jar_launch.rs`, `jars_tests.rs` | Resolve mods' original Java asset and data jars, including the launch consent bridge and tests. |
 | Servers | `servers.rs`, `servers_page.rs` (with `servers_page/dialog.rs`, `servers_page/format.rs`), `heads.rs` | Drive the dedicated server and draw its hosting controls, status, and player heads. |
 | Servers | `join.rs`, `server_list.rs`, `multiplayer_page.rs`, `internet.rs`, `tailscale.rs` | Join and manage saved servers and show Tailscale sharing controls. |
-| Rendering and motion | `backdrop.rs`, `blocks.rs`, `cat.rs`, `glass_ui.rs`, `widgets.rs`, `plate.rs`, `motion.rs`, `paint.rs`, `tokens.rs`, `theme.rs` | Draw scenery and controls and apply the palette, metrics, and motion curves. |
+| Rendering and motion | `assets.rs`, `backdrop.rs`, `cat.rs`, `look.rs`, `widgets.rs`, `motion.rs`, `paint.rs`, `tokens.rs`, `theme.rs` | Draw scenery and controls and apply the palette, metrics, and motion curves. |
 | Rendering and motion | `appearance.rs`, `themes.rs`, `theme_files.rs`, `picture_cache.rs`, `pictures.rs`, `perf.rs` | Resolve themes and background art, manage decoded pictures, and measure the window. |
 | CLI and MCP | `cli.rs`, `cli_tools.rs`, `console.rs`, `mcp.rs`, `game_tools.rs` | Parse and run commands, attach terminal streams, generate MCP tools, and bridge to game control. |
 | Utilities | `code_box.rs`, `cull.rs`, `line_edit.rs`, `markdown.rs`, `scrollbar.rs`, `selectable.rs`, `slider.rs`, `sticky.rs` | Supply reusable text, list, and input behavior. |
@@ -65,6 +65,7 @@ Names in this table are relative to [`src/`](../src/). The binary and the shared
 | `scenery/`, `scenery/src/` | Pixel-art drawing, skies, the coast, rain, panel surfaces, and the scenery clock. |
 | `crates/addresses/`, `crates/addresses/src/` | Built-in service addresses. |
 | `crates/bench/`, `crates/bench/src/` | Benchmark report format and measurement helpers. |
+| `crates/config/`, `crates/config/src/` | Hardcoded project configuration (OAuth client ID, registry signing key, repositories, and endpoints), re-exported as `sunrise_launcher::config`. |
 | `crates/friends/`, `crates/friends/src/` | Sunrise invite code parsing. |
 | `crates/mcp/`, `crates/mcp/src/` | Shared MCP protocol and stdio transport. |
 | `crates/nbt/`, `crates/nbt/src/` | Java Edition NBT used for files such as `level.dat` and `servers.dat`. |
@@ -80,7 +81,7 @@ Names in this table are relative to [`src/`](../src/). The binary and the shared
 | `crates/smod/examples/`, `crates/smod/examples/holder_actor/`, `crates/smod/tests/`, `crates/smod/tests/index/`, `crates/smod/tests/registry-resolution/` | Holder actor fixture and mod package and registry tests. |
 | `crates/system/`, `crates/system/src/` | Machine and OS probes. |
 | `crates/telemetry/`, `crates/telemetry/src/`, `crates/telemetry/tests/` | Consent, payloads, outbox, upload, and tests. |
-| `crates/theme/`, `crates/theme/src/`, `crates/theme/fonts/`, `crates/theme/icons/`, `crates/theme/icons/glass/`, `crates/theme/icons/pixel/` | Design tokens, fonts, and both icon sets. |
+| `crates/theme/`, `crates/theme/src/`, `crates/theme/fonts/`, `crates/theme/icons/`, `crates/theme/icons/line/`, `crates/theme/icons/pixel/` | Design tokens, fonts, and both icon sets. |
 | `tools/` | Release and packaging helpers, language updates, test harnesses, and UI migration scripts. |
 | `tools/ci/`, `tools/tests/` | CI pins, setup and release helpers, manual-test inventory, and Python tests for the tooling. |
 | `tools/lang_review/`, `tools/lang_review/launcher/` | Translation review files. The runtime catalogs are under [`lang/`](../lang/). |

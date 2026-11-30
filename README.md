@@ -21,13 +21,13 @@ launcher copies settings, accounts, profiles and worlds from an earlier launcher
 (`sunrise-launcher` / `sunrise`, or the legacy `horizon-fork-arismoko` folders) without modifying
 or removing them, and migrates any saved `dev.playhorizon.launcher` keychain sign-in on first use.
 
-Microsoft sign-in uses the application ID in the repository's
-`SUNRISE_MSA_CLIENT_ID` variable, which release builds read; it is not in the
-source: it is Sunrise's own Microsoft app, approved by Mojang. Launchers 1.0.0
+Microsoft sign-in uses Sunrise's own Mojang-approved Microsoft Azure public client ID,
+built into [`crates/config/src/lib.rs`](crates/config/src/lib.rs) (`config::MSA_CLIENT_ID`),
+so builds from source can sign in out of the box. `SUNRISE_MSA_CLIENT_ID` at build time
+or run time overrides it (an empty run-time value disables sign-in). Launchers 1.0.0
 and 1.0.1 were built with the Starling launcher's approved app, with its owner's
 permission.
-Accounts and tokens stay in Sunrise's own storage. A build without a
-configured ID cannot sign in. Unsigned local developer builds retain the explicit
+Accounts and tokens stay in Sunrise's own storage. Unsigned local developer builds retain the explicit
 offline single-player switch. Signed builds retain account and ownership checks.
 
 Windows builds are **not Authenticode-signed**. Windows may show “Windows protected
@@ -116,7 +116,9 @@ The opening, then Play ([clip](docs/opening.webm)):
   searched on Modrinth too; Sunrise's own shader packs are in its registry. Modrinth is searched
   for those packs only: Java mods and Java modpacks are not offered. `sunrise-launcher modpack list`
   still shows installed Sunrise modpacks; installing, updating, playing and removing them is paused
-  while their files stay unchanged.
+  while their files stay unchanged. Installing a registry project asks GitHub for the registry's
+  install counter once, in the background, so it can count installs; the request carries nothing
+  about the player, and the same page shows the count.
 - **Servers**: host a world for friends with buttons. **Create a server** asks for a name, a world
   (a new one, with an optional seed, or a copy of one of your single-player worlds), the game mode,
   difficulty, most players, who can join (friends only, the default, or anyone with the address)
@@ -201,7 +203,7 @@ The opening, then Play ([clip](docs/opening.webm)):
 - **Themes, accent and custom background**: Settings > Appearance picks a theme (Dawn, the warm
   orange one, unless another is chosen; ten more are built in, and any you make yourself are read
   from the `themes` folder), an accent under it (a name, any hue, or any colour typed as hex) and
-  what is behind every page (a picture of your own, your theme's, or the theme's scene). Every colour
+  what is in the Home banner (a picture of your own, your theme's, or the theme's scene). Every colour
   on screen comes from the theme. Play is a solid fill with a white label in every one: under a
   pale accent only Play's fill is darkened, until white reads on it at 4.5:1 (a test holds every
   theme and accent to it). `sunrise-launcher settings theme default|ID|local:SLUG`,
@@ -266,7 +268,7 @@ page `servers.json` (the list), `servers/<name>/` (the servers created there) an
 `server-runtime/` (the programs and game files they run).
 
 - **Settings**: install new Sunrise versions automatically (on unless you turn it off; the
-  selected version only moves to the new one if you were on the newest), the opening animation,
+  selected version only moves to the new one if you were on the newest),
   what the window does while you play (stays by default; Minimise, or Hide on macOS, puts it away
   when the game starts and brings it back to the front when the game closes; `settings
   while-playing stay|minimize|hide`), the game's extra command-line arguments, an HTTP proxy for
@@ -543,8 +545,9 @@ Tailscale access token never goes to that file: without a keychain it lasts unti
 closes. When the game starts, it gets the session in a private file it
 deletes as soon as it has read it. Sign out removes the tokens.
 
-Sign-in needs an Azure app registration: its client ID is configuration, built in from
-`SUNRISE_MSA_CLIENT_ID` (the same variable at run time overrides it; empty = not configured). How it works: [docs/microsoft-account.md](https://github.com/sunrise-org/sunrise/blob/main/docs/microsoft-account.md).
+Sign-in uses Sunrise's built-in Azure public client ID (`config::MSA_CLIENT_ID` in
+[`crates/config/src/lib.rs`](crates/config/src/lib.rs)); `SUNRISE_MSA_CLIENT_ID` at build time or
+run time overrides it (empty at run time = disabled). How it works: [docs/microsoft-account.md](https://github.com/sunrise-org/sunrise/blob/main/docs/microsoft-account.md).
 
 ## Logs and crash reports
 

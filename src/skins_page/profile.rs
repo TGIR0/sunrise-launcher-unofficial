@@ -2,38 +2,25 @@
 use super::*;
 
 impl Launcher {
-    /// The prepared game files the default skins are read from, and the default skins they
-    /// have: the version the selected profile plays when it has them, else the first installed
-    /// version that does. None when no game is prepared: nothing is looked for relative to the
-    /// working folder. Looked for once for the build played and the builds installed, not at
-    /// every drawing.
-    pub(super) fn skin_resources_found(&self) -> Option<(PathBuf, Vec<&'static str>)> {
+    /// The prepared game files the account's default skin is read from: the version the
+    /// selected profile plays when it has them, else the first installed version that does.
+    /// None when no game is prepared: nothing is looked for relative to the working folder.
+    /// Looked for once for the build played and the builds installed, not at every drawing.
+    pub(super) fn skin_resources(&self) -> Option<PathBuf> {
         let selected = self.selected().cloned();
         if let Some((played, installed, found)) = &*self.skins.resources.borrow() {
             if *played == selected && *installed == self.installed {
                 return found.clone();
             }
         }
-        let has = |resources: &Path| default_skin_path(resources, "steve", false).is_file();
         let found = selected
             .iter()
             .chain(self.installed.iter())
             .map(|tag| backend::resources(tag))
-            .find(|resources| has(resources))
-            .map(|resources| {
-                let defaults = DEFAULT_SKINS
-                    .into_iter()
-                    .filter(|name| default_skin_path(&resources, name, false).is_file())
-                    .collect();
-                (resources, defaults)
-            });
+            .find(|resources| default_skin_path(resources, "steve", false).is_file());
         *self.skins.resources.borrow_mut() =
             Some((selected, self.installed.clone(), found.clone()));
         found
-    }
-
-    pub(super) fn skin_resources(&self) -> Option<PathBuf> {
-        self.skin_resources_found().map(|(resources, _)| resources)
     }
 
     /// Whether the page is in the offline developer view now: the mode in force, not the one
@@ -154,7 +141,7 @@ impl Launcher {
             answer(
                 &tx,
                 || Msg::SkinsListed(account.clone(), listing(&account, id)),
-                || Msg::SkinsListed(account.clone(), (id, Err(stopped()))),
+                || Msg::SkinsListed(account.clone(), (id, Err(stopped().into()))),
             )
         });
         if self.skins.writes.push("skins-index", job).is_err() {
@@ -164,7 +151,8 @@ impl Launcher {
                     Err(tr(
                         "The launcher is busy with your saved skins. Open Skins again in a moment.",
                     )
-                    .to_string()),
+                    .to_owned()
+                    .into()),
                 ));
             }
         }
@@ -187,6 +175,7 @@ impl Launcher {
                 self.skin_removed(uuid, id, removed, listing)
             }
             Msg::SkinFile(key, id, png) => self.skins_file(key, id, png),
+            Msg::DefaultSkins(jar, read) => self.skins_defaults_read(jar, read),
             Msg::SkinKept(uuid, url, kept, listing) => self.skins_kept(uuid, url, kept, listing),
             Msg::AccountProgress(uuid, generation, phase) => {
                 if self.auth_busy.get(&uuid) == Some(&generation) {
@@ -509,11 +498,12 @@ impl Launcher {
                 || {
                     // Kept without a name: its tile shows the skin alone.
                     let kept = skin_library::folder(&uuid)
-                        .and_then(|dir| skin_library::keep_seen(&dir, &png, model == "slim"));
+                        .and_then(|dir| skin_library::keep_seen(&dir, &png, model == "slim"))
+                        .map_err(String::from);
                     Msg::SkinKept(uuid.clone(), address.clone(), kept, listing(&uuid, id))
                 },
                 || {
-                    let listed = (id, Err(stopped()));
+                    let listed = (id, Err(stopped().into()));
                     Msg::SkinKept(uuid.clone(), address.clone(), Err(stopped()), listed)
                 },
             )

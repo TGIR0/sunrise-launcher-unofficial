@@ -1,5 +1,6 @@
 //! Settings › Privacy: what Sunrise sends, and what it never does.
 use super::*;
+use crate::widgets::button::secondary;
 
 impl Launcher {
     pub(super) fn settings_privacy(&mut self, cx: &mut Context<Self>) -> Div {
@@ -169,7 +170,7 @@ impl Launcher {
             reports.push(line(self, name, summary, what, toggle, cx));
         }
         let id = match consent.install_id.as_str() {
-            "" => tr("No install ID: nothing has been collected.").to_string(),
+            "" => tr("No install ID: nothing has been collected").to_string(),
             id => trf(
                 "Install ID {prefix}…{suffix}",
                 &[("prefix", &id[..4]), ("suffix", &id[id.len() - 4..])],
@@ -186,12 +187,19 @@ impl Launcher {
         };
         let confirm = self.collection.confirm_delete;
         let viewing = self.collection.view.is_some();
-        let mut yours = self.wide_row(
+        // Always the words over the buttons, and the two buttons side by side in a row of their
+        // own.
+        let mut yours = stacked(
             tr("Your data"),
             format!("{id} · {waiting}"),
             div()
+                .flex()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .gap(px(8.))
                 .child(
-                    button(
+                    secondary(
                         "alt-data-view",
                         tr(if viewing {
                             "Hide"
@@ -205,14 +213,14 @@ impl Launcher {
                     })),
                 )
                 .child(
-                    danger(button(
+                    crate::widgets::button::danger(
                         "alt-data-delete",
                         tr(if confirm {
                             "Delete everything?"
                         } else {
                             "Delete my data"
                         }),
-                    ))
+                    )
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                         if this.collection.confirm_delete {
                             this.collection.note = Some(match telemetry::delete_my_data() {
@@ -248,12 +256,32 @@ impl Launcher {
                 .child(yours)
                 .child(hint(note));
         }
+        let heading = |text: &'static str, note: &'static str| {
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(2.))
+                .child(
+                    div()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_size(px(tokens::HEADING))
+                        .child(tr(text)),
+                )
+                .child(hint(tr(note)))
+        };
         div()
             .flex()
             .flex_col()
             .gap(px(14.))
+            .child(heading(
+                crate::i18n::tr_key("Player count"),
+                crate::i18n::tr_key("On by default, and separate from the reports below. It only counts how many people play."),
+            ))
             .child(group(vec![ping]))
-            .child(hint(tr("These reports are off until you turn them on.")))
+            .child(heading(
+                crate::i18n::tr_key("Reports"),
+                crate::i18n::tr_key("These reports are off until you turn them on."),
+            ))
             .child(group(reports))
             .child(group(vec![yours]))
             .child(hint(tr(telemetry::NEVER)))

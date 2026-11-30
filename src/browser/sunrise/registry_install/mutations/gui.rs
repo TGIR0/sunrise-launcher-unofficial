@@ -152,7 +152,7 @@ mod tests {
                 .map(|&(name, id)| ReviewedArchive {
                     target: item(name, id),
                     file: format!("sunrise-mods/{id}.smod"),
-                    digest: "reviewed digest".into(),
+                    digest: Some("reviewed digest".into()),
                 })
                 .collect(),
             disabled,
@@ -310,9 +310,9 @@ mod tests {
         };
         // The exact files/digests are distinct and need not sort like manifest IDs.
         removed[0].file = "sunrise-mods/z.smod".into();
-        removed[0].digest = "a".repeat(64);
+        removed[0].digest = Some("a".repeat(64));
         removed[1].file = "sunrise-mods/a.smod".into();
-        removed[1].digest = "b".repeat(64);
+        removed[1].digest = Some("b".repeat(64));
         let labels = colliding_mod_labels(
             targets
                 .into_iter()

@@ -106,9 +106,9 @@ impl Scrollbar {
         self
     }
 
-    /// The bar of the page called `key`, over the page's own handle ([`crate::frame::scrolls`]).
+    /// The bar of the page called `key`, over the page's own handle ([`crate::widgets::scrolls::scrolls`]).
     pub(crate) fn page(key: &'static str) -> Self {
-        Self::with_handle(key, crate::frame::scrolls(key))
+        Self::with_handle(key, crate::widgets::scrolls::scrolls(key))
     }
 }
 

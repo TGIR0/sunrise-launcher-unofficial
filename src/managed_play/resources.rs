@@ -13,6 +13,8 @@ use std::{
     path::{Path, PathBuf},
 };
 
+mod stamps;
+
 const ROOT: &str = "launcher-prepared";
 const EVIDENCE: &str = "data-file.json";
 const CURRENT: &str = "current.json";
@@ -46,6 +48,10 @@ impl PreparedResources {
 thread_local! {
     /// Full prepared-file verifications requested on this thread. Tests take it with `Cell::take`.
     pub(crate) static FULL_VERIFICATIONS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    /// Fast stamp-based verifications requested on this thread. Tests take it with `Cell::take`.
+    pub(crate) static FAST_VERIFICATIONS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    /// Individual files re-hashed during fast verifications on this thread.
+    pub(crate) static REHASHED_FILES: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
 impl Resources {
@@ -90,8 +96,9 @@ impl Resources {
         base: &str,
         profile: ProfileHandoff<'_>,
         log: &dyn Fn(String),
+        stop: Option<&crate::native_mods::Cancellation>,
     ) -> Result<PreparedResources, String> {
-        Self::for_play_with(base, profile, log, log)
+        Self::for_play_with(base, profile, log, log, stop)
     }
 
     /// [`Self::for_play`], routing raw preparer child output to `diagnostics` only so arbitrary
@@ -101,6 +108,7 @@ impl Resources {
         profile: ProfileHandoff<'_>,
         log: &dyn Fn(String),
         diagnostics: &dyn Fn(String),
+        stop: Option<&crate::native_mods::Cancellation>,
     ) -> Result<PreparedResources, String> {
         let preparation = backend::prepare_lock(base)?;
         // A prepared profile uses its receipt here, without sealing or hashing again.
@@ -108,7 +116,10 @@ impl Resources {
         if let Some(resources) = Self::current(&backend::version_dir(base))? {
             return Ok(PreparedResources::reused(resources));
         }
-        let handoff = preparation.handoff(Some(profile));
+        let handoff = match stop {
+            Some(stop) => preparation.handoff_cancellable(Some(profile), stop),
+            None => preparation.handoff(Some(profile)),
+        };
         if !backend::check_prepared(base) {
             backend::reuse_prepared(&backend::versions_dir(), base);
             if !backend::check_prepared(base) {
@@ -126,7 +137,7 @@ impl Resources {
                 }
             }
         }
-        Self::seal_prepared(base, &preparation, &handoff, None, None, false)
+        Self::seal_prepared(base, &preparation, &handoff, stop, None, false)
     }
 
     /// Finish the shared preparation under its existing lock, before a profile needs it.
@@ -233,19 +244,67 @@ impl Resources {
         backend::check_play_output(&root, &self.path_at(&root))
     }
 
-    pub(super) fn verify(&self, base: &str) -> Result<(), String> {
-        #[cfg(test)]
-        FULL_VERIFICATIONS.with(|count| count.set(count.get() + 1));
-        let root = backend::version_dir(base);
-        let path = self.path(base);
+    fn check_snapshot_dirs(&self, root: &Path) -> Option<PathBuf> {
+        let path = self.path_at(root);
         for dir in [
-            &root,
+            root,
             &root.join(".local"),
-            &parent(&root),
+            &parent(root),
             path.parent().expect("snapshot parent"),
         ] {
-            require_dir(dir).map_err(|_| setup_error())?;
+            require_dir(dir).ok()?;
         }
+        Some(path)
+    }
+
+    pub(super) fn verify(&self, base: &str) -> Result<(), String> {
+        self.verify_at(&backend::version_dir(base))
+            .ok_or_else(setup_error)
+    }
+
+    pub(super) fn verify_full(&self, base: &str) -> Result<(), String> {
+        self.verify_full_at(&backend::version_dir(base))
+            .ok_or_else(setup_error)
+    }
+
+    fn verify_at(&self, root: &Path) -> Option<()> {
+        let path = self.check_snapshot_dirs(root)?;
+        let stamps_path = path.parent().expect("snapshot parent").join(stamps::FILE);
+        let Some(cache) = stamps::read(&stamps_path, self.primary) else {
+            return self.verify_full_at(root);
+        };
+        #[cfg(test)]
+        FAST_VERIFICATIONS.with(|count| count.set(count.get() + 1));
+        launcher_log::play_detail(crate::i18n::tr("Checking the game files"));
+        let step = launcher_log::step("Verifying game files (fast)");
+        let hashed = match artifact::tree_with_stamp_cache(&path, true, pool::workers(), &cache) {
+            Some(hashed) => {
+                step.done(format!(
+                    "{} files, {} rehashed",
+                    hashed.files, hashed.rehashed
+                ));
+                hashed
+            }
+            None => {
+                step.failed("verification failed");
+                return None;
+            }
+        };
+        #[cfg(test)]
+        REHASHED_FILES.with(|count| count.set(count.get() + hashed.rehashed as u32));
+        if hashed.digest != self.primary {
+            return None;
+        }
+        if let Some(updated) = hashed.stamps {
+            let _ = stamps::write(&stamps_path, self.primary, &updated);
+        }
+        Some(())
+    }
+
+    fn verify_full_at(&self, root: &Path) -> Option<()> {
+        #[cfg(test)]
+        FULL_VERIFICATIONS.with(|count| count.set(count.get() + 1));
+        let path = self.check_snapshot_dirs(root)?;
         launcher_log::play_detail(crate::i18n::tr("Checking the game files"));
         let meter = launcher_log::PlayMeter::new(|done, total| {
             crate::i18n::trf(
@@ -254,26 +313,28 @@ impl Resources {
             )
         });
         let on_done = |done, total| meter.tick(done, total);
-        let actual = logged("Verifying game files", || {
+        let hashed = logged("Verifying game files", || {
             Ok(
-                match artifact::tree_with_progress(
-                    &path,
-                    true,
-                    pool::workers(),
-                    None,
-                    Some(&on_done),
-                )
-                .map_err(|_| setup_error())?
+                match artifact::tree_with_stamps(&path, true, pool::workers(), None, Some(&on_done))
+                    .map_err(|_| setup_error())?
                 {
-                    Some((digest, files)) => (Some(digest), files),
+                    Some(hashed) => {
+                        let files = hashed.files;
+                        (Some(hashed), files)
+                    }
                     None => (None, 0),
                 },
             )
-        })?;
-        if actual != Some(self.primary) {
-            return Err(setup_error());
+        })
+        .ok()??;
+        if hashed.digest != self.primary {
+            return None;
         }
-        Ok(())
+        if let Some(file_stamps) = hashed.stamps {
+            let stamps_path = path.parent().expect("snapshot parent").join(stamps::FILE);
+            let _ = stamps::write(&stamps_path, self.primary, &file_stamps);
+        }
+        Some(())
     }
 
     pub(super) fn allow_accelerator(&self, base: &str) -> bool {
@@ -344,11 +405,14 @@ impl Resources {
             )
         });
         let on_hash = |done, total: usize| seal_meter.tick(done, total.saturating_mul(3));
-        let (primary, hashed_files) = logged("Sealing game files: hashing", || {
+        let (primary, hashed_files, source_stamps) = logged("Sealing game files: hashing", || {
             Ok(
-                match artifact::tree_with_progress(source, true, workers, stop, Some(&on_hash))? {
-                    Some((digest, files)) => ((Some(digest), files), files),
-                    None => ((None, 0), 0),
+                match artifact::tree_with_stamps(source, true, workers, stop, Some(&on_hash))? {
+                    Some(hashed) => (
+                        (Some(hashed.digest), hashed.files, hashed.stamps),
+                        hashed.files,
+                    ),
+                    None => ((None, 0, None), 0),
                 },
             )
         })?;
@@ -382,8 +446,20 @@ impl Resources {
         // Only preparation may repair a snapshot. Check reuse here, not on Play
         // for a profile with a prepared snapshot.
         let reusable = exists
-            && artifact::tree_with_workers(&resources, true, workers, stop)
-                .is_ok_and(|tree| tree.is_some_and(|(digest, _)| digest == primary));
+            && artifact::tree_with_stamps(&resources, true, workers, stop, None)
+                .ok()
+                .flatten()
+                .is_some_and(|hashed| {
+                    if hashed.digest == primary {
+                        if let Some(file_stamps) = hashed.stamps {
+                            let _ =
+                                stamps::write(&snapshot.join(stamps::FILE), primary, &file_stamps);
+                        }
+                        true
+                    } else {
+                        false
+                    }
+                });
         if let Some(stop) = stop {
             stop.check()?;
         }
@@ -435,6 +511,11 @@ impl Resources {
                 exists,
                 durable::move_new_directory,
             )?;
+            if let Some(source_stamps) = source_stamps.as_deref() {
+                if let Some(copied_stamps) = stamps::from_copied(&resources, source_stamps, stop) {
+                    let _ = stamps::write(&snapshot.join(stamps::FILE), primary, &copied_stamps);
+                }
+            }
             let digest = accelerator(&resources)?;
             if let Some(digest) = digest {
                 write_receipt(&evidence, &digest)?;
@@ -1125,5 +1206,212 @@ mod tests {
             damaged_siblings().is_empty(),
             "retired sibling must be cleaned up when publish already renamed"
         );
+    }
+
+    fn settle_stamps_mtime(stamps_path: &Path) {
+        let future = std::time::SystemTime::now() + std::time::Duration::from_secs(2);
+        fs::OpenOptions::new()
+            .write(true)
+            .open(stamps_path)
+            .unwrap()
+            .set_modified(future)
+            .unwrap();
+    }
+
+    fn reset_verify_counters() {
+        FULL_VERIFICATIONS.take();
+        FAST_VERIFICATIONS.take();
+        REHASHED_FILES.take();
+    }
+
+    #[test]
+    fn warm_verify_after_seal_does_zero_full_hashes_and_zero_rehashes() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let source = nested_source(root);
+        let prepared = Resources::seal(root, &source, None, |_| Ok(None)).unwrap();
+        let stamps_path = prepared.path_at(root).parent().unwrap().join(stamps::FILE);
+        assert!(stamps_path.is_file());
+        settle_stamps_mtime(&stamps_path);
+
+        reset_verify_counters();
+        assert!(prepared.verify_at(root).is_some());
+        assert_eq!(FULL_VERIFICATIONS.take(), 0);
+        assert_eq!(FAST_VERIFICATIONS.take(), 1);
+        assert_eq!(REHASHED_FILES.take(), 0);
+    }
+
+    #[test]
+    fn fast_verify_catches_modified_file_and_same_tick_same_size_tamper() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let source = nested_source(root);
+        let prepared = Resources::seal(root, &source, None, |_| Ok(None)).unwrap();
+        let snapshot = prepared.path_at(root);
+        let stamps_path = snapshot.parent().unwrap().join(stamps::FILE);
+        settle_stamps_mtime(&stamps_path);
+
+        // Changing bytes + size re-hashes only the single modified file and fails.
+        fs::write(snapshot.join("assets/deep/er/blob.bin"), b"damaged").unwrap();
+        reset_verify_counters();
+        assert!(prepared.verify_at(root).is_none());
+        assert_eq!(FULL_VERIFICATIONS.take(), 0);
+        assert_eq!(FAST_VERIFICATIONS.take(), 1);
+        assert_eq!(REHASHED_FILES.take(), 1);
+
+        // Same-size write in the same mtime tick as `stamps.tsv` is still caught (racily clean).
+        let fresh = tempfile::tempdir().unwrap();
+        let fresh_root = fresh.path();
+        let fresh_source = nested_source(fresh_root);
+        let sealed = Resources::seal(fresh_root, &fresh_source, None, |_| Ok(None)).unwrap();
+        fs::write(
+            sealed.path_at(fresh_root).join("sunrise-resources.json"),
+            b"[]",
+        )
+        .unwrap();
+        reset_verify_counters();
+        assert!(sealed.verify_at(fresh_root).is_none());
+        assert_eq!(FULL_VERIFICATIONS.take(), 0);
+        assert_eq!(FAST_VERIFICATIONS.take(), 1);
+    }
+
+    #[test]
+    fn fast_verify_rehashes_only_touched_file_and_succeeds() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let source = nested_source(root);
+        let prepared = Resources::seal(root, &source, None, |_| Ok(None)).unwrap();
+        let snapshot = prepared.path_at(root);
+        let stamps_path = snapshot.parent().unwrap().join(stamps::FILE);
+        settle_stamps_mtime(&stamps_path);
+
+        let touched = snapshot.join("assets/empty.txt");
+        let later = std::time::SystemTime::now() + std::time::Duration::from_secs(10);
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&touched)
+            .unwrap()
+            .set_modified(later)
+            .unwrap();
+
+        reset_verify_counters();
+        assert!(prepared.verify_at(root).is_some());
+        assert_eq!(FULL_VERIFICATIONS.take(), 0);
+        assert_eq!(FAST_VERIFICATIONS.take(), 1);
+        assert_eq!(REHASHED_FILES.take(), 1);
+    }
+
+    #[test]
+    fn fast_verify_catches_deleted_or_extra_file() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let source = nested_source(root);
+        let prepared = Resources::seal(root, &source, None, |_| Ok(None)).unwrap();
+        let snapshot = prepared.path_at(root);
+        let stamps_path = snapshot.parent().unwrap().join(stamps::FILE);
+        settle_stamps_mtime(&stamps_path);
+
+        let extra = snapshot.join("assets/extra.txt");
+        fs::write(&extra, b"unexpected").unwrap();
+        reset_verify_counters();
+        assert!(prepared.verify_at(root).is_none());
+        assert_eq!(FULL_VERIFICATIONS.take(), 0);
+        assert_eq!(FAST_VERIFICATIONS.take(), 1);
+
+        fs::remove_file(&extra).unwrap();
+        fs::remove_file(snapshot.join("assets/empty.txt")).unwrap();
+        reset_verify_counters();
+        assert!(prepared.verify_at(root).is_none());
+        assert_eq!(FULL_VERIFICATIONS.take(), 0);
+        assert_eq!(FAST_VERIFICATIONS.take(), 1);
+    }
+
+    #[test]
+    fn missing_or_corrupt_stamps_fall_back_to_full_verify_and_backfill() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let source = nested_source(root);
+        let prepared = Resources::seal(root, &source, None, |_| Ok(None)).unwrap();
+        let stamps_path = prepared.path_at(root).parent().unwrap().join(stamps::FILE);
+
+        // Missing stamp file falls back to verify_full and backfills stamps.tsv.
+        fs::remove_file(&stamps_path).unwrap();
+        reset_verify_counters();
+        assert!(prepared.verify_at(root).is_some());
+        assert_eq!(FULL_VERIFICATIONS.take(), 1);
+        assert_eq!(FAST_VERIFICATIONS.take(), 0);
+        assert!(stamps_path.is_file());
+
+        settle_stamps_mtime(&stamps_path);
+        reset_verify_counters();
+        assert!(prepared.verify_at(root).is_some());
+        assert_eq!(FULL_VERIFICATIONS.take(), 0);
+        assert_eq!(FAST_VERIFICATIONS.take(), 1);
+        assert_eq!(REHASHED_FILES.take(), 0);
+
+        // Corrupt stamp file, mismatched primary header, and old format version all fall back and backfill.
+        for bad in [
+            "corrupt stamp line\n".to_owned(),
+            format!("{}\t{}\t0\n", stamps::VERSION, "0".repeat(64)),
+            format!("v1\t{}\t0\n", key(prepared.primary)),
+        ] {
+            fs::write(&stamps_path, bad).unwrap();
+            reset_verify_counters();
+            assert!(prepared.verify_at(root).is_some());
+            assert_eq!(FULL_VERIFICATIONS.take(), 1);
+            assert_eq!(FAST_VERIFICATIONS.take(), 0);
+            assert!(stamps::read(&stamps_path, prepared.primary).is_some());
+        }
+    }
+
+    /// A same-size write that restores the write time still moves `ctime` on Unix
+    /// (ported from #706 / GeorgeDev22).
+    #[cfg(unix)]
+    #[test]
+    fn a_rewrite_that_restores_the_write_time_is_still_seen_on_unix() {
+        use std::os::unix::fs::MetadataExt;
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let source = nested_source(root);
+        let prepared = Resources::seal(root, &source, None, |_| Ok(None)).unwrap();
+        let snapshot = prepared.path_at(root);
+        let stamps_path = snapshot.parent().unwrap().join(stamps::FILE);
+        settle_stamps_mtime(&stamps_path);
+
+        // Warm verify succeeds with 0 rehashes, confirming the snapshot is not racily clean.
+        reset_verify_counters();
+        assert!(prepared.verify_at(root).is_some());
+        assert_eq!(FULL_VERIFICATIONS.take(), 0);
+        assert_eq!(FAST_VERIFICATIONS.take(), 1);
+        assert_eq!(REHASHED_FILES.take(), 0);
+
+        let blob = snapshot.join("assets/deep/er/blob.bin");
+        let before = fs::metadata(&blob).unwrap();
+        let written = before.modified().unwrap();
+        let before_ctime = (before.ctime(), before.ctime_nsec());
+        let mut after_ctime = before_ctime;
+        for _ in 0..200 {
+            fs::write(&blob, vec![8u8; 150_000]).unwrap();
+            fs::OpenOptions::new()
+                .write(true)
+                .open(&blob)
+                .unwrap()
+                .set_modified(written)
+                .unwrap();
+            let after = fs::metadata(&blob).unwrap();
+            after_ctime = (after.ctime(), after.ctime_nsec());
+            if after_ctime != before_ctime {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_ne!(after_ctime, before_ctime);
+        assert_eq!(fs::metadata(&blob).unwrap().modified().unwrap(), written);
+
+        reset_verify_counters();
+        assert!(prepared.verify_at(root).is_none());
+        assert_eq!(FULL_VERIFICATIONS.take(), 0);
+        assert_eq!(FAST_VERIFICATIONS.take(), 1);
+        assert_eq!(REHASHED_FILES.take(), 1);
     }
 }

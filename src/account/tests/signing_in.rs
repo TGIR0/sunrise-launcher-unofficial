@@ -202,12 +202,39 @@ fn cancelling_stops_the_wait() {
 
 #[test]
 fn client_id_is_configuration() {
-    // The run-time variable overrides; empty means not configured.
+    // The run-time variable overrides; empty disables sign-in.
     assert_eq!(client_id_from(Some(" ".into())), None);
     assert_eq!(
         client_id_from(Some("00000000-1111-2222-3333-444444444444".into())).as_deref(),
         Some("00000000-1111-2222-3333-444444444444")
     );
+    // Build-time overrides the hardcoded default, and runtime overrides both.
+    assert_eq!(
+        client_id_with(None, Some("build-client")).as_deref(),
+        Some("build-client")
+    );
+    assert_eq!(
+        client_id_with(Some("run-client".into()), Some("build-client")).as_deref(),
+        Some("run-client")
+    );
+    assert_eq!(client_id_with(Some(" ".into()), Some("build-client")), None);
+}
+
+#[test]
+fn client_id_falls_back_to_hardcoded_default_without_env() {
+    assert_eq!(
+        client_id_with(None, None).as_deref(),
+        Some(crate::config::MSA_CLIENT_ID)
+    );
+    assert_eq!(
+        client_id_with(None, Some(" ")).as_deref(),
+        Some(crate::config::MSA_CLIENT_ID)
+    );
+    let expected = option_env!("SUNRISE_MSA_CLIENT_ID")
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .unwrap_or(crate::config::MSA_CLIENT_ID);
+    assert_eq!(client_id_from(None).as_deref(), Some(expected));
 }
 
 #[test]

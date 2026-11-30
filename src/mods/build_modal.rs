@@ -4,8 +4,8 @@
 use super::build_run::{End, Line, Recovery, Run, State};
 use super::ui::*;
 use super::*;
-use crate::frame::button;
 use crate::paint::palette;
+use crate::widgets::button::{primary, secondary};
 use gpui::{Animation, AnimationExt as _};
 use sunrise_launcher::browser::images;
 use sunrise_launcher::browser::sunrise;
@@ -37,12 +37,16 @@ impl Launcher {
             .justify_center()
             .cursor_pointer()
             .hover(|s| s.bg(c(palette().hover)))
-            .tooltip(crate::glass_ui::tip(if running {
+            .tooltip(crate::widgets::tooltip::tip(if running {
                 tr("Close. The build keeps going in the background.")
             } else {
                 tr("Close")
             }))
-            .child(blocks::icon("close", 14., c(palette().muted)))
+            .child(crate::widgets::icons::named(
+                "close",
+                14.,
+                c(palette().muted),
+            ))
             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                 this.close_sheet();
                 cx.notify();
@@ -69,6 +73,11 @@ impl Launcher {
         // ---- how far the whole build is, or how it went
         let top = if running {
             let fraction = run.fraction();
+            let step = if run.stop_requested {
+                tr("Stopping…").to_owned()
+            } else {
+                run.step.clone()
+            };
             div()
                 .flex()
                 .flex_col()
@@ -79,7 +88,7 @@ impl Launcher {
                         .items_baseline()
                         .gap(px(12.))
                         .text_size(px(tokens::LABEL))
-                        .child(div().flex_1().min_w_0().truncate().child(run.step.clone()))
+                        .child(div().flex_1().min_w_0().truncate().child(step))
                         .child(
                             div()
                                 .flex_none()
@@ -127,7 +136,7 @@ impl Launcher {
                     .bg(palette().card())
                     .text_size(px(tokens::LABEL))
                     .when(!live, |d| d.opacity(0.6))
-                    .child(crate::glass_ui::icon(icon, 14., c(tone)))
+                    .child(crate::widgets::icons::line(icon, 14., c(tone)))
                     .child(label)
             };
             let count = |n: usize| n.to_string();
@@ -203,7 +212,7 @@ impl Launcher {
                 .id("build-lines")
                 .max_h(px((self.window_height - 330. - log_height).max(96.)))
                 .overflow_y_scroll()
-                .track_scroll(&crate::frame::scrolls("build-lines"))
+                .track_scroll(&crate::widgets::scrolls::scrolls("build-lines"))
                 .child(list),
         );
 
@@ -222,7 +231,7 @@ impl Launcher {
                 .text_size(px(tokens::LABEL))
                 .text_color(c(palette().muted))
                 .cursor_pointer()
-                .child(crate::glass_ui::disclosure_chevron(
+                .child(crate::widgets::motion_bits::disclosure(
                     "build-details",
                     run.details,
                     12.,
@@ -253,7 +262,7 @@ impl Launcher {
             } else {
                 tr("Open the build log")
             };
-            button("build-log", label).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+            secondary("build-log", label).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                 if let Some(run) = &mut this.mods_state.build {
                     if run.for_play {
                         run.log_open = !run.log_open;
@@ -289,7 +298,7 @@ impl Launcher {
             }
             _ => (None, None),
         };
-        let copy = diagnostic.map(|diagnostic| {
+        let copy = diagnostic.filter(|_| !running).map(|diagnostic| {
             let diagnostic = diagnostic.to_owned();
             let copy_id: SharedString = if run.log_open {
                 "copy-build-log"
@@ -297,9 +306,9 @@ impl Launcher {
                 "copy-build-error"
             }
             .into();
-            button(
+            secondary(
                 copy_id.clone(),
-                if crate::code_box::copied(&copy_id).is_some() {
+                if crate::widgets::copies::copied(&copy_id).is_some() {
                     tr("Copied")
                 } else if run.log_open {
                     tr("Copy")
@@ -308,36 +317,43 @@ impl Launcher {
                 },
             )
             .on_click(move |_, window, cx| {
-                crate::widgets::copy_quietly(
+                crate::selectable::clipboard::copy_quietly(
                     cx,
                     gpui::ClipboardItem::new_string(diagnostic.clone()),
                 );
-                crate::code_box::note_copy(copy_id.clone(), window, cx);
+                crate::widgets::copies::note_copy(copy_id.clone(), window, cx);
             })
         });
         let foot = if running {
+            let cancel = if run.stop_requested {
+                crate::widgets::disabled(secondary("build-cancel", tr("Stopping…")))
+            } else {
+                secondary("build-cancel", tr("Cancel build")).on_click(cx.listener(
+                    |this, _: &ClickEvent, _, cx| {
+                        this.stop_build();
+                        cx.notify();
+                    },
+                ))
+            };
+            let leave = if run.stop_requested {
+                tr("Close")
+            } else {
+                tr("Keep building in the background")
+            };
             div()
                 .flex()
+                .flex_wrap()
                 .items_center()
                 .gap(px(10.))
                 .children(output)
-                .child(
-                    button("build-cancel", tr("Cancel build")).on_click(cx.listener(
-                        |this, _: &ClickEvent, _, cx| {
-                            this.stop_build();
-                            cx.notify();
-                        },
-                    )),
-                )
+                .child(cancel)
                 .child(div().flex_1())
-                .child(
-                    primary("build-background", tr("Keep building in the background")).on_click(
-                        cx.listener(|this, _: &ClickEvent, _, cx| {
-                            this.close_sheet();
-                            cx.notify();
-                        }),
-                    ),
-                )
+                .child(primary("build-background", leave).on_click(cx.listener(
+                    |this, _: &ClickEvent, _, cx| {
+                        this.close_sheet();
+                        cx.notify();
+                    },
+                )))
         } else {
             let finish = div()
                 .ml_auto()
@@ -346,7 +362,7 @@ impl Launcher {
                 .justify_end()
                 .gap(px(10.))
                 .children(recovery.map(|(label, recovery)| {
-                    button("play-build-retry", label).on_click(cx.listener(
+                    secondary("play-build-retry", label).on_click(cx.listener(
                         move |this, _, _, cx| {
                             this.retry_managed_play(recovery.clone());
                             cx.notify();
@@ -385,31 +401,40 @@ impl Launcher {
             .children(refusal.map(muted))
             .child(list)
             .children(diagnostic.map(|text| {
-                card().min_w_0().overflow_hidden().child(
-                    div()
-                        .id(if live.is_some() {
-                            "build-output-pane"
-                        } else if run.log_open {
-                            "build-log-pane"
-                        } else {
-                            "build-error-pane"
-                        })
-                        .max_h(px(150.))
-                        .min_w_0()
-                        .overflow_y_scroll()
-                        .on_scroll(|_, _, cx| cx.stop_propagation())
-                        .p(px(12.))
-                        .font_family(crate::theme::MONO)
-                        .text_size(px(tokens::SMALL))
-                        .whitespace_normal()
-                        .child(
-                            crate::selectable::Selectable::styled(
-                                "build-diagnostic-text",
-                                gpui::StyledText::new(text.to_owned()),
-                            )
-                            .without_copy_preview(),
-                        ),
-                )
+                let copy_live = live.as_ref().and(run.output.as_ref()).map(|output| {
+                    crate::code_box::copy_button("copy-live-build-output".into(), output.clone())
+                });
+                card()
+                    .relative()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .id(if live.is_some() {
+                                "build-output-pane"
+                            } else if run.log_open {
+                                "build-log-pane"
+                            } else {
+                                "build-error-pane"
+                            })
+                            .max_h(px(150.))
+                            .min_w_0()
+                            .overflow_y_scroll()
+                            .on_scroll(|_, _, cx| cx.stop_propagation())
+                            .p(px(12.))
+                            .when(copy_live.is_some(), |pane| pane.pr(px(44.)))
+                            .font_family(crate::theme::MONO)
+                            .text_size(px(tokens::SMALL))
+                            .whitespace_normal()
+                            .child(
+                                crate::selectable::Selectable::styled(
+                                    "build-diagnostic-text",
+                                    gpui::StyledText::new(text.to_owned()),
+                                )
+                                .without_copy_preview(),
+                            ),
+                    )
+                    .children(copy_live)
             }))
             .child(foot);
         Some(crate::sheets::frame("build-window", 600., body, cx))
@@ -422,7 +447,7 @@ impl Launcher {
         } else {
             tr("Show output")
         };
-        button("build-output", label).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+        secondary("build-output", label).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
             let Some(run) = &mut this.mods_state.build else {
                 return;
             };
@@ -509,7 +534,7 @@ impl Launcher {
             State::NeedsUpdate { details: lines, .. } if details => lines.clone(),
             _ => Vec::new(),
         };
-        let glyph = crate::glass_ui::icon(icon, 14., c(color));
+        let glyph = crate::widgets::icons::line(icon, 14., c(color));
         let building = line.state == State::Building;
         let mark = if building && !crate::motion::still() {
             glyph
@@ -663,13 +688,15 @@ impl Launcher {
 
     /// What [`Self::check_mod_update`] found, said once.
     pub(super) fn checked(&mut self, title: String, found: Result<Option<String>, String>) {
-        crate::toast::say(match found {
-            Ok(Some(version)) => trf(
+        match found {
+            Ok(Some(version)) => crate::toast::say(trf(
                 "{mod} {version} is out. Update it under Mods.",
                 &[("mod", &title), ("version", &version)],
-            ),
-            Ok(None) => trf("No newer version of {mod} yet.", &[("mod", &title)]),
-            Err(error) => error,
-        });
+            )),
+            Ok(None) => {
+                crate::toast::say(trf("No newer version of {mod} yet.", &[("mod", &title)]))
+            }
+            Err(error) => crate::toast::fail(error),
+        }
     }
 }

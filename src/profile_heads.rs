@@ -98,7 +98,7 @@ impl Heads {
             .justify_center();
         match image {
             Some(image) => d.child(img(image).size(px(size))),
-            None => d.child(blocks::icon("user", size * 0.6, t.muted)),
+            None => d.child(crate::widgets::icons::named("user", size * 0.6, t.muted)),
         }
     }
 }

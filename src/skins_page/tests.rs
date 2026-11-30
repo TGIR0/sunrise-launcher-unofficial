@@ -171,6 +171,7 @@ fn unconfirmed_save(skins: &mut Skins) {
     );
 }
 
+mod defaults;
 mod jobs;
 mod library;
 mod pages;

@@ -28,7 +28,7 @@ const PROGRAM: &str = if cfg!(windows) {
 };
 
 /// The Minecraft EULA a server owner agrees to.
-pub const EULA_URL: &str = "https://aka.ms/MinecraftEULA";
+pub const EULA_URL: &str = crate::config::MINECRAFT_EULA_URL;
 
 pub mod remote;
 

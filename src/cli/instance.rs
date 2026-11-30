@@ -2,6 +2,101 @@
 use super::*;
 use sunrise_launcher::launch;
 
+/// Which way `instance move` sends a profile.
+#[derive(Clone, Copy, clap::ValueEnum)]
+pub(super) enum Way {
+    Up,
+    Down,
+}
+
+/// What `create --copy` brings along or leaves out; with none of these it copies everything but
+/// the play time.
+#[derive(clap::Args)]
+pub(super) struct CopyFlags {
+    /// Keep the copied profile's play time and when it last played
+    #[arg(long, requires = "copy")]
+    keep_play_time: bool,
+    /// Leave out the worlds
+    #[arg(long, requires = "copy")]
+    no_worlds: bool,
+    /// Leave out the game options (options.txt)
+    #[arg(long, requires = "copy")]
+    no_options: bool,
+    /// Leave out the resource packs
+    #[arg(long, requires = "copy")]
+    no_resource_packs: bool,
+    /// Leave out the screenshots
+    #[arg(long, requires = "copy")]
+    no_screenshots: bool,
+    /// Leave out the shader packs
+    #[arg(long, requires = "copy")]
+    no_shader_packs: bool,
+    /// Leave out the server list
+    #[arg(long, requires = "copy")]
+    no_servers: bool,
+    /// Leave out the mods
+    #[arg(long, requires = "copy")]
+    no_mods: bool,
+}
+
+impl CopyFlags {
+    fn options(&self) -> instances::CopyOptions {
+        instances::CopyOptions {
+            play_time: self.keep_play_time,
+            worlds: !self.no_worlds,
+            options: !self.no_options,
+            resource_packs: !self.no_resource_packs,
+            screenshots: !self.no_screenshots,
+            shader_packs: !self.no_shader_packs,
+            servers: !self.no_servers,
+            mods: !self.no_mods,
+        }
+    }
+}
+
+/// What `import-from` leaves out; with none of these it brings everything the other launcher
+/// has that exists, play time included. Mods never come.
+#[derive(clap::Args)]
+pub(super) struct ImportFlags {
+    /// Leave out the worlds
+    #[arg(long)]
+    no_worlds: bool,
+    /// Leave out the game options and keys (options.txt)
+    #[arg(long)]
+    no_options: bool,
+    /// Leave out the resource packs
+    #[arg(long)]
+    no_resource_packs: bool,
+    /// Leave out the shader packs
+    #[arg(long)]
+    no_shaders: bool,
+    /// Leave out the screenshots
+    #[arg(long)]
+    no_screenshots: bool,
+    /// Leave out the server list
+    #[arg(long)]
+    no_servers: bool,
+    /// Leave out the play time and when it was last played
+    #[arg(long)]
+    no_play_time: bool,
+}
+
+impl ImportFlags {
+    /// What the profile offers, less what was left out.
+    fn options(&self, offered: instances::CopyOptions) -> instances::CopyOptions {
+        instances::CopyOptions {
+            play_time: offered.play_time && !self.no_play_time,
+            worlds: offered.worlds && !self.no_worlds,
+            options: offered.options && !self.no_options,
+            resource_packs: offered.resource_packs && !self.no_resource_packs,
+            screenshots: offered.screenshots && !self.no_screenshots,
+            shader_packs: offered.shader_packs && !self.no_shaders,
+            servers: offered.servers && !self.no_servers,
+            mods: false,
+        }
+    }
+}
+
 #[derive(Subcommand)]
 pub(super) enum InstanceCmd {
     /// The profiles, each with its game folder (* = the one Play starts)
@@ -15,6 +110,25 @@ pub(super) enum InstanceCmd {
         /// The profile to copy (its name or id)
         #[arg(long)]
         copy: Option<String>,
+        #[command(flatten)]
+        leave: CopyFlags,
+    },
+    /// Make a profile from one of another launcher (Prism Launcher, MultiMC, the Modrinth App,
+    /// ATLauncher, GDLauncher, CurseForge, the official launcher): its worlds, options and keys,
+    /// packs, screenshots, server list and play time, never its mods. Another launcher's folder
+    /// is only read
+    ImportFrom {
+        /// The profile as --list writes it (launcher/name), or a game folder
+        #[arg(required_unless_present = "list")]
+        source: Option<String>,
+        /// List the profiles found instead
+        #[arg(long)]
+        list: bool,
+        /// The new profile's name (default: the one it has there)
+        #[arg(long, requires = "source")]
+        name: Option<String>,
+        #[command(flatten)]
+        leave: ImportFlags,
     },
     /// Rename a profile (its folder stays)
     Rename { instance: String, name: String },
@@ -28,6 +142,18 @@ pub(super) enum InstanceCmd {
     Group {
         instance: String,
         group: Option<String>,
+    },
+    /// Move a profile up or down in the sidebar, among the profiles of its group. Sunrise's
+    /// own profile moves like the others
+    Move {
+        instance: String,
+        #[arg(value_enum)]
+        direction: Way,
+    },
+    /// The sidebar's groups: list them (the default), rename, move, fold or dissolve one
+    Groups {
+        #[command(subcommand)]
+        action: Option<GroupCmd>,
     },
     /// Make Play start this profile
     Select { instance: String },
@@ -70,6 +196,29 @@ pub(super) enum InstanceCmd {
     },
 }
 
+/// What `instance groups` does to a group of the sidebar.
+#[derive(Subcommand)]
+pub(super) enum GroupCmd {
+    /// The groups from top to bottom, with their profiles and whether each is folded
+    List,
+    /// Rename a group: every profile in it moves to the new name. A name another group has
+    /// joins the two
+    Rename { group: String, name: String },
+    /// Move a group up or down among the groups. Groups never moved sit after the moved ones,
+    /// by name
+    Move {
+        group: String,
+        #[arg(value_enum)]
+        direction: Way,
+    },
+    /// Fold a group in the sidebar, its profiles hidden under the heading
+    Collapse { group: String },
+    /// Unfold a group
+    Expand { group: String },
+    /// Take every profile out of a group. The profiles stay, with no group
+    Ungroup { group: String },
+}
+
 /// Runs the profile's post-exit command in this terminal, if it has one, and waits for it.
 pub(super) fn after_exit(
     instance: &instances::Instance,
@@ -99,7 +248,19 @@ pub(super) fn instance(action: InstanceCmd, as_json: bool) -> Result<(), Error> 
     match action {
         InstanceCmd::List => list(as_json)?,
         InstanceCmd::Show { profile } => show(profile, as_json)?,
-        InstanceCmd::Create { name, copy } => changed(instances::create(&name, copy.as_deref())?),
+        InstanceCmd::Create { name, copy, leave } => changed(match copy {
+            Some(from) => instances::create_copying(&name, &from, leave.options())?,
+            None => instances::create(&name, None)?,
+        }),
+        InstanceCmd::ImportFrom {
+            source,
+            list,
+            name,
+            leave,
+        } => match source.filter(|_| !list) {
+            None => list_imports(as_json),
+            Some(source) => changed(import_from(&source, name, &leave)?),
+        },
         InstanceCmd::Delete { instance } => {
             let gone = instances::delete(&instance)?;
             match as_json {
@@ -117,6 +278,14 @@ pub(super) fn instance(action: InstanceCmd, as_json: bool) -> Result<(), Error> 
         InstanceCmd::Group { instance, group } => {
             changed(instances::edit(&instance, |m| m.group = group)?)
         }
+        InstanceCmd::Move {
+            instance,
+            direction,
+        } => {
+            instances::move_profile(&instance, matches!(direction, Way::Up))?;
+            changed(instances::find(&instance)?)
+        }
+        InstanceCmd::Groups { action } => groups(action.unwrap_or(GroupCmd::List), as_json)?,
         InstanceCmd::Select { instance } => changed(instances::select(&instance)?),
         InstanceCmd::Launch(args) => launch(args, as_json)?,
         InstanceCmd::Shortcut { instance, remove } => shortcut(instance, remove, as_json)?,
@@ -126,6 +295,80 @@ pub(super) fn instance(action: InstanceCmd, as_json: bool) -> Result<(), Error> 
             world,
             out,
         } => export_profile(instance, world, out, as_json)?,
+    }
+    Ok(())
+}
+
+/// The groups as the sidebar lists them: name, profiles in it and whether it is folded.
+fn group_values() -> Vec<serde_json::Value> {
+    let all = instances::list();
+    let folded = instances::group_choices().collapsed;
+    instances::group_names(&all)
+        .into_iter()
+        .map(|name| {
+            let inside: Vec<&str> = all
+                .iter()
+                .filter(|i| i.group.as_deref() == Some(name.as_str()))
+                .map(|i| i.id.as_str())
+                .collect();
+            serde_json::json!({
+                "group": name, "collapsed": folded.contains(&name), "profiles": inside,
+            })
+        })
+        .collect()
+}
+
+/// Whether the sidebar has a group of this name.
+fn known_group(group: &str) -> Result<(), Error> {
+    match instances::group_names(&instances::list())
+        .iter()
+        .any(|g| g == group)
+    {
+        true => Ok(()),
+        false => Err(trf(
+            "No group {name}: sunrise-launcher instance groups shows them",
+            &[("name", group)],
+        )
+        .into()),
+    }
+}
+
+fn groups(action: GroupCmd, as_json: bool) -> Result<(), Error> {
+    match action {
+        GroupCmd::List => {}
+        GroupCmd::Rename { group, name } => instances::rename_group(&group, &name)?,
+        GroupCmd::Move { group, direction } => {
+            instances::move_group(&group, matches!(direction, Way::Up))?
+        }
+        GroupCmd::Collapse { group } => {
+            known_group(&group)?;
+            instances::collapse_group(&group, true)?
+        }
+        GroupCmd::Expand { group } => {
+            known_group(&group)?;
+            instances::collapse_group(&group, false)?
+        }
+        GroupCmd::Ungroup { group } => {
+            known_group(&group)?;
+            instances::ungroup_group(&group)?
+        }
+    }
+    let all = group_values();
+    if as_json {
+        json(serde_json::Value::Array(all));
+    } else {
+        for g in &all {
+            let inside = g["profiles"].as_array().map_or(0, Vec::len);
+            let folded = if g["collapsed"] == true {
+                "  (folded)"
+            } else {
+                ""
+            };
+            println!(
+                "{}  {inside} profiles{folded}",
+                g["group"].as_str().unwrap_or("")
+            );
+        }
     }
     Ok(())
 }
@@ -233,6 +476,76 @@ fn line(i: &instances::Instance, selected: bool) {
     );
 }
 
+/// The profiles of other launchers `import-from` can take, with what each has to bring.
+fn list_imports(as_json: bool) {
+    let all = instances::import_sources();
+    if as_json {
+        json(
+            all.iter()
+                .map(|f| {
+                    let mut value = serde_json::to_value(f).unwrap_or_default();
+                    value["key"] = f.key().into();
+                    value
+                })
+                .collect(),
+        );
+        return;
+    }
+    if all.is_empty() {
+        println!("No other launchers found on this computer.");
+    }
+    for f in &all {
+        let c = &f.contents;
+        let played = f
+            .played_secs
+            .map(|s| {
+                format!(
+                    ", {} played",
+                    instances::play_time(std::time::Duration::from_secs(s))
+                )
+            })
+            .unwrap_or_default();
+        println!(
+            "{}  {}\n    {} worlds, {} resource packs, {} shader packs, {} screenshots{}{}{played}\n    {}",
+            f.key(),
+            f.version.as_deref().unwrap_or(""),
+            c.worlds,
+            c.resource_packs,
+            c.shader_packs,
+            c.screenshots,
+            if c.options { ", options" } else { "" },
+            if c.servers { ", servers" } else { "" },
+            f.folder.display()
+        );
+    }
+}
+
+/// Makes a profile from `source`: a profile of another launcher (as `--list` writes it) or a
+/// game folder.
+fn import_from(
+    source: &str,
+    name: Option<String>,
+    leave: &ImportFlags,
+) -> Result<instances::Instance, Error> {
+    let from = if std::path::Path::new(source).is_dir() {
+        instances::read_import_folder(std::path::Path::new(source))?
+    } else {
+        let all = instances::import_sources();
+        instances::find_import(&all, source)?.clone()
+    };
+    let name = name.unwrap_or_else(|| from.name.clone());
+    let options = leave.options(from.offered());
+    Ok(instances::create_importing(
+        &name,
+        &from,
+        options,
+        &sunrise_launcher::native_mods::Cancellation::default(),
+        &instances::ImportProgress::default(),
+        None,
+        |_| {},
+    )?)
+}
+
 fn list(as_json: bool) -> Result<(), Error> {
     let selected = instances::selected().id;
     let all = instances::list();
@@ -267,7 +580,7 @@ fn show(profile: Option<String>, as_json: bool) -> Result<(), Error> {
         }));
     } else {
         // A profile has no build of its own until it is first played. Say what it follows,
-        // as Home's picker does, rather than a bare "Not initialized" beside a window that
+        // as Home's picker does, rather than a bare "Not initialised" beside a window that
         // shows a build for it.
         let line = match (&active, &instance.version) {
             (Some(active), _) => trf("Profile game build: {build}", &[("build", active.base())]),

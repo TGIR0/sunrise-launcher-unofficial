@@ -11,10 +11,12 @@
 //! `datapack-browser.json` beside `mod-browser.json` ([`Origin`]). It is only read for a file
 //! that is still in the world, and is how a world is known to have a project already.
 use super::pack_discover::check_world;
-use super::ui::{added_mark, c, card, checkbox, dim, empty_state, muted, primary, tile};
+use super::ui::{added_mark, c, card, dim, muted, tile};
 use super::*;
-use crate::frame::button;
 use crate::paint::palette;
+use crate::widgets::button::{primary, secondary};
+use crate::widgets::check::{checkbox, Tick};
+use crate::widgets::feedback::empty_state_icon;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 use sunrise_launcher::browser::{self, Project};
@@ -252,7 +254,6 @@ impl Launcher {
         m.shelf = Shelf::Data;
         m.data.first = Some(world);
         m.data.reread();
-        m.last_packs = Some(Page::Packs);
         self.ui.page = Page::Packs;
     }
 
@@ -331,7 +332,8 @@ impl Launcher {
             return;
         }
         let (world, file) = key;
-        let result = (|| {
+        let since = sunrise_launcher::desktop_seams::restore::clock();
+        let result = (|| -> Result<datapacks::DataPack, String> {
             let instance = self
                 .selected_instance()
                 .ok_or_else(|| tr("Select a Sunrise profile first."))?;
@@ -345,9 +347,31 @@ impl Launcher {
                 .into_iter()
                 .find(|p| p.file == file)
                 .ok_or_else(|| tr("This pack changed. Check the refreshed list."))?;
-            datapacks::remove(&world, &pack, None)
+            datapacks::remove(&world, &pack, None)?;
+            Ok(pack)
         })();
-        self.mods_state.notice = result.err().map(Err);
+        match result {
+            Ok(pack) => {
+                self.mods_state.notice = None;
+                let undo = crate::toast::Undo {
+                    items: vec![sunrise_launcher::desktop_seams::restore::Trashed::at(
+                        pack.path, since,
+                    )],
+                    name: pack.file.clone(),
+                    then: crate::toast::Then::DataPacks,
+                };
+                let said = trf("Moved {name} to the Trash", &[("name", &pack.file)]);
+                crate::toast::say_trashed(said, undo);
+            }
+            Err(why) => self.mods_state.notice = Some(Err(why)),
+        }
+        self.world_packs.reread();
+    }
+
+    /// A data pack came back from the Trash (`toast::Then::DataPacks`): the worlds' packs are
+    /// read again.
+    pub(crate) fn data_packs_restored(&mut self) {
+        self.mods_state.data.reread();
         self.world_packs.reread();
     }
 
@@ -413,24 +437,20 @@ impl Launcher {
                         .child(muted(format!("{} · {count}", world_facts(world))).truncate()),
                 )
                 .child(
-                    button(
-                        ElementId::named_usize("alt-data-find", n),
-                        tr("Find data packs"),
-                    )
-                    .on_click(cx.listener(
-                        move |this, _: &ClickEvent, _, cx| {
+                    secondary(format!("alt-data-find-{}", n), tr("Find data packs")).on_click(
+                        cx.listener(move |this, _: &ClickEvent, _, cx| {
                             this.find_data_packs(Some(path.clone()));
                             cx.notify();
-                        },
-                    )),
+                        }),
+                    ),
                 );
             let mut group = card().flex_none().flex().flex_col().child(head);
             for (i, listed) in rows.into_iter().enumerate() {
                 let id = n * 1000 + i;
                 let key = (world.path.clone(), listed.pack.file.clone());
                 let asked = confirm.as_ref() == Some(&key);
-                let remove = button(
-                    ElementId::named_usize("alt-data-remove", id),
+                let remove = secondary(
+                    format!("alt-data-remove-{}", id),
                     if asked {
                         tr("Move to trash?")
                     } else {
@@ -447,10 +467,7 @@ impl Launcher {
                 };
                 // A folder pack is the player's own work in progress: only a zip is copied.
                 let copy = (several && listed.pack.path.is_file()).then(|| {
-                    let b = button(
-                        ElementId::named_usize("alt-data-copy", id),
-                        tr("Add to another world…"),
-                    );
+                    let b = secondary(format!("alt-data-copy-{}", id), tr("Add to another world…"));
                     if !editable {
                         return dim(b);
                     }
@@ -506,8 +523,8 @@ impl Launcher {
             groups = groups.child(group);
         }
         if worlds.is_empty() {
-            groups = groups.child(empty_state(
-                "earth",
+            groups = groups.child(empty_state_icon(
+                Some("earth"),
                 tr("No worlds yet"),
                 tr("A data pack goes into a world. Make one in the game first."),
                 None,
@@ -539,10 +556,12 @@ impl Launcher {
         let pick = d.pick.as_ref()?;
         let worlds: &[(World, Vec<Listed>)] = d.list.as_ref().map_or(&[], |l| &l.worlds);
         let close = |label: &'static str| {
-            button("alt-pick-cancel", label).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                this.close_sheet();
-                cx.notify();
-            }))
+            secondary("alt-pick-cancel", label).on_click(cx.listener(
+                |this, _: &ClickEvent, _, cx| {
+                    this.close_sheet();
+                    cx.notify();
+                },
+            ))
         };
         let heading = crate::sheets::title(trf(
             "Add {pack} to your worlds",
@@ -559,13 +578,9 @@ impl Launcher {
                 .child(div().flex().justify_end().child(close(tr("Close"))));
             return Some(crate::sheets::frame("alt-pick", 520., body, cx));
         }
-        let mut list = div()
-            .flex()
-            .flex_col()
-            .rounded(crate::tokens::r(crate::tokens::R_CARD))
-            .border_1()
-            .border_color(palette().input_edge())
-            .overflow_hidden();
+        // One card per world, the tick on its right; a world that has the pack already stays
+        // in the list, marked, without a tick.
+        let mut list = div().flex().flex_col().gap(px(8.));
         let mut free = 0;
         for (n, (world, packs)) in worlds.iter().enumerate() {
             let has = pick.what.in_world(world, packs);
@@ -578,17 +593,9 @@ impl Launcher {
                 .gap(px(12.))
                 .px(px(14.))
                 .py(px(10.))
-                .when(n > 0, |d| d.border_t_1().border_color(palette().rule()))
-                .child(match has {
-                    // Its place is kept so the names line up.
-                    true => div().flex_none().size(px(18.)).into_any_element(),
-                    false => {
-                        // The row is the Tab stop, not the box in it.
-                        checkbox(ElementId::named_usize("alt-pick-box", n), on)
-                            .tab_stop(false)
-                            .into_any_element()
-                    }
-                })
+                .rounded(crate::tokens::r(crate::tokens::R_CONTROL))
+                .border_1()
+                .border_color(palette().input_edge())
                 .child(world_icon(world, 36.))
                 .child(
                     div()
@@ -602,7 +609,20 @@ impl Launcher {
                         )
                         .child(muted(world_facts(world)).truncate()),
                 )
-                .children(has.then(added_mark));
+                .children(has.then(added_mark))
+                .child(match has {
+                    // A world that has it keeps no tick, and its place stays so the rows line up.
+                    true => div().flex_none().size(px(18.)).into_any_element(),
+                    false => {
+                        // The row is the Tab stop, not the box in it.
+                        checkbox(
+                            ElementId::named_usize("alt-pick-box", n),
+                            if on { Tick::On } else { Tick::Off },
+                        )
+                        .tab_stop(false)
+                        .into_any_element()
+                    }
+                });
             list = list.child(if has {
                 row
             } else {

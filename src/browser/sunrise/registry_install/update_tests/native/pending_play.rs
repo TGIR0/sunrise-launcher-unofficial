@@ -28,7 +28,7 @@ fn broken(fixture: &mut Fixture, declarations: &str) {
     );
 }
 
-fn corrected_play(mut fixture: Fixture, stop: bool) {
+fn playable_client() {
     let executable = backend::version_dir(BUILD).join(backend::CLIENT);
     fs::write(
         &executable,
@@ -42,12 +42,24 @@ fi
     )
     .unwrap();
     fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+fn corrected_play(mut fixture: Fixture, stop: bool) {
+    playable_client();
     configure_tool(&fixture);
     fixture.project(ID, "Native Lantern", V2Kind::NativeMod);
     release(&mut fixture, "1.0.0", 'a', SOURCE);
     broken(&mut fixture, "");
     fixture
-        .apply(Action::Install(projects(&[ID, BROKEN])))
+        .apply_with_options(
+            BUILD,
+            Action::Install(projects(&[ID, BROKEN])),
+            &|_| {},
+            V2InstallOptions {
+                defer_additions: true,
+                ..V2InstallOptions::default()
+            },
+        )
         .unwrap();
     let pointer = fixture.home().join(crate::profile_txn::POINTER);
     let started = fixture.home().join("started");
@@ -132,5 +144,89 @@ fn changing_the_mod_set_after_a_cancelled_first_play_allows_the_next_play() {
             "::changing_the_mod_set_after_a_cancelled_first_play_allows_the_next_play"
         ),
         |fixture| corrected_play(fixture, true),
+    );
+}
+
+#[test]
+#[ignore = "daily; build the launcher binary first"]
+fn separate_registry_adds_compile_together_at_play_and_reuse_the_build() {
+    Fixture::run(
+        concat!(
+            module_path!(),
+            "::separate_registry_adds_compile_together_at_play_and_reuse_the_build"
+        ),
+        |mut fixture| {
+            playable_client();
+            configure_tool(&fixture);
+            fs::create_dir_all(fixture.home()).unwrap();
+            fixture.first_play();
+            let pointer = fixture.home().join(crate::profile_txn::POINTER);
+            let original = fs::read(&pointer).unwrap();
+
+            fixture.project(ID, "Native Lantern", V2Kind::NativeMod);
+            release(&mut fixture, "1.0.0", 'a', SOURCE);
+            let second = "extra_lantern";
+            fixture.project(second, "Extra Lantern", V2Kind::NativeMod);
+            let tables = format!(
+                "[native]\nsunrise='{}'\nmixins='{}'\ngame='{}'\n",
+                "a".repeat(40),
+                "c".repeat(40),
+                backend::PINNED_GAME,
+            );
+            fixture.release(
+                second,
+                "2.0.0",
+                &tables,
+                &[
+                    (
+                        "Cargo.toml",
+                        b"[package]\nname='extra_lantern'\nversion='2.0.0'\n",
+                    ),
+                    ("src/lib.rs", SOURCE),
+                ],
+            );
+            let observed = std::cell::RefCell::new(Vec::new());
+            for id in [ID, second] {
+                let result = fixture
+                    .apply_with_options(
+                        BUILD,
+                        Action::Install(projects(&[id])),
+                        &|step| observed.borrow_mut().push(step),
+                        V2InstallOptions {
+                            defer_additions: true,
+                            ..V2InstallOptions::default()
+                        },
+                    )
+                    .unwrap();
+                assert_eq!(result.added.len(), 1);
+                assert!(mod_list::is_enabled(fixture.home(), id));
+                assert!(!fixture.root.join("compiled").exists());
+                assert_eq!(fs::read(&pointer).unwrap(), original);
+            }
+            assert!(observed
+                .borrow()
+                .iter()
+                .any(|event| matches!(event, InstallProgress::Downloading(_))));
+            assert!(!observed
+                .borrow()
+                .iter()
+                .any(|event| matches!(event, InstallProgress::Building(_))));
+            assert_eq!(
+                crate::native_status::pending(
+                    fixture.home(),
+                    Active::read_pointer(fixture.home()).unwrap().as_ref()
+                )
+                .len(),
+                2
+            );
+
+            fixture.first_play();
+            let built = fs::read(&pointer).unwrap();
+            assert_ne!(built, original);
+            assert_eq!(compiled(&fixture), "2.0.0\n1.0.0\n");
+            fixture.first_play();
+            assert_eq!(fs::read(&pointer).unwrap(), built);
+            assert_eq!(compiled(&fixture), "2.0.0\n1.0.0\n");
+        },
     );
 }

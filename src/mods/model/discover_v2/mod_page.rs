@@ -25,6 +25,8 @@ pub(in crate::mods) struct V2Page {
     pub(in crate::mods) issues: Option<SourceLink>,
     pub(in crate::mods) license: String,
     pub(in crate::mods) updated: String,
+    /// How many times the project was downloaded, when the registry says.
+    pub(in crate::mods) downloads: Option<u64>,
     pub(in crate::mods) fit: CardFit,
     /// The newest fitting release that Install will pick, if any.
     pub(in crate::mods) will_install: Option<V2VersionLine>,
@@ -169,6 +171,7 @@ pub(in crate::mods) fn page(
         issues: p.issues.as_deref().and_then(SourceLink::read),
         license: p.license.clone(),
         updated,
+        downloads: p.downloads,
         fit,
         will_install,
         fitting_versions,

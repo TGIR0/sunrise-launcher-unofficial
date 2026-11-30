@@ -1,6 +1,7 @@
 //! Resolve: an update is held because some mods don't work with it yet.
 
 use super::*;
+use crate::widgets::button::{primary, secondary};
 
 impl Launcher {
     /// An update is out and some mods don't work with it yet: which, and the two ways on.
@@ -70,13 +71,10 @@ impl Launcher {
             let update = newer.as_ref().map(|_| {
                 can_update = true;
                 let id = id.clone();
-                button(
-                    ElementId::named_usize("alt-resolve-mod", n),
+                primary(
+                    format!("alt-resolve-mod-{}", n),
                     trf("Update {mod}", &[("mod", name)]),
                 )
-                .bg(rgb(palette().text))
-                .border_color(rgb(palette().text))
-                .text_color(rgb(palette().background))
                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                     this.close_sheet();
                     this.update_mod(&id);
@@ -131,23 +129,20 @@ impl Launcher {
             }
         });
 
-        let stay = button(
-            "alt-resolve-stay",
-            trf("Stay on {build} for now", &[("build", &plays)]),
-        )
+        let stay_label = trf("Stay on {build} for now", &[("build", &plays)]);
         // Recommended, unless a mod can simply be updated.
-        .when(!can_update, |b| {
-            b.bg(rgb(palette().text))
-                .border_color(rgb(palette().text))
-                .text_color(rgb(palette().background))
-        })
+        let stay = if can_update {
+            secondary("alt-resolve-stay", stay_label)
+        } else {
+            primary("alt-resolve-stay", stay_label)
+        }
         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
             // Staying is what already happens: nothing is written.
             this.close_sheet();
             cx.notify();
         }));
         let go = (!blocked).then(|| {
-            button(
+            secondary(
                 "alt-resolve-update",
                 trf("Update without {them}", &[("them", &them)]),
             )
@@ -174,7 +169,7 @@ impl Launcher {
                     .text_size(px(tokens::SMALL))
                     .text_color(rgb(palette().muted))
                     .cursor_pointer()
-                    .child(crate::glass_ui::disclosure_chevron(
+                    .child(crate::widgets::motion_bits::disclosure(
                         "resolve-details",
                         open,
                         11.,

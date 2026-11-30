@@ -95,7 +95,7 @@ pub fn unproved_mod_effects<'a>(
 fn enabled(home: &Path) -> Result<BTreeSet<String>, String> {
     let path = home.join(mod_list::FILE);
     match fs::read_to_string(&path) {
-        Ok(text) => Ok(mod_list::ModList::parse(&text).enabled),
+        Ok(text) => Ok(mod_list::ModList::parse(&text).active_enabled()),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(BTreeSet::new()),
         Err(error) => Err(format!("{}: {error}", path.display())),
     }

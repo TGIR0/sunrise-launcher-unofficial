@@ -34,7 +34,7 @@ const STATE_FILE: &str = "state.json";
 
 /// The registry's index signing key, published as `registry/index-key.pub` in
 /// sunrise-org/sunrise-mods.
-pub const PRODUCTION_KEY: &str = "RWTNJaFJ4AekHG/RgVrgmJpvy9B2EaeqbdSNuseKUx2XPxaOZkChLV0q";
+pub const PRODUCTION_KEY: &str = crate::config::MOD_REGISTRY_KEY;
 
 /// Built-in minisign public keys trusted to sign the v2 mod registry catalogue.
 #[cfg(not(any(test, feature = "capture-registry-key")))]
@@ -391,7 +391,43 @@ fn load_process_index(force_refresh: bool) -> Result<Catalog, LoadError> {
         force_refresh,
         now_unix: now_unix_seconds(),
     };
-    refresh_in(&LOADED, &ctx, fetch_raw)
+    newest_known_in(&LOADED, &ctx, fetch_raw)
+}
+
+/// [`refresh_in`], except that an older index than one already accepted (a CDN edge that hasn't
+/// caught up yet) leaves the newer verified copy in use: the one in memory, else the one on disk.
+/// The older copy is still refused; only the error page goes, since the player already has a
+/// newer list. Every other failure is returned as it was.
+fn newest_known_in<F>(
+    loaded: &Mutex<Option<LoadedState>>,
+    ctx: &RefreshContext<'_>,
+    fetch: F,
+) -> Result<Catalog, LoadError>
+where
+    F: FnOnce(&str) -> Result<(Vec<u8>, Vec<u8>), String>,
+{
+    refresh_in(loaded, ctx, fetch).or_else(|error| {
+        if !matches!(error, LoadError::Rollback { .. }) {
+            return Err(error);
+        }
+        let known = loaded
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .filter(|state| state.source == ctx.source)
+            .map(|state| state.catalog.clone());
+        let newer = match known {
+            Some(catalog) => catalog,
+            None => Store::new(ctx.cache_dir.to_path_buf(), ctx.keys)
+                .load_cached(ctx.now_unix)
+                .map_err(|_| error)?,
+        };
+        // It is the newest list there is, not an offline fallback.
+        Ok(Catalog {
+            from_cache: false,
+            ..newer
+        })
+    })
 }
 
 fn refresh_in<F>(

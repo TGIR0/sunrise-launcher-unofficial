@@ -12,6 +12,31 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard};
 
+/// Why a saved skin couldn't be listed, read, kept or forgotten: the message as the player reads
+/// it. Converting from and into a `String` keeps `?` working and the text unchanged.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SkinError(String);
+
+impl std::fmt::Display for SkinError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for SkinError {}
+
+impl From<String> for SkinError {
+    fn from(detail: String) -> Self {
+        Self(detail)
+    }
+}
+
+impl From<SkinError> for String {
+    fn from(error: SkinError) -> Self {
+        error.0
+    }
+}
+
 /// Held for the whole of a change to any account's index: changes are rare and quick, so one
 /// lock for every account costs nothing.
 fn changing() -> MutexGuard<'static, ()> {
@@ -30,13 +55,13 @@ fn temporary(path: &Path) -> PathBuf {
 }
 
 /// Writes `bytes` to `path` whole or not at all.
-fn write_whole(path: &Path, bytes: &[u8]) -> Result<(), String> {
+fn write_whole(path: &Path, bytes: &[u8]) -> Result<(), SkinError> {
     let tmp = temporary(path);
     std::fs::write(&tmp, bytes)
         .and_then(|()| std::fs::rename(&tmp, path))
         .map_err(|e| {
             let _ = std::fs::remove_file(&tmp);
-            e.to_string()
+            SkinError(e.to_string())
         })
 }
 
@@ -52,24 +77,26 @@ pub struct Saved {
 }
 
 /// The folder the account `uuid` keeps its saved skins in: another account never sees them.
-pub fn folder(uuid: &str) -> Result<PathBuf, String> {
+pub fn folder(uuid: &str) -> Result<PathBuf, SkinError> {
     folder_in(&crate::backend::data_dir(), uuid)
 }
 
-fn folder_in(data: &Path, uuid: &str) -> Result<PathBuf, String> {
+fn folder_in(data: &Path, uuid: &str) -> Result<PathBuf, SkinError> {
     // Only a profile UUID (32 hex digits) names a folder: an account record without one has no
     // saved skins, rather than a folder it would share with every other such record.
     if uuid.len() == 32 && uuid.bytes().all(|b| b.is_ascii_hexdigit()) {
         Ok(data.join("saved-skins").join(uuid))
     } else {
-        Err(tr("This account has no valid profile id, so it can't keep saved skins.").into())
+        Err(SkinError(
+            tr("This account has no valid profile id, so it can't keep saved skins.").into(),
+        ))
     }
 }
 
 /// The saved skins in `dir`, oldest first; those whose picture is gone are left out. No index
 /// yet is no saved skins; an index that can't be read or understood is an error, and nothing
 /// here writes over it.
-pub fn list(dir: &Path) -> Result<Vec<Saved>, String> {
+pub fn list(dir: &Path) -> Result<Vec<Saved>, SkinError> {
     Ok(list_all(dir)?
         .into_iter()
         .filter(|s| valid_id(&s.id) && png_path(dir, &s.id).is_file())
@@ -78,7 +105,7 @@ pub fn list(dir: &Path) -> Result<Vec<Saved>, String> {
 
 /// A listing of an account's saved skins ([`list`]) and the number of the request it answers,
 /// so the page takes in only the latest.
-pub type Listing = (u64, Result<Vec<Saved>, String>);
+pub type Listing = (u64, Result<Vec<Saved>, SkinError>);
 
 /// The most an index may grow to: a thousand saved skins take about a tenth of it.
 const MAX_INDEX: u64 = 1 << 20;
@@ -90,22 +117,22 @@ const MAX_INDEX_READ: u64 = 16 << 20;
 /// Every entry of the index in `dir`, those whose picture is gone included: what a change
 /// writes back, so it leaves the entries it doesn't touch as they were. The index is read as
 /// [`read_bounded`] reads a file: a regular file of at most [`MAX_INDEX_READ`] bytes.
-fn list_all(dir: &Path) -> Result<Vec<Saved>, String> {
+fn list_all(dir: &Path) -> Result<Vec<Saved>, SkinError> {
     let bytes = match read_bounded(&dir.join("index.json"), MAX_INDEX_READ) {
         Ok(bytes) => bytes,
         Err(Unread::Missing) => return Ok(Vec::new()),
         Err(why) => {
-            return Err(trf(
+            return Err(SkinError(trf(
                 "The saved skins couldn't be read: {why}",
                 &[("why", &why.to_string())],
-            ))
+            )))
         }
     };
     serde_json::from_slice(&bytes).map_err(|e| {
-        trf(
+        SkinError(trf(
             "The saved skins' list is damaged ({why}), so it was left as it is.",
             &[("why", &e.to_string())],
-        )
+        ))
     })
 }
 
@@ -171,11 +198,13 @@ fn read_bounded(path: &Path, max: u64) -> Result<Vec<u8>, Unread> {
 
 /// The file at `path`, if it is a regular file no bigger than a skin
 /// ([`crate::account::skins::MAX_SKIN`]), read as [`read_bounded`] reads one.
-pub fn read_skin_file(path: &Path) -> Result<Vec<u8>, String> {
-    read_bounded(path, crate::account::skins::MAX_SKIN as u64).map_err(|why| match why {
-        Unread::NotRegular => tr("Only a PNG file can be added as a skin.").to_string(),
-        Unread::TooBig => tr("This picture is too big for a skin.").to_string(),
-        other => other.to_string(),
+pub fn read_skin_file(path: &Path) -> Result<Vec<u8>, SkinError> {
+    read_bounded(path, crate::account::skins::MAX_SKIN as u64).map_err(|why| {
+        SkinError(match why {
+            Unread::NotRegular => tr("Only a PNG file can be added as a skin.").to_string(),
+            Unread::TooBig => tr("This picture is too big for a skin.").to_string(),
+            other => other.to_string(),
+        })
     })
 }
 
@@ -191,17 +220,19 @@ fn valid_id(id: &str) -> bool {
 /// more than [`MAX_INDEX`], before anything is written, so the saved skins stay as they were
 /// and can still be listed. Any change is refused when the written index would weigh more than
 /// [`MAX_INDEX_READ`], so rewriting a large legacy index never leaves one that can't be read.
-fn index_bytes(list: &[Saved], adds: bool) -> Result<Vec<u8>, String> {
+fn index_bytes(list: &[Saved], adds: bool) -> Result<Vec<u8>, SkinError> {
     let text = serde_json::to_string(list).map_err(|e| e.to_string())? + "\n";
     let limit = if adds { MAX_INDEX } else { MAX_INDEX_READ };
     if text.len() as u64 > limit {
-        return Err(tr("There are too many saved skins. Remove some, then try again.").into());
+        return Err(SkinError(
+            tr("There are too many saved skins. Remove some, then try again.").into(),
+        ));
     }
     Ok(text.into_bytes())
 }
 
 /// Writes the index, with no new entry in it; only ever called under [`changing`].
-fn save(dir: &Path, list: &[Saved]) -> Result<(), String> {
+fn save(dir: &Path, list: &[Saved]) -> Result<(), SkinError> {
     let bytes = index_bytes(list, false)?;
     std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     write_whole(&dir.join("index.json"), &bytes)
@@ -225,24 +256,24 @@ enum Arms {
 /// and its arms unless `slim` says otherwise; but its picture is checked, and written anew when
 /// it is gone, damaged or another skin's, so the saved skin returned is always there to wear
 /// again.
-pub fn add(dir: &Path, png: &[u8], name: &str, slim: Option<bool>) -> Result<Saved, String> {
+pub fn add(dir: &Path, png: &[u8], name: &str, slim: Option<bool>) -> Result<Saved, SkinError> {
     add_with(dir, png, name, slim.map_or(Arms::Guess, Arms::Worn))
 }
 
 /// Keeps the skin `png`, seen worn with slim or classic arms, among the saved skins: as
 /// [`add`] does, but a skin saved already keeps the arms it has, so a keep that ends after a
 /// Save gave it other arms never puts the old ones back.
-pub fn keep_seen(dir: &Path, png: &[u8], slim: bool) -> Result<Saved, String> {
+pub fn keep_seen(dir: &Path, png: &[u8], slim: bool) -> Result<Saved, SkinError> {
     add_with(dir, png, "", Arms::IfNew(slim))
 }
 
-fn add_with(dir: &Path, png: &[u8], name: &str, arms: Arms) -> Result<Saved, String> {
+fn add_with(dir: &Path, png: &[u8], name: &str, arms: Arms) -> Result<Saved, SkinError> {
     if png.len() > crate::account::skins::MAX_SKIN {
-        return Err(tr("This picture is too big for a skin.").into());
+        return Err(SkinError(tr("This picture is too big for a skin.").into()));
     }
-    let id = id_of_png(png).ok_or(tr(
-        "This isn't a Minecraft skin: it must be a 64×64 or 64×32 PNG.",
-    ))?;
+    let id = id_of_png(png).ok_or_else(|| {
+        SkinError(tr("This isn't a Minecraft skin: it must be a 64×64 or 64×32 PNG.").into())
+    })?;
     let _changing = changing();
     let mut all = list_all(dir)?;
     // What the index becomes, worked out (and refused when too big) before anything is written.
@@ -315,7 +346,7 @@ pub fn find(dir: &Path, png: &[u8]) -> Option<Saved> {
 }
 
 /// Gives the saved skin `id` slim or classic arms.
-pub fn set_slim(dir: &Path, id: &str, slim: bool) -> Result<(), String> {
+pub fn set_slim(dir: &Path, id: &str, slim: bool) -> Result<(), SkinError> {
     let _changing = changing();
     let mut all = list_all(dir)?;
     match all.iter_mut().find(|s| s.id == id) {
@@ -326,7 +357,7 @@ pub fn set_slim(dir: &Path, id: &str, slim: bool) -> Result<(), String> {
 }
 
 /// Forgets the saved skin `id` and deletes its picture.
-pub fn remove(dir: &Path, id: &str) -> Result<(), String> {
+pub fn remove(dir: &Path, id: &str) -> Result<(), SkinError> {
     let _changing = changing();
     let mut all = list_all(dir)?;
     all.retain(|s| s.id != id);
@@ -335,6 +366,48 @@ pub fn remove(dir: &Path, id: &str) -> Result<(), String> {
         let _ = std::fs::remove_file(png_path(dir, id));
     }
     Ok(())
+}
+
+/// Forgets the saved skin `id` and moves its picture to the trash with `to_trash`, so the player
+/// can still get it back. When the trash can't take it, nothing changes and the reason is
+/// returned: the skin stays saved.
+pub fn trash<E>(
+    dir: &Path,
+    id: &str,
+    to_trash: &dyn Fn(&Path) -> Result<(), E>,
+) -> Result<(), SkinError>
+where
+    SkinError: From<E>,
+{
+    let _changing = changing();
+    let mut all = list_all(dir)?;
+    if !all.iter().any(|s| s.id == id) {
+        return Ok(());
+    }
+    let picture = png_path(dir, id);
+    if valid_id(id) && picture.is_file() {
+        to_trash(&picture)?;
+    }
+    all.retain(|s| s.id != id);
+    save(dir, &all)
+}
+
+/// Where the saved skin `id`'s picture is kept: what [`trash`] sends to the trash.
+pub fn picture_path(dir: &Path, id: &str) -> PathBuf {
+    png_path(dir, id)
+}
+
+/// Saves `skin` again after its picture came back from the trash (an Undo of [`trash`]): it is
+/// listed where it was forgotten from, under its own name. A skin saved again meanwhile stays
+/// as it is.
+pub fn put_back(dir: &Path, skin: &Saved) -> Result<(), SkinError> {
+    let _changing = changing();
+    let mut all = list_all(dir)?;
+    if !valid_id(&skin.id) || all.iter().any(|s| s.id == skin.id) {
+        return Ok(());
+    }
+    all.push(skin.clone());
+    save(dir, &all)
 }
 
 #[cfg(test)]
@@ -727,5 +800,22 @@ mod tests {
         assert!(after.len() as u64 <= MAX_INDEX_READ);
         assert!(!after.contains("\n  "), "written compact");
         assert_eq!(list(dir.path()).unwrap(), std::slice::from_ref(&first));
+    }
+
+    #[test]
+    fn trashing_a_skin_keeps_its_picture_and_a_failing_trash_keeps_the_skin() {
+        let dir = tempfile::tempdir().unwrap();
+        let trash_dir = tempfile::tempdir().unwrap();
+        let first = add(dir.path(), &picture(64, 64, false), "First", None).unwrap();
+        let moved = |p: &Path| crate::desktop_seams::to_folder(p, trash_dir.path());
+        let refused = |_: &Path| Err("no trash".to_string());
+        assert_eq!(
+            trash(dir.path(), &first.id, &refused),
+            Err(SkinError::from("no trash".to_string()))
+        );
+        assert_eq!(list(dir.path()).unwrap().len(), 1);
+        trash(dir.path(), &first.id, &moved).unwrap();
+        assert!(list(dir.path()).unwrap().is_empty());
+        assert!(trash_dir.path().join(format!("{}.png", first.id)).is_file());
     }
 }

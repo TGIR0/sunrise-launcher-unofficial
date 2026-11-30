@@ -89,6 +89,8 @@ fn make_project(
         },
         workflow: "sunrise-org/sunrise-mods/.github/workflows/release.yml".to_owned(),
         releases,
+        downloads: None,
+        counter: None,
     }
 }
 
@@ -560,6 +562,8 @@ fn a_collection_picks_its_default_members_that_fit_and_installs_only_the_rest() 
             member("Bc4eF0yR", false),
             member("Cd5fG1zS", true),
         ],
+        downloads: None,
+        counter: None,
     }];
     let cards = cards(&index, Some(build), &label_build, &LocalFits::default());
     let found = collections(&index, &cards);
@@ -827,6 +831,8 @@ fn a_collection_whose_base_has_no_release_for_the_build_installs_the_others_and_
         members: ["Ab3dE9xQ", "Bc4eF0yR", "Cd5fG1zS", "De6gH2aT"]
             .map(member)
             .into(),
+        downloads: None,
+        counter: None,
     }];
     let cards = cards(&index, Some(build), &label_build, &LocalFits::default());
     let found = collections(&index, &cards);
@@ -913,3 +919,5 @@ fn the_mod_page_shows_the_reason_when_a_required_dependency_has_no_release_for_t
     assert!(p.fit.fits());
     assert!(p.dependencies[0].no_release_for.is_none());
 }
+
+mod search;

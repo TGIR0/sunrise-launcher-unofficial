@@ -69,12 +69,12 @@ the same grid.
 
 ## Hugeicons
 
-`crates/theme/icons/glass/*.svg` are icons from the free set of
+`crates/theme/icons/line/*.svg` are icons from the free set of
 [Hugeicons](https://github.com/hugeicons/hugeicons) (`@hugeicons/core-free-icons` 4.4.0), under
-the MIT license (`crates/theme/icons/glass/LICENSE-hugeicons.txt`), exported with a 1.6
+the MIT license (`crates/theme/icons/line/LICENSE-hugeicons.txt`), exported with a 1.6
 stroke in `currentColor`.
 
-`crates/theme/icons/glass/discord.svg` is Discord's logo as drawn by
+`crates/theme/icons/line/discord.svg` is Discord's logo as drawn by
 [Simple Icons](https://github.com/simple-icons/simple-icons) 13.21.0 (CC0 1.0). The logo is Discord's
 trademark, used only on the button that opens Sunrise's Discord server.
 

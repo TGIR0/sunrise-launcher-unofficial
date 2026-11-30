@@ -1,27 +1,32 @@
 //! Xmilon's preview and creation form, scoped to Sunrise profiles. Saving uses the same
 //! instance creation/copy transaction as the launcher; the dialog doesn't write game files.
 use super::*;
-use crate::{
-    frame::{button, primary, Reach},
-    instances_page::InstanceDialog,
-    paint::palette,
-    servers_page::Field,
-};
+use crate::widgets::button::{primary, secondary};
+use crate::{instances_page::InstanceDialog, paint::palette, servers_page::Field};
 use gpui::rgb;
-use instances::{Channel, Icon, Instance};
+use instances::{Channel, Instance};
+
+pub(crate) mod another_launcher;
+mod copy_box;
+mod menus;
+mod side;
+mod start;
+
+pub(crate) use start::launcher_logo_asset;
+
+/// The new-profile dialog's height with the copy box open.
+const STEADY_HEIGHT: f32 = 516.;
 
 impl Launcher {
     pub(super) fn new_profile(&mut self, cx: &mut Context<Self>) {
         self.servers.text(Field::InstanceName).set(String::new());
         self.servers.text(Field::InstanceGroup).set(String::new());
-        self.focus_handle(Field::InstanceName, cx);
-        self.servers.focus_soon = Some(Field::InstanceName);
         self.instances.dialog = Some(InstanceDialog {
             editing: None,
             copy: None,
+            import: None,
             icon: None,
             picture: None,
-            picture_focus: cx.focus_handle().tab_index(0).tab_stop(true),
             error: None,
             busy: false,
             pin: None,
@@ -31,8 +36,24 @@ impl Launcher {
                 Channel::Nightly
             },
             discarding: false,
+            menu: None,
+            naming_group: false,
+            given_group: String::new(),
+            choosing: true,
+            stepped: true,
         });
         cx.notify();
+    }
+
+    /// The form straight away, with no first step to go back to: a duplicate starts there.
+    pub(super) fn new_profile_form(&mut self, cx: &mut Context<Self>) {
+        self.new_profile(cx);
+        if let Some(d) = self.instances.dialog.as_mut() {
+            d.choosing = false;
+            d.stepped = false;
+        }
+        self.focus_handle(Field::InstanceName, cx);
+        self.servers.focus_soon = Some(Field::InstanceName);
     }
 
     /// The same dialog for a profile that exists: its name, group and icon. Its build stays
@@ -49,431 +70,454 @@ impl Launcher {
         self.instances.dialog = Some(InstanceDialog {
             editing: Some(target.id.clone()),
             copy: None,
+            import: None,
             icon: target.icon.clone(),
             picture: None,
-            picture_focus: cx.focus_handle().tab_index(0).tab_stop(true),
             error: None,
             busy: false,
             pin: target.version.clone(),
             channel: target.channel,
             discarding: false,
+            menu: None,
+            naming_group: false,
+            given_group: String::new(),
+            choosing: false,
+            stepped: false,
         });
         cx.notify();
     }
 
-    pub(super) fn profile_dialog(
-        &mut self,
-        window: &Window,
-        cx: &mut Context<Self>,
-    ) -> Option<Stateful<Div>> {
+    pub(super) fn profile_dialog(&mut self, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
         let d = self.instances.dialog.as_ref()?;
-        let bound = d
-            .copy
-            .as_ref()
-            .and_then(instances::CopyPreview::base)
-            .map(|tag| self.version_label(tag));
-        let (busy, copy, icon, channel, pin, error) = (
+        if d.discarding {
+            return Some(self.discard_profile_sheet(cx));
+        }
+        if let Some(step) = self.start_step() {
+            return Some(self.start_sheet(step, cx));
+        }
+        let d = self.instances.dialog.as_ref()?;
+        let back = d.stepped && d.editing.is_none();
+        let (busy, copying, editing, error) = (
             d.busy,
             d.copy.is_some(),
-            d.icon.clone(),
-            d.channel,
-            d.pin.clone(),
+            d.editing.is_some(),
             d.error.clone(),
         );
-        let editing = d.editing.is_some();
-        let discarding = d.discarding;
-        let picture_focus = d.picture_focus.clone();
-        let picture_focused = picture_focus.is_focused(window);
-        let picture = d
-            .picture
-            .as_ref()
-            .and_then(Option::as_ref)
-            .map(|c| c.preview.clone());
         let p = palette();
         let name = self.servers.value(Field::InstanceName).trim().to_owned();
-        let tags = self.profile_build_choices(channel);
         // An edit saves only once something in it changed, as its Save says.
-        let ready = !name.is_empty() && !busy && (!editing || self.sheet_changed());
-        let current = bound
-            .clone()
-            .or_else(|| {
-                self.target_version(pin.as_ref(), channel)
-                    .map(|tag| self.version_label(tag))
-            })
-            .unwrap_or_else(|| {
-                match channel {
-                    Channel::Stable => tr("Latest stable"),
-                    Channel::Nightly => tr("Latest nightly"),
-                    Channel::Dev => tr("Latest Dev"),
-                }
-                .into()
-            });
-        let preview = div()
-            .id("new-picture-preview")
-            .flex()
-            .flex_col()
-            .items_center()
-            .justify_center()
-            .w(px(156.))
-            .flex_none()
-            .p(px(14.))
-            .gap(px(12.))
-            .rounded(crate::tokens::r(crate::tokens::R_CARD))
-            .border_1()
-            .border_color(p.input_edge())
-            .bg(p.card())
-            .when(!busy, |d| {
-                d.group("new-picture-preview")
-                    .track_focus(&picture_focus)
-                    .cursor_pointer()
-                    .hover(|s| s.bg(rgb(p.hover)).border_color(rgb(p.line)))
-                    .focus_visible(|s| s.border_color(rgb(p.focus)))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.choose_profile_picture(cx);
-                        cx.notify();
-                    }))
-            })
-            .child(if let Some(image) = picture {
-                div()
-                    .size(px(64.))
-                    .rounded(crate::tokens::r(14.))
-                    .overflow_hidden()
-                    .child(
-                        gpui::img(image)
-                            .size_full()
-                            .object_fit(gpui::ObjectFit::Contain),
-                    )
-            } else {
-                match icon.as_ref() {
-                    Some(Icon::Colour(c)) => {
-                        let colour =
-                            u32::from_str_radix(c.trim_start_matches('#'), 16).unwrap_or(p.accent);
-                        let ink = if sunrise_launcher_theme::contrast(colour, p.text)
-                            > sunrise_launcher_theme::contrast(colour, p.background)
-                        {
-                            p.text
-                        } else {
-                            p.background
-                        };
-                        div()
-                            .size(px(64.))
-                            .rounded(crate::tokens::r(14.))
-                            .bg(rgb(colour))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .text_color(rgb(ink))
-                            .font_weight(FontWeight::BOLD)
-                            .text_size(px(64. * 0.54))
-                            .child(
-                                name.chars()
-                                    .next()
-                                    .unwrap_or('S')
-                                    .to_uppercase()
-                                    .to_string(),
-                            )
-                    }
-                    _ => crate::mark(64.),
-                }
-            })
-            .child(
-                div()
-                    .max_w_full()
-                    .truncate()
-                    .text_size(px(tokens::HEADING))
-                    .font_weight(FontWeight::BOLD)
-                    .child(if name.is_empty() {
-                        tr("New profile").into()
-                    } else {
-                        name
-                    }),
-            )
-            .child(
-                div()
-                    .text_size(px(tokens::SMALL))
-                    .text_color(rgb(p.muted))
-                    .child(current),
-            )
-            .child(
-                div()
-                    .text_size(px(tokens::SMALL))
-                    .text_color(rgb(p.accent_ink))
-                    .opacity(if picture_focused && !busy { 1. } else { 0. })
-                    .group_hover("new-picture-preview", |s| s.opacity(1.))
-                    .child(tr("Change picture")),
-            );
-        let row = || div().flex().items_center().gap(px(8.));
-        let mut form = div()
-            .flex()
-            .flex_col()
-            .min_w_0()
-            .flex_1()
-            .gap(px(10.))
-            .child(tr("Name and group"))
-            .child(
-                row()
-                    .child(
-                        self.field(Field::InstanceName, tr("Profile name"), 190., cx)
-                            .flex_1()
-                            .min_w_0(),
-                    )
-                    .child(
-                        self.field(Field::InstanceGroup, tr("No group"), 148., cx)
-                            .flex_1()
-                            .min_w_0(),
-                    ),
-            );
-        if editing {
-            // The build is Home's picker's to change; this dialog keeps the saved one.
-        } else if let Some(build) = bound.as_deref() {
-            form = form
-                .child(tr("Game build"))
-                .child(div().text_color(rgb(p.muted)).child(trf(
-                    "This copy keeps {build} from the selected profile.",
-                    &[("build", build)],
-                )));
+        let picked = d.import.as_ref().is_none_or(|i| i.picked.is_some());
+        let why_not = (if name.is_empty() {
+            Some(tr("Give the profile a name").to_owned())
+        } else if !picked {
+            Some(tr("Choose a profile to import").to_owned())
+        } else if editing && !self.sheet_changed() {
+            Some(tr("Nothing changed").to_owned())
         } else {
-            let mut channels = row().flex_wrap();
-            for (id, c, label) in [
-                ("new-stable", Channel::Stable, tr("Stable")),
-                ("new-nightly", Channel::Nightly, tr("Nightly")),
-                ("new-dev", Channel::Dev, tr("Dev")),
-            ] {
-                // A channel with no build to follow can't be chosen.
-                let none = match c {
-                    Channel::Stable => !self.stable_available(),
-                    Channel::Dev => self.profile_build_choices(Channel::Dev).is_empty(),
-                    Channel::Nightly => false,
-                };
-                let b = button(id, label).when(c == channel, |d| {
-                    d.bg(rgb(p.selected)).border_color(rgb(p.accent_ink))
-                });
-                channels = channels.child(if none {
-                    b.opacity(0.5).cursor_default().tab_stop(false)
-                } else {
-                    b.on_click(cx.listener(move |this, _, _, cx| {
-                        if let Some(d) = this.instances.dialog.as_mut().filter(|d| !d.busy) {
-                            d.channel = c;
-                            d.pin = None;
-                        }
-                        cx.notify();
-                    }))
-                });
-            }
-            let hint = match channel {
-                Channel::Stable if !self.stable_available() => Some(tr("No Stable build yet.")),
-                Channel::Dev if tags.is_empty() => Some(tr("No Dev build yet.")),
-                _ => None,
-            };
-            let mut versions = div()
-                .id("new-versions")
-                .max_h(px(94.))
-                .flex()
-                .flex_col()
-                .gap(px(3.))
-                .overflow_y_scroll()
-                .track_scroll(&crate::frame::scrolls("new-versions"));
-            for (idx, tag) in std::iter::once(None)
-                .chain(tags.into_iter().map(Some))
-                .enumerate()
-            {
-                let label = tag
-                    .as_deref()
-                    .map(|t| {
-                        let name = self.version_label(t);
-                        if channel == Channel::Dev {
-                            trf(
-                                "{build} · {commit}",
-                                &[
-                                    ("build", &name),
-                                    (
-                                        "commit",
-                                        &sunrise_launcher::nightly::short_commit(
-                                            t.rsplit_once('-').map_or(t, |(_, sha)| sha),
-                                        ),
-                                    ),
-                                ],
-                            )
-                        } else {
-                            name
-                        }
-                    })
-                    .unwrap_or_else(|| tr("Follow latest").into());
-                versions = versions.child(
-                    button(ElementId::named_usize("new-version", idx), label)
-                        .justify_start()
-                        .when(pin == tag, |d| {
-                            d.bg(rgb(p.selected)).border_color(rgb(p.accent_ink))
-                        })
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            if let Some(d) = this.instances.dialog.as_mut().filter(|d| !d.busy) {
-                                d.pin = tag.clone();
-                            }
-                            cx.notify();
-                        })),
-                );
-            }
-            form = form
-                .child(channels)
-                .children(hint.map(|hint| {
-                    div()
-                        .text_size(px(tokens::SMALL))
-                        .text_color(rgb(p.muted))
-                        .child(hint)
-                }))
-                .child(versions);
-        }
-        let mut start = row().when(editing, |d| d.hidden());
-        let copy_lock = self.profile_copy_lock();
-        for (id, duplicate, label) in [
-            ("new-empty", false, tr("Start empty")),
-            ("new-copy", true, tr("Copy selected profile")),
-        ] {
-            let option = button(id, label).when(copy == duplicate, |d| {
-                d.bg(rgb(p.selected)).border_color(rgb(p.accent_ink))
-            });
-            start = start.child(match copy_lock.filter(|_| duplicate) {
-                Some(why) => option
-                    .opacity(0.45)
-                    .tab_stop(false)
-                    .cursor_default()
-                    .tooltip(crate::glass_ui::tip(why)),
-                None => option.on_click(cx.listener(move |this, _, _, cx| {
-                    let preview = if duplicate {
-                        this.selected_instance()
-                            .ok_or_else(|| tr("Select a Sunrise profile first.").to_string())
-                            .and_then(instances::CopyPreview::read)
-                            .map(Some)
-                    } else {
-                        Ok(None)
-                    };
-                    if let Some(d) = this.instances.dialog.as_mut().filter(|d| !d.busy) {
-                        match preview {
-                            Ok(copy) => {
-                                d.copy = copy;
-                                d.error = None;
-                            }
-                            Err(error) => d.error = Some(error),
-                        }
-                    }
-                    cx.notify();
-                })),
-            });
-        }
-        let mut icons = row().flex_wrap().child(
-            button("new-mark", tr("Sunrise"))
-                .when(icon.is_none(), |d| d.border_color(rgb(p.accent_ink)))
-                .on_click(cx.listener(|this, _, _, cx| {
-                    if let Some(d) = this.instances.dialog.as_mut().filter(|d| !d.busy) {
-                        d.icon = None;
-                        // An explicit Sunrise mark displaces even a picture inherited by a copy.
-                        d.picture = Some(None);
-                    }
-                    cx.notify();
-                })),
-        );
-        for (idx, a) in sunrise_launcher::themes::Accent::ALL.iter().enumerate() {
-            let colour = a.rgb();
-            let choice = Icon::Colour(format!("#{colour:06x}"));
-            let selected = icon.as_ref() == Some(&choice);
-            icons = icons.child(
-                div()
-                    .id(ElementId::named_usize("new-colour", idx))
-                    .reach_edge()
-                    // Round, and as tall as the Sunrise and Picture buttons on either side: one row, one
-                    // height.
-                    .size(px(tokens::CONTROL))
-                    .rounded_full()
-                    .cursor_pointer()
-                    .bg(rgb(colour))
-                    .border_1()
-                    .border_color(p.input_edge())
-                    .hover(|s| s.border_color(rgb(p.text)))
-                    .when(selected, |d| d.border_2().border_color(rgb(p.text)))
-                    .tooltip(crate::glass_ui::tip(a.name()))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        if let Some(d) = this.instances.dialog.as_mut().filter(|d| !d.busy) {
-                            d.icon = Some(choice.clone());
-                            d.picture = Some(None);
-                        }
-                        cx.notify();
-                    })),
-            );
-        }
-        let body = div()
+            self.profile_lock().map(str::to_owned)
+        })
+        .filter(|_| !busy);
+        let ready = !busy && why_not.is_none();
+        let title = if editing {
+            tr("Edit profile")
+        } else if copying {
+            tr("Duplicate profile")
+        } else {
+            tr("New profile")
+        };
+        let side = self.profile_side(&name, cx);
+        let mut body = div()
             .flex()
             .flex_col()
-            .child(crate::sheets::title(
-                if editing {
-                    tr("Edit profile")
-                } else {
-                    tr("New profile")
-                }
-                .into(),
-            ))
-            .child(div().text_color(rgb(p.muted)).child(if editing {
-                tr("Rename it, move it to a group or pick another icon.")
-            } else if bound.is_some() {
-                tr("Name the copy and pick an icon.")
-            } else {
-                tr("Name it, pick what it plays, then an icon.")
-            }))
+            .gap(px(16.))
+            .px(px(24.))
+            .child(self.profile_name_row(cx));
+        if editing {
+            // The build an edit keeps (Save writes it with the name), under Name and Group.
+            body = body.child(self.profile_build_row(cx));
+        } else {
+            // Game build and Start from side by side, each half the form. An import says where
+            // it starts from in its own box below, so the build has the line to itself.
+            let importing = self
+                .instances
+                .dialog
+                .as_ref()
+                .is_some_and(|d| d.import.is_some());
+            let start = (!importing).then(|| self.profile_start_row(cx).flex_1().min_w_0());
+            body = body.child(
+                div()
+                    .flex()
+                    .gap(px(12.))
+                    .child(self.profile_build_row(cx).flex_1().min_w_0())
+                    .children(start),
+            );
+            body = body.children(self.copy_box(cx));
+            body = body.children(self.import_body(cx));
+            body = body.children(self.import_progress(cx));
+        }
+        // A new profile or a copy keeps one height whatever is chosen: tall enough for the copy
+        // box, so the dialog doesn't jump as the choices change. The footer stays at the bottom.
+        let right = div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_w_0()
+            .when(!editing, |d| d.min_h(px(STEADY_HEIGHT)))
             .child(
-                row()
-                    .items_stretch()
-                    .child(preview)
-                    .child(form.child(start).child(icons)),
+                div()
+                    .p(px(24.))
+                    .pb(px(16.))
+                    .text_size(px(tokens::HEADING))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(title),
             )
-            .children(error.map(|e| div().text_color(rgb(p.danger)).child(e)))
-            .child(self.profile_dialog_foot(editing, busy, ready, discarding, cx));
-        Some(crate::sheets::modal_frame(
+            .child(body)
+            .children(error.map(|e| {
+                div()
+                    .px(px(24.))
+                    .pt(px(12.))
+                    .text_color(rgb(p.danger))
+                    .child(e)
+            }))
+            .child(div().flex_1())
+            .child(self.profile_dialog_foot(back, editing, busy, ready, why_not, cx));
+        let naming = self
+            .instances
+            .dialog
+            .as_ref()
+            .is_some_and(|d| d.naming_group);
+        let popup = naming.then(|| self.new_group_popup(cx));
+        let plate = div()
+            .relative()
+            .flex()
+            .child(side)
+            .child(right)
+            .children(popup);
+        Some(crate::sheets::modal_plate(
             "new-profile",
-            680.,
-            body,
+            720.,
+            plate,
             cx,
             Launcher::close_instance_dialog,
+            0.,
+            p.background,
         ))
     }
 
-    /// Cancel and Create (or Save), or, once a close found edits not saved, the question
-    /// whether to drop them: Keep editing goes back to the form, Discard closes it.
+    /// Name over Group, side by side: three parts to two.
+    fn profile_name_row(&mut self, cx: &mut Context<Self>) -> Div {
+        let part = |label: SharedString, field: Stateful<Div>, grow: f32| {
+            let mut column = div()
+                .flex()
+                .flex_col()
+                .gap(px(6.))
+                .min_w_0()
+                .flex_1()
+                .child(menus::small_label(label))
+                .child(field.w_full().min_w_0());
+            column.style().flex_grow = Some(grow);
+            column
+        };
+        let name = self.field(Field::InstanceName, tr("Profile name"), 300., cx);
+        let mut group = div()
+            .flex()
+            .flex_col()
+            .gap(px(6.))
+            .min_w_0()
+            .flex_1()
+            .child(menus::small_label(tr("Group").into()))
+            .child(self.profile_group_picker(cx));
+        group.style().flex_grow = Some(2.);
+        div()
+            .flex()
+            .gap(px(12.))
+            .child(part(tr("Name").into(), name, 3.))
+            .child(group)
+    }
+
+    /// Group: a dropdown of the groups there are, and No group. Typing a name that is no group
+    /// yet offers to make it, so a new group needs no other place.
+    fn profile_group_picker(&mut self, cx: &mut Context<Self>) -> Div {
+        use crate::widgets::dropdown::{Dropdown, Item};
+        let now = self.servers.value(Field::InstanceGroup).trim().to_string();
+        let open = self
+            .instances
+            .dialog
+            .as_ref()
+            .is_some_and(|d| d.menu == Some(crate::instances_page::DialogMenu::Group));
+        let mut groups: Vec<String> = self
+            .instances
+            .list
+            .iter()
+            .filter_map(|i| i.group.clone())
+            .chain((!now.is_empty()).then(|| now.clone()))
+            .collect();
+        groups.sort_by_key(|g| g.to_lowercase());
+        groups.dedup();
+        let mut items = vec![Item::new(tr("No group"))
+            .current(now.is_empty())
+            .rule_after()];
+        items.extend(
+            groups
+                .iter()
+                .map(|g| Item::new(g.clone()).current(*g == now)),
+        );
+        let set = |this: &mut Launcher, value: String| {
+            this.servers.text(Field::InstanceGroup).set(value);
+            if let Some(d) = this.instances.dialog.as_mut() {
+                d.menu = None;
+            }
+        };
+        Dropdown::new("new-group", items, open)
+            .fill()
+            .on_toggle({
+                let this = cx.entity();
+                move |_, cx| {
+                    this.update(cx, |this, cx| {
+                        let was = open;
+                        this.close_menus();
+                        if let Some(d) = this.instances.dialog.as_mut().filter(|d| !d.busy) {
+                            d.menu = (!was).then_some(crate::instances_page::DialogMenu::Group);
+                        }
+                        cx.notify();
+                    })
+                }
+            })
+            .on_close({
+                let this = cx.entity();
+                move |_, cx| {
+                    this.update(cx, |this, cx| {
+                        if let Some(d) = this.instances.dialog.as_mut() {
+                            d.menu = None;
+                        }
+                        cx.notify();
+                    })
+                }
+            })
+            .on_pick({
+                let this = cx.entity();
+                move |n, _, cx| {
+                    let value = if n == 0 {
+                        String::new()
+                    } else {
+                        groups.get(n - 1).cloned().unwrap_or_default()
+                    };
+                    this.update(cx, |this, cx| {
+                        set(this, value.clone());
+                        cx.notify();
+                    })
+                }
+            })
+            .on_create(
+                |name| trf("New group “{name}”", &[("name", name)]),
+                crate::i18n::tr_key("New group…"),
+                crate::i18n::tr_key("Type the new group's name"),
+                {
+                    let this = cx.entity();
+                    move |name, _, cx| {
+                        this.update(cx, |this, cx| {
+                            set(this, name.clone());
+                            cx.notify();
+                        })
+                    }
+                },
+            )
+            .on_offer({
+                let this = cx.entity();
+                move |_, cx| {
+                    this.update(cx, |this, cx| {
+                        this.open_new_group(cx);
+                        cx.notify();
+                    })
+                }
+            })
+            .build()
+    }
+
+    /// Opens the "New group" popup over the dialog, its name field empty and focused.
+    fn open_new_group(&mut self, cx: &mut Context<Self>) {
+        let Some(d) = self.instances.dialog.as_mut() else {
+            return;
+        };
+        d.menu = None;
+        d.naming_group = true;
+        self.servers.text(Field::NewGroup).set(String::new());
+        self.focus_handle(Field::NewGroup, cx);
+        self.servers.focus_soon = Some(Field::NewGroup);
+    }
+
+    pub(super) fn close_new_group(&mut self) {
+        if let Some(d) = self.instances.dialog.as_mut() {
+            d.naming_group = false;
+        }
+        self.servers.focus_soon = Some(Field::InstanceName);
+    }
+
+    /// Create in the popup: the dialog's group becomes the name typed.
+    pub(super) fn commit_new_group(&mut self) {
+        let name = self.servers.value(Field::NewGroup).trim().to_string();
+        if name.is_empty() {
+            return;
+        }
+        self.servers.text(Field::InstanceGroup).set(name);
+        self.close_new_group();
+    }
+
+    /// The popup laid over the dialog while a new group is named: a dim layer, and a small card
+    /// with the name field and Cancel / Create.
+    fn new_group_popup(&mut self, cx: &mut Context<Self>) -> Div {
+        let p = palette();
+        let field = self.field(Field::NewGroup, tr("Group name"), 260., cx);
+        let ready = !self.servers.value(Field::NewGroup).trim().is_empty();
+        let card = div()
+            .id("new-group-popup")
+            .w(px(320.))
+            .flex()
+            .flex_col()
+            .gap(px(14.))
+            .p(px(20.))
+            .rounded(tokens::r(tokens::R_PANEL))
+            .border_1()
+            .border_color(rgb(p.line))
+            .bg(rgb(p.raised))
+            .shadow_lg()
+            .occlude()
+            .child(
+                div()
+                    .text_size(px(tokens::HEADING))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(tr("New group")),
+            )
+            .child(field.w_full())
+            .child(
+                div()
+                    .flex()
+                    .justify_end()
+                    .gap(px(8.))
+                    .child(
+                        secondary("new-group-cancel", tr("Cancel")).on_click(cx.listener(
+                            |this, _, _, cx| {
+                                this.close_new_group();
+                                cx.notify();
+                            },
+                        )),
+                    )
+                    .child(
+                        primary("new-group-create", tr("Create group"))
+                            .when(!ready, |d| {
+                                d.opacity(0.5).tooltip(crate::widgets::tooltip::tip(tr(
+                                    "Give the group a name",
+                                )))
+                            })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.commit_new_group();
+                                cx.notify();
+                            })),
+                    ),
+            );
+        div()
+            .absolute()
+            .inset_0()
+            .rounded(tokens::r(tokens::R_PANEL))
+            .bg(gpui::Hsla::from(rgb(0x000000)).opacity(0.35))
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(card)
+    }
+
+    /// The question a close asks once it found edits not saved: Keep editing goes back to the
+    /// form, Discard closes it.
+    fn discard_profile_sheet(&self, cx: &mut Context<Self>) -> Stateful<Div> {
+        let message = self.discard_message();
+        let body = div()
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .child(crate::sheets::title(tr("Discard your changes?").into()))
+            .child(div().text_color(rgb(palette().muted)).child(message))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_end()
+                    .gap(px(8.))
+                    .pt(px(12.))
+                    .child(
+                        secondary("new-keep", tr("Keep editing")).on_click(cx.listener(
+                            |this, _, _, cx| {
+                                if let Some(d) = &mut this.instances.dialog {
+                                    d.discarding = false;
+                                }
+                                cx.notify();
+                            },
+                        )),
+                    )
+                    .child(
+                        crate::widgets::button::danger("new-discard", tr("Discard")).on_click(
+                            cx.listener(|this, _, _, cx| {
+                                this.instances.dialog = None;
+                                cx.notify();
+                            }),
+                        ),
+                    ),
+            );
+        crate::sheets::modal_frame(
+            "new-profile",
+            450.,
+            body,
+            cx,
+            Launcher::close_instance_dialog,
+        )
+    }
+
+    /// What the discard question says is lost: the profile that would not be made, or what of the
+    /// profile's settings was changed.
+    fn discard_message(&self) -> String {
+        let editing = self
+            .instances
+            .dialog
+            .as_ref()
+            .is_some_and(|d| d.editing.is_some());
+        if !editing {
+            return tr("This profile won't be created.").to_owned();
+        }
+        let parts = self.sheet_change_parts();
+        if parts.is_empty() {
+            return tr("Your changes won't be saved.").to_owned();
+        }
+        trf(
+            "Your changes to the {parts} won't be saved.",
+            &[("parts", &parts.join(", "))],
+        )
+    }
+
+    /// A rule, then Back (to the first step), Cancel and Create (or Save).
     fn profile_dialog_foot(
         &self,
+        back: bool,
         editing: bool,
         busy: bool,
         ready: bool,
-        discarding: bool,
+        why_not: Option<String>,
         cx: &mut Context<Self>,
     ) -> Div {
-        let row = div().flex().items_center().justify_end().gap(px(8.));
-        if discarding {
-            return row
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .child(tr("Discard your changes?")),
-                )
-                .child(button("new-keep", tr("Keep editing")).on_click(cx.listener(
-                    |this, _, _, cx| {
-                        if let Some(d) = &mut this.instances.dialog {
-                            d.discarding = false;
-                        }
-                        cx.notify();
-                    },
-                )))
-                .child(
-                    crate::settings::danger(button("new-discard", tr("Discard"))).on_click(
-                        cx.listener(|this, _, _, cx| {
-                            this.instances.dialog = None;
-                            cx.notify();
-                        }),
-                    ),
-                );
-        }
+        let row = div()
+            .flex()
+            .items_center()
+            .justify_end()
+            .gap(px(8.))
+            .mt(px(20.))
+            .px(px(24.))
+            .py(px(14.))
+            .border_t_1()
+            .border_color(rgb(palette().divider))
+            .when(back, |d| {
+                d.child(start::back_button(cx).when(busy, |b| b.opacity(0.45)))
+                    .child(div().flex_1())
+            });
         row.child(
-            button("new-cancel", tr("Cancel")).on_click(cx.listener(|this, _, _, cx| {
+            secondary("new-cancel", tr("Cancel")).on_click(cx.listener(|this, _, _, cx| {
                 this.close_instance_dialog();
                 cx.notify();
             })),
@@ -485,10 +529,13 @@ impl Launcher {
                     (true, true) => tr("Saving…"),
                     (true, false) => tr("Save"),
                     (false, true) => tr("Creating…"),
-                    (false, false) => tr("Create"),
+                    (false, false) => tr("Create profile"),
                 },
             )
             .when(!ready, |d| d.opacity(0.45).tab_stop(false))
+            .when_some(why_not.filter(|_| !ready), |d, why| {
+                d.tooltip(crate::widgets::tooltip::tip(why))
+            })
             .when(ready, |d| {
                 d.on_click(cx.listener(|this, _, _, cx| {
                     this.save_instance(cx);

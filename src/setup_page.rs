@@ -1,20 +1,36 @@
 //! The Windows setup window: `sunrise-launcher-setup.exe` installs, `sunrise-launcher.exe
 //! uninstall` removes. The launcher's own sky and plates (docs/design-system.md, "Night"); the
 //! work is `sunrise_launcher::installer`, on a thread, reported over a channel.
-use crate::glass_ui;
-use crate::shell::{c, text};
+use crate::look;
+use crate::paint;
+use crate::shell::c;
 use crate::theme::{self, night, Theme};
 use crate::titlebar;
-use crate::Kind;
+use crate::widgets::button::{button, primary, secondary, Look, Size, Style};
+use crate::widgets::field::field_box;
 use gpui::{
-    div, prelude::*, px, size, App, Bounds, ClickEvent, Context, Div, PathPromptOptions, Render,
-    Task, Window, WindowBounds, WindowOptions,
+    div, prelude::*, px, rgb, size, App, Bounds, ClickEvent, Context, Div, FontWeight, Hsla,
+    PathPromptOptions, Render, Task, Window, WindowBounds, WindowOptions,
 };
 use std::sync::mpsc::{channel, Receiver};
 use std::time::{Duration, Instant};
 use sunrise_launcher::backend::Settings;
 use sunrise_launcher::i18n::{self, tr};
 use sunrise_launcher::installer::{self, Mode, Options, Step};
+
+/// Text in one of the night's type steps (`night::TYPE`), at its own weight.
+fn text(step: sunrise_launcher_theme::Step, color: Hsla) -> Div {
+    div()
+        .font_family(if step.px >= night::DISPLAY.px {
+            night::DISPLAY_FONT
+        } else {
+            night::FONT
+        })
+        .font_weight(FontWeight(step.weight as f32))
+        .text_size(px(step.px))
+        .line_height(px(step.line_px()))
+        .text_color(color)
+}
 
 enum Stage {
     Welcome,
@@ -83,7 +99,7 @@ impl Setup {
         Self {
             mode,
             theme: Theme::for_appearance(settings.appearance, settings.accent, window.appearance())
-                .with_glass(settings.glass_tint(), settings.glass_blur()),
+                .with_solid_plates(),
             coast: cx.new(|cx| crate::coast::Coast::new(window, cx)),
             wake: None,
             settings_stamp: Self::settings_stamp(),
@@ -221,12 +237,12 @@ impl Setup {
         flip: fn(&mut Options),
         cx: &mut Context<Self>,
     ) -> Div {
-        let (t, n) = (self.theme, self.theme.night);
+        let n = self.theme.night;
         div()
             .flex()
             .items_center()
             .gap(px(14.))
-            .child(crate::switch(id, on, &t).on_click(cx.listener(
+            .child(crate::widgets::check::switch(id, on).on_click(cx.listener(
                 move |this, _: &ClickEvent, _, cx| {
                     flip(&mut this.options);
                     cx.notify();
@@ -242,34 +258,26 @@ impl Setup {
             )
     }
 
-    fn folder_row(&self, cx: &mut Context<Self>) -> Div {
-        let (t, n) = (self.theme, self.theme.night);
+    /// Where the launcher goes: the folder in a field box. Change sits in the foot, by Install.
+    fn folder_row(&self) -> Div {
+        let n = self.theme.night;
         div()
             .flex()
-            .items_center()
-            .gap(px(12.))
+            .flex_col()
+            .gap(px(8.))
+            .child(text(night::CAPTION, c(n.muted)).child(tr("Install to").to_string()))
             .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .flex_1()
-                    .min_w_0()
-                    .child(text(night::CAPTION, c(n.muted)).child(tr("Install to").to_string()))
-                    .child(
-                        text(theme::MICRO, c(n.ink_soft))
-                            .font_family(theme::MONO)
-                            .truncate()
-                            .child(self.options.dir.display().to_string()),
-                    ),
-            )
-            .child(
-                crate::button("change", tr("Change…"), Kind::Secondary, &t)
-                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.choose_folder(cx))),
+                field_box(false, false).w_full().child(
+                    text(theme::MICRO, c(n.ink_soft))
+                        .font_family(theme::MONO)
+                        .truncate()
+                        .child(self.options.dir.display().to_string()),
+                ),
             )
     }
 
     fn card(&self, cx: &mut Context<Self>) -> Div {
-        let (t, n) = (self.theme, self.theme.night);
+        let n = self.theme.night;
         let mut body = div().flex().flex_col().gap(px(16.));
         match &self.stage {
             Stage::Welcome if self.mode == Mode::Install => {
@@ -278,7 +286,7 @@ impl Setup {
                         tr("Installs Sunrise Launcher for this account. No administrator needed.")
                         .to_string(),
                     ))
-                    .child(self.folder_row(cx))
+                    .child(self.folder_row())
                     .child(self.toggle(
                         "desktop",
                         self.options.desktop,
@@ -287,19 +295,36 @@ impl Setup {
                         |o| o.desktop = !o.desktop,
                         cx,
                     ))
-                    .child(div().flex().justify_end().child(
-                        crate::button(
-                            "go",
-                            if self.update {
-                                tr("Update").to_string()
-                            } else {
-                                tr("Install").to_string()
-                            },
-                            Kind::Primary,
-                            &t,
-                        )
-                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.start(cx))),
-                    ));
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                button(
+                                    "change",
+                                    tr("Change…"),
+                                    Look::new(Style::Ghost, Size::Medium),
+                                )
+                                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                    this.choose_folder(cx)
+                                })),
+                            )
+                            .child(
+                                button(
+                                    "go",
+                                    if self.update {
+                                        tr("Update").to_string()
+                                    } else {
+                                        tr("Install").to_string()
+                                    },
+                                    Look::new(Style::Primary, Size::Medium).icon("download-04"),
+                                )
+                                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                    this.start(cx)
+                                })),
+                            ),
+                    );
             }
             Stage::Welcome => {
                 body = body
@@ -325,11 +350,13 @@ impl Setup {
                             .justify_end()
                             .gap(px(12.))
                             .child(
-                                crate::button("cancel", tr("Cancel"), Kind::Secondary, &t)
+                                secondary("cancel",
+                                    tr("Cancel"))
                                     .on_click(cx.listener(|_, _: &ClickEvent, _, cx| cx.quit())),
                             )
                             .child(
-                                crate::button("go", tr("Uninstall"), Kind::Primary, &t)
+                                primary("go",
+                                    tr("Uninstall"))
                                     .on_click(
                                         cx.listener(|this, _: &ClickEvent, _, cx| this.start(cx)),
                                     ),
@@ -339,7 +366,7 @@ impl Setup {
             Stage::Working { step, fraction } => {
                 body = body
                     .child(text(night::UI, c(n.ink)).child(step_text(*step)))
-                    .child(crate::progress_bar(Some((0., *fraction)), &t));
+                    .child(crate::widgets::feedback::progress_bar(Some(*fraction)));
             }
             Stage::Done { left } => {
                 let said = match self.mode {
@@ -363,17 +390,12 @@ impl Setup {
                 // The window's own close control is in the title bar, so the last screen has only
                 // the action worth taking; an uninstall just says so and is closed there.
                 if self.mode == Mode::Install {
-                    body = body.child(
-                        div().flex().items_center().justify_end().child(
-                            crate::button(
-                                "launch",
-                                tr("Launch Sunrise Launcher"),
-                                Kind::Primary,
-                                &t,
-                            )
-                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.launch(cx))),
-                        ),
-                    );
+                    body =
+                        body.child(div().flex().items_center().justify_end().child(
+                            primary("launch", tr("Launch Sunrise Launcher")).on_click(
+                                cx.listener(|this, _: &ClickEvent, _, cx| this.launch(cx)),
+                            ),
+                        ));
                 }
             }
             Stage::Failed(error) => {
@@ -384,13 +406,21 @@ impl Setup {
                     .child(text(night::CAPTION, c(n.danger)).child(error.clone()))
                     .child(
                         div().flex().justify_end().child(
-                            crate::button("close", tr("Close"), Kind::Secondary, &t)
+                            secondary("close", tr("Close"))
                                 .on_click(cx.listener(|_, _: &ClickEvent, _, cx| cx.quit())),
                         ),
                     );
             }
         }
-        glass_ui::dialog_plate(sunrise_launcher_theme::glass::radius::MODAL)
+        let p = paint::palette();
+        div()
+            .bg(rgb(p.raised))
+            .border_1()
+            .border_color(p.rule())
+            .rounded(crate::tokens::r(
+                sunrise_launcher_theme::glass::radius::MODAL,
+            ))
+            .shadow(crate::sheets::plate_shadow())
             .w(px(560.))
             .p(px(32.))
             .flex()
@@ -416,7 +446,7 @@ impl Render for Setup {
             titlebar::apply_appearance(window, settings.appearance);
             self.theme =
                 Theme::for_appearance(settings.appearance, settings.accent, window.appearance())
-                    .with_glass(settings.glass_tint(), settings.glass_blur());
+                    .with_solid_plates();
         }
         // Look again twice a second, so a settings change shows even while the scene stands
         // still, without drawing the window at 60 fps and reading the file's metadata every
@@ -424,11 +454,11 @@ impl Render for Setup {
         self.wake(Duration::from_millis(500), cx);
         let t = self.theme;
         let viewport = window.viewport_size();
-        // The card's controls use the launcher's glass look and the player's accent, as the
-        // launcher draws them (`crate::button` and `crate::switch` pick it from these).
-        glass_ui::set_on(t.glass);
-        glass_ui::set_light(!t.dark);
-        glass_ui::set_look(t.look);
+        // The card's controls use the launcher's palette and glass look, as the launcher draws
+        // them.
+        paint::begin(&t);
+        look::set_on(t.glass);
+        look::set_look(t.look);
         let size = (f32::from(viewport.width), f32::from(viewport.height));
         let scale = window.scale_factor();
         self.coast.update(cx, |coast, cx| {

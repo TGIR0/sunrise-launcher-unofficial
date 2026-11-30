@@ -13,6 +13,8 @@ pub(crate) enum Group {
     Worlds,
     Mods,
     Packs,
+    /// Mods in the Sunrise registry, and the row that searches Discover for the query.
+    Discover,
     Settings,
     /// The launcher's keys: said here, never printed on a button.
     Shortcuts,
@@ -26,6 +28,7 @@ impl Group {
             Group::Worlds => "Worlds",
             Group::Mods => "Installed mods",
             Group::Packs => "Installed resource and shader packs",
+            Group::Discover => "Discover",
             Group::Settings => "Settings",
             Group::Shortcuts => "Keyboard shortcuts",
         })
@@ -39,6 +42,16 @@ pub(crate) enum Target {
     Section(Section),
     /// Settings › Appearance, at the "Worlds on Home" choice.
     WorldsOnHome,
+    /// A section of Settings, scrolled to one row: the row's key (`ui.settings_target`).
+    SettingsRow(Section, &'static str),
+    /// Checks for a launcher update now, on Settings › Launcher where the answer shows.
+    CheckForUpdates,
+    /// Starts signing in to a Microsoft account.
+    SignIn,
+    /// Home's Servers tab, where servers are joined from and hosted.
+    SavedServers,
+    /// The Servers tab with the Create a server dialog open.
+    HostServer,
     /// A profile, by its id.
     Profile(String),
     /// A world of the selected profile: Home, where it is played from.
@@ -46,6 +59,10 @@ pub(crate) enum Target {
     /// An installed mod, by its name: Mods › Installed, showing it.
     Mod(String),
     Pack(PackKind, String),
+    /// A mod in the Sunrise registry, by its project id: its page in Discover.
+    RegistryMod(String),
+    /// Discover's Mods tab, searching for these words.
+    DiscoverQuery(String),
     /// The search itself: it is open already, and stays.
     Search,
     /// Shows or hides the sidebar.
@@ -62,6 +79,8 @@ pub(crate) enum Art {
     World(Option<PathBuf>, u64),
     /// A mod, by its id, and its icon's address in the registry.
     Mod(String, Option<String>),
+    /// A registry mod, by its project id, and its icon's path in the signed index.
+    Registry(String, Option<String>),
     /// A pack, by its file's name, and its picture.
     Pack(String, Option<Arc<gpui::Image>>),
 }
@@ -76,6 +95,8 @@ pub(crate) struct Entry {
     pub art: Art,
     /// Listed only when the query finds it: a Settings section or row.
     pub quiet: bool,
+    /// Other words that find it, besides its label (English; the label is what is shown).
+    pub keywords: &'static [&'static str],
 }
 
 impl Entry {
@@ -87,17 +108,19 @@ impl Entry {
             target: Target::Page(page),
             art: Art::Glyph(icon),
             quiet: false,
+            keywords: &[],
         }
     }
 }
 
 /// The rows of Settings found by name, as their sections title them.
-pub(super) const SETTINGS_ROWS: [(&str, Section); 16] = [
+pub(super) const SETTINGS_ROWS: [(&str, Section); 17] = [
     (crate::i18n::tr_key("While you play"), Section::Game),
+    (crate::i18n::tr_key("Game arguments"), Section::Game),
     (crate::i18n::tr_key("Minecraft folder"), Section::Game),
-    (crate::i18n::tr_key("Profiles"), Section::Game),
-    (crate::i18n::tr_key("Theme"), Section::Appearance),
-    (crate::i18n::tr_key("Accent"), Section::Appearance),
+    (crate::i18n::tr_key("Themes"), Section::Appearance),
+    (crate::i18n::tr_key("Customise"), Section::Appearance),
+    (crate::i18n::tr_key("Home header"), Section::Appearance),
     (
         crate::i18n::tr_key("Custom background"),
         Section::Appearance,
@@ -131,27 +154,41 @@ pub(crate) fn destinations() -> Vec<Entry> {
     let under = |parent: &str, child: &str| format!("{} › {}", tr(parent), tr(child));
     let mut all = vec![
         Entry::page(tr("Home").to_string(), "home", Page::Home),
-        Entry::page(tr("Mods").to_string(), "puzzle", Page::Discover),
-        Entry::page(tr("Packs").to_string(), "package", Page::Packs),
-        Entry::page(
-            under(crate::i18n::tr_key("Servers"), crate::i18n::tr_key("Join")),
-            "globe",
-            Page::Join,
-        ),
-        Entry::page(
-            under(crate::i18n::tr_key("Servers"), crate::i18n::tr_key("Host")),
-            "server",
-            Page::Hosting,
-        ),
+        Entry {
+            keywords: &[
+                "mods",
+                "packs",
+                "shaders",
+                "resource packs",
+                "browse",
+                "find",
+            ],
+            ..Entry::page(tr("Discover").to_string(), "compass", Page::Discover)
+        },
+        Entry {
+            target: Target::SavedServers,
+            ..Entry::page(tr("Servers").to_string(), "globe", Page::Home)
+        },
+        Entry {
+            target: Target::HostServer,
+            ..Entry::page(
+                under(
+                    crate::i18n::tr_key("Servers"),
+                    crate::i18n::tr_key("Host a server"),
+                ),
+                "server",
+                Page::Home,
+            )
+        },
         Entry::page(tr("Skins").to_string(), "shirt", Page::Skins),
-        Entry::page(tr("Settings").to_string(), "sliders", Page::Settings),
+        Entry::page(tr("Settings").to_string(), "settings", Page::Settings),
     ];
     all.extend(Section::ALL.map(|section| Entry {
         target: Target::Section(section),
         quiet: true,
         ..Entry::page(
             under(crate::i18n::tr_key("Settings"), section.label()),
-            "sliders",
+            "settings",
             Page::Settings,
         )
     }));
@@ -161,12 +198,87 @@ pub(crate) fn destinations() -> Vec<Entry> {
         hint: under(crate::i18n::tr_key("Settings"), section.label()),
         target: match title {
             "Worlds on Home" => Target::WorldsOnHome,
-            _ => Target::Section(section),
+            _ => Target::SettingsRow(section, title),
         },
-        art: Art::Glyph("sliders"),
+        art: Art::Glyph("settings"),
         quiet: true,
+        keywords: &[],
     }));
+    all.extend(common_settings());
     all
+}
+
+/// How many rows [`common_settings`] lists.
+#[cfg(test)]
+pub(super) const COMMON_SETTINGS: usize = 6;
+
+/// The settings and actions people look for by what they do, not by the row's title: each is
+/// found by its words, and goes to its row (or does the action).
+fn common_settings() -> Vec<Entry> {
+    let under = |section: Section| format!("{} › {}", tr("Settings"), tr(section.label()));
+    let row = |label: &'static str,
+               keywords: &'static [&'static str],
+               section: Section,
+               key: &'static str| Entry {
+        group: Group::Settings,
+        label: tr(label).to_string(),
+        hint: under(section),
+        target: Target::SettingsRow(section, key),
+        art: Art::Glyph("settings"),
+        quiet: true,
+        keywords,
+    };
+    vec![
+        row(
+            crate::i18n::tr_key("Proxy"),
+            &["network", "http", "https", "vpn", "connection"],
+            Section::Launcher,
+            "Proxy",
+        ),
+        row(
+            crate::i18n::tr_key("Accent"),
+            &["colour", "color", "theme", "highlight"],
+            Section::Appearance,
+            "Customise",
+        ),
+        row(
+            crate::i18n::tr_key("Corner rounding"),
+            &["corners", "radius", "round", "square"],
+            Section::Appearance,
+            "Corner rounding",
+        ),
+        row(
+            crate::i18n::tr_key("Reduced graphics"),
+            &[
+                "performance",
+                "fps",
+                "effects",
+                "animations",
+                "motion",
+                "rain",
+            ],
+            Section::Appearance,
+            "Reduced graphics",
+        ),
+        Entry {
+            group: Group::Settings,
+            label: tr("Check for updates").to_string(),
+            hint: under(Section::Launcher),
+            target: Target::CheckForUpdates,
+            art: Art::Glyph("settings"),
+            quiet: true,
+            keywords: &["update", "new version", "upgrade", "launcher"],
+        },
+        Entry {
+            group: Group::Settings,
+            label: tr("Sign in").to_string(),
+            hint: under(Section::Account),
+            target: Target::SignIn,
+            art: Art::Glyph("settings"),
+            quiet: true,
+            keywords: &["account", "microsoft", "login", "log in", "add account"],
+        },
+    ]
 }
 
 /// The key held with a letter for the launcher's shortcuts, as its platform names it.
@@ -196,6 +308,7 @@ pub(crate) fn shortcuts() -> Vec<Entry> {
         target,
         art: Art::Glyph(icon),
         quiet: false,
+        keywords: &[],
     })
     .into()
 }
@@ -225,6 +338,33 @@ pub(crate) fn rank(query: &str, label: &str) -> Option<u32> {
         .sum()
 }
 
+/// [`rank`] for an entry: a word found in the label counts as there; one found only in a keyword
+/// counts as a weaker match (4 and up), so the row's own name still leads.
+pub(crate) fn rank_entry(query: &str, entry: &Entry) -> Option<u32> {
+    if let Some(score) = rank(query, &entry.label) {
+        return Some(score);
+    }
+    if entry.keywords.is_empty() {
+        return None;
+    }
+    let label = entry.label.to_lowercase();
+    query
+        .to_lowercase()
+        .split_whitespace()
+        .map(|word| {
+            if label.contains(word) {
+                return Some(3);
+            }
+            entry
+                .keywords
+                .iter()
+                .filter_map(|k| rank(word, k))
+                .min()
+                .map(|s| 4 + s)
+        })
+        .sum()
+}
+
 /// The rows for `query`, as indexes into `entries`, in the order they are listed: group after
 /// group, the group holding the best match first, each group's best matches first. With no
 /// query: the pages and the profiles, then the keyboard shortcuts, which are never crowded out.
@@ -250,7 +390,7 @@ pub(crate) fn results(entries: &[Entry], query: &str) -> Vec<usize> {
     }
     let mut groups: Vec<(Group, Vec<(u32, usize)>)> = Vec::new();
     for (i, entry) in entries.iter().enumerate() {
-        let Some(score) = rank(query, &entry.label) else {
+        let Some(score) = rank_entry(query, entry) else {
             continue;
         };
         match groups.iter_mut().find(|(group, _)| *group == entry.group) {

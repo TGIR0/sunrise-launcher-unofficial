@@ -1,7 +1,10 @@
 //! The pinned source detail. GitHub content is data; it never selects the profile or executes code.
+use super::super::project::look::{action_column, card, head, note};
 use super::super::project::{about_row, back};
 use super::*;
 use crate::mods_page::install::{stage_label, SourceQuestion};
+use crate::widgets::button::{primary, secondary};
+use crate::widgets::chip::{self, tag};
 use sunrise_launcher::browser::sunrise::SourceError;
 
 impl Launcher {
@@ -40,7 +43,7 @@ impl Launcher {
             .filter(|a| a.ids.iter().any(|id| id == source.id()));
         let retry = |id, cx: &mut Context<Self>| {
             let source = source.clone();
-            button(id, tr("Try again")).on_click(cx.listener(move |this, _, _, cx| {
+            secondary(id, tr("Try again")).on_click(cx.listener(move |this, _, _, cx| {
                 this.inspect_nightly(source.clone(), true);
                 cx.notify();
             }))
@@ -128,7 +131,7 @@ impl Launcher {
                 })
                 .map(|_| {
                     let origin = origin.clone();
-                    button("nightly-recheck-source", tr("Check for update"))
+                    secondary("nightly-recheck-source", tr("Check for update"))
                         .w_full()
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.check_source_updates(Some(&origin));
@@ -186,7 +189,7 @@ impl Launcher {
                 .child(note(words))
                 .children(matches!(error, SourceError::Github(_) | SourceError::DependencyGithub { .. } | SourceError::Changed(_))
                     .then(|| if busy || matches!(error, SourceError::Github(sources::Failure::RateLimited { retry_at: Some(at) }) | SourceError::DependencyGithub { failure: sources::Failure::RateLimited { retry_at: Some(at) }, .. } if *at > SystemTime::now()) {
-                        dim(button("nightly-detail-retry", tr("Try again")))
+                        dim(secondary("nightly-detail-retry", tr("Try again")))
                     } else { retry("nightly-detail-retry", cx) })))
         });
         let tracking = match source.tracker() {
@@ -227,47 +230,43 @@ impl Launcher {
             installed.map(|origin| origin.commit.as_str()),
             details.and_then(|detail| detail.build_pin.as_deref()),
         )
-        .then(|| div().flex().child(badge(tr("Made for this build"))));
+        .then(|| {
+            div()
+                .flex()
+                .child(tag(tr("Made for this build"), chip::Kind::Neutral))
+        });
         let package = installed_row
             .as_ref()
             .and_then(|row| self.archive_display(row))
             .and_then(|archive| archive.icon.clone());
-        let title = div()
-            .flex()
-            .items_center()
-            .min_w_0()
-            .gap(px(16.))
-            .child(self.source_tile(source, commit, allow_icon_fetch, package, 64., cx))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .flex()
-                    .flex_col()
-                    .gap(px(4.))
-                    .child(
-                        div()
-                            .text_size(px(tokens::DISPLAY))
-                            .font_weight(FontWeight::BOLD)
-                            .child(crate::selectable::selectable(source.name().to_owned())),
-                    )
-                    .child(note(trf("by {authors}", &[("authors", source.owner())])))
-                    .children(badge),
-            );
-        let panel = card()
-            .p(px(14.))
-            .flex()
-            .flex_col()
-            .gap(px(10.))
-            .child(
-                div()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child(source.name().to_owned()),
-            )
+        let summary = source.summary().to_owned();
+        let title_block = head(
+            self.source_tile(source, commit, allow_icon_fetch, package, 64., cx)
+                .into_any_element(),
+            source.name(),
+            Some(trf("by {authors}", &[("authors", source.owner())])),
+            badge
+                .map(IntoElement::into_any_element)
+                .into_iter()
+                .collect(),
+            Some(summary).filter(|s| !s.trim().is_empty()),
+            Vec::new(),
+        );
+        let github = secondary("nightly-github", tr("Open on GitHub"))
+            .gap(px(5.))
+            .child("↗")
+            .on_click(cx.listener(move |_, _, _, cx| cx.open_url(&repo_url)));
+        let actions = action_column()
             .children(missing.then_some(build))
             .children(refused_line)
             .children(conflict.then(|| note(tr(SOURCE_ID_CONFLICT))))
             .children(installed_actions)
+            .child(github);
+        let side = card()
+            .p(px(16.))
+            .flex()
+            .flex_col()
+            .gap(px(2.))
             .child(about_row(tr("Source code"), source.repo().to_owned()))
             .child(about_row(tr("Commit"), pin))
             .child(about_row(tr("Game build"), self.discover_target_name()))
@@ -284,41 +283,41 @@ impl Launcher {
                 (!busy && missing && offline && !self.mods_state.nightly.reading)
                     .then(|| retry("nightly-refresh-catalogue", cx)),
             )
-            .children(failure_panel)
-            .child(
-                div().flex().justify_end().child(
-                    button("nightly-github", tr("Open on GitHub"))
-                        .gap(px(5.))
-                        .child("↗")
-                        .on_click(cx.listener(move |_, _, _, cx| cx.open_url(&repo_url))),
-                ),
-            );
-        let summary = source.summary();
-        let body = (!summary.trim().is_empty()).then(|| {
-            div()
-                .text_size(px(tokens::BODY))
-                .line_height(px(22.))
-                .text_color(c(palette().text))
-                .child(crate::selectable::selectable(summary.to_owned()))
-                .into_any_element()
-        });
+            .children(failure_panel);
         let header = div()
             .flex()
             .flex_col()
             .gap(px(14.))
             .child(
-                back(if from == Page::Installed {
-                    tr("Installed")
+                back(if from == Page::Home {
+                    tr("Home")
                 } else {
                     tr("Discover")
                 })
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    this.choose_view(from);
+                    if from == Page::Home {
+                        this.mods_state.nightly.open = None;
+                        this.mods_state.open = None;
+                        this.leave_details_to(from);
+                    } else {
+                        this.choose_view(from);
+                    }
                     cx.notify();
                 })),
             )
             .children(self.strip(cx));
-        self.project_layout(header, title, None, body, panel)
+        self.project_layout(
+            "project",
+            crate::mods::project::Layout {
+                header,
+                head: title_block,
+                action: Some(actions),
+                gallery: None,
+                side: Some(side),
+                side_first: true,
+            },
+            std::iter::empty(),
+        )
     }
 
     pub(in crate::mods) fn nightly_log_button(
@@ -328,7 +327,7 @@ impl Launcher {
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let name = name.to_owned();
-        button("nightly-build-log", tr("View build log")).on_click(cx.listener(
+        secondary("nightly-build-log", tr("View build log")).on_click(cx.listener(
             move |this, _, _, cx| {
                 this.mods_state.nightly.work.log = Some((name.clone(), log.clone()));
                 this.open_sheet(crate::sheets::Sheet::NightlySourceLog);
@@ -368,13 +367,13 @@ impl Launcher {
                         .flex()
                         .justify_end()
                         .gap(px(8.))
-                        .child(crate::frame::copy_button(
+                        .child(crate::widgets::motion_bits::copy_button(
                             "nightly-log-copy",
                             tr("Copy log"),
                             log,
                         ))
                         .child(
-                            button("nightly-log-close", tr("Close")).on_click(cx.listener(
+                            secondary("nightly-log-close", tr("Close")).on_click(cx.listener(
                                 |this, _, _, cx| {
                                     this.close_sheet();
                                     cx.notify();
@@ -447,7 +446,7 @@ impl Launcher {
                             ))),
                     )
                     .child(
-                        button(("nightly-consent-source", n), tr("View source"))
+                        secondary(format!("nightly-consent-source-{}", n), tr("View source"))
                             .on_click(cx.listener(move |_, _, _, cx| cx.open_url(&url))),
                     ),
             );
@@ -494,7 +493,7 @@ impl Launcher {
             .child(div().id("nightly-consent-mods").max_h(px(185.)).overflow_y_scroll().child(list))
             .child(note(tr("Sunrise hasn't reviewed this code. Building and playing run the author's code on your computer.")))
             .child(div().flex().justify_end().gap(px(8.))
-                .child(button("nightly-consent-cancel", tr("Cancel")).on_click(cx.listener(|this, _, _, cx| {
+                .child(secondary("nightly-consent-cancel", tr("Cancel")).on_click(cx.listener(|this, _, _, cx| {
                     this.close_sheet();
                     cx.notify();
                 })))

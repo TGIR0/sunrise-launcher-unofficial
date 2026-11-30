@@ -16,10 +16,11 @@ pub(super) struct InstanceDialog {
     pub(super) editing: Option<String>,
     /// The selected source and build shown when copying its worlds, options and packs.
     pub(super) copy: Option<instances::CopyPreview>,
+    /// Starting from another launcher's profile instead (`profile_dialog/another_launcher.rs`).
+    pub(super) import: Option<crate::profile_dialog::another_launcher::ImportState>,
     pub(super) icon: Option<Icon>,
     /// A picture chosen since it opened (None in it: the instance's is removed on Save).
     pub(super) picture: Option<Option<instance_icons::Chosen>>,
-    pub(super) picture_focus: FocusHandle,
     pub(super) error: Option<String>,
     pub(super) busy: bool,
     /// The Sunrise version it keeps (`Instance::version`); None follows the launcher's.
@@ -28,6 +29,24 @@ pub(super) struct InstanceDialog {
     pub(super) channel: instances::Channel,
     /// The sheet was closed with edits not saved: asking whether to drop them.
     pub(super) discarding: bool,
+    /// The dropdown open under one of its fields.
+    pub(super) menu: Option<DialogMenu>,
+    /// The "New group" popup is open over the dialog.
+    pub(super) naming_group: bool,
+    /// The group the dialog opened with (New profile from a group's menu): no edit of its own.
+    pub(super) given_group: String,
+    /// On the first step, how to start (`profile_dialog/start.rs`).
+    pub(super) choosing: bool,
+    /// It opened on that step, so the form has a Back to it.
+    pub(super) stepped: bool,
+}
+
+/// The dropdowns of the profile dialog.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum DialogMenu {
+    Build,
+    Start,
+    Group,
 }
 
 /// The instances and their icons as images, kept between frames.
@@ -35,6 +54,10 @@ pub(super) struct InstanceDialog {
 pub(super) struct Instances {
     pub(super) list: Vec<Instance>,
     pub(super) dialog: Option<InstanceDialog>,
+    /// The profile dialog's custom colour picker.
+    pub(super) picker: crate::widgets::colour_picker::PickerState,
+    /// A profile being made from another launcher's, while it copies (the status strip shows it).
+    pub(super) importing: Option<crate::profile_dialog::another_launcher::Importing>,
     /// Textures, pictures and marks as images, by name and size in device pixels.
     pub(super) icons: HashMap<(String, u32), Option<Arc<RenderImage>>>,
 }
@@ -42,7 +65,12 @@ pub(super) struct Instances {
 impl Instances {
     pub(super) fn selected(&self, id: Option<&str>) -> Option<&Instance> {
         let id = id.unwrap_or(instances::DEFAULT);
-        self.list.iter().find(|i| i.id == id).or(self.list.first())
+        // A saved id that is gone falls back to the default profile, wherever it now sorts.
+        self.list
+            .iter()
+            .find(|i| i.id == id)
+            .or_else(|| self.list.iter().find(|i| i.id == instances::DEFAULT))
+            .or(self.list.first())
     }
 }
 
@@ -82,7 +110,7 @@ impl Launcher {
     }
 
     /// The profile's Play target, including a build Play will have to install first.
-    pub(super) fn profile_target(&self, instance: &Instance) -> Option<String> {
+    pub(crate) fn profile_target(&self, instance: &Instance) -> Option<String> {
         if instance.kind != instances::Kind::Pack {
             match sunrise_launcher::managed_play::display_active(&instance.home) {
                 Ok(Some(active)) => return Some(active.base().to_owned()),
@@ -142,9 +170,14 @@ impl Launcher {
     /// stays.
     pub(super) fn close_instance_dialog(&mut self) {
         // A new profile has nothing saved to compare with: what was typed or picked in it is
-        // the edit.
-        let typed = !self.servers.value(Field::InstanceName).trim().is_empty()
-            || !self.servers.value(Field::InstanceGroup).trim().is_empty();
+        // the edit. What the dialog filled in itself (an imported profile's name, the group it
+        // was opened from) is not.
+        let name = self.servers.value(Field::InstanceName).trim().to_owned();
+        let group = self.servers.value(Field::InstanceGroup).trim().to_owned();
+        let typed = self.instances.dialog.as_ref().is_some_and(|d| {
+            let prefilled = d.import.as_ref().and_then(|i| i.prefilled());
+            (!name.is_empty() && prefilled != Some(name.as_str())) || group != d.given_group
+        });
         let changed = self.sheet_changed()
             || self.instances.dialog.as_ref().is_some_and(|d| {
                 d.editing.is_none() && (typed || d.icon.is_some() || d.picture.is_some())
@@ -161,6 +194,15 @@ impl Launcher {
     /// Escape closes the dialog, or answers the question about the edits with "Keep editing".
     /// Whether it did anything.
     pub(super) fn instance_escape(&mut self) -> bool {
+        // Escape in the group name box (it shares the group field) cancels that box in one press
+        // instead of only leaving the field.
+        if matches!(
+            self.ui.sheets.profile_action,
+            Some(crate::profile_delete::Action::GroupName { .. })
+        ) {
+            self.close_profile_action();
+            return true;
+        }
         match self.instances.dialog.as_mut() {
             Some(d) if d.busy => false,
             Some(d) if d.discarding => {
@@ -175,15 +217,22 @@ impl Launcher {
         }
     }
 
-    pub(super) fn profile_copy_lock(&self) -> Option<&'static str> {
-        let selected = self.selected_instance()?;
-        (self.client_home.as_ref() == Some(&selected.home) && self.client.is_some())
+    /// Why `profile` can't be copied now: the game is running from its folder.
+    pub(super) fn copy_lock_for(&self, profile: &Instance) -> Option<&'static str> {
+        (self.client_home.as_ref() == Some(&profile.home) && self.client.is_some())
             .then(|| tr("Stop the game before copying the profile it is using."))
     }
 
     /// Creates or changes the instance as the dialog says. A copy can be gigabytes of worlds, so
     /// the work runs in the background.
     pub(super) fn save_instance(&mut self, cx: &mut Context<Self>) {
+        // The rename-a-group box shares the group field; its Enter lands here.
+        if self.commit_group_name(cx) {
+            return;
+        }
+        if self.save_import(cx) {
+            return;
+        }
         let edited_id = self
             .instances
             .dialog
@@ -209,11 +258,23 @@ impl Launcher {
                 return;
             }
         };
-        if let Some(why) = self.profile_copy_lock() {
-            if let Some(d) = self.instances.dialog.as_mut().filter(|d| d.copy.is_some()) {
+        let source = self
+            .instances
+            .dialog
+            .as_ref()
+            .and_then(|d| d.copy.as_ref())
+            .map(|copy| copy.source().clone());
+        if let Some(why) = source.as_ref().and_then(|s| self.copy_lock_for(s)) {
+            if let Some(d) = self.instances.dialog.as_mut() {
                 d.error = Some(why.into());
                 return;
             }
+        }
+        if let Some(why) = self.profile_lock() {
+            if let Some(d) = self.instances.dialog.as_mut() {
+                d.error = Some(why.into());
+            }
+            return;
         }
         let name = self.servers.value(Field::InstanceName).trim().to_string();
         // An empty field is no group, so the sidebar has no blank heading for it.
@@ -283,7 +344,11 @@ impl Launcher {
                         } else {
                             trf("Created {name}", &name)
                         });
-                        this.select_instance(&instance);
+                        // Only a new profile becomes the selected one: saving an edit leaves
+                        // the selection and the page where they were.
+                        if !edited {
+                            this.select_instance(&instance);
+                        }
                         this.reload_instances();
                         if let Some(d) = &mut this.instances.dialog {
                             let now = d.picture.as_ref().map(|p| p.as_ref().map(|c| &c.png));
@@ -297,19 +362,19 @@ impl Launcher {
                             (true, Some(d)) => d.busy = false,
                             _ => this.instances.dialog = None,
                         }
-                        // Download the saved target, not a draft choice a bound copy replaced.
+                        // Nothing downloads until the player presses Install (or Play): a new
+                        // profile only shows what it would install.
                         this.refresh_installed();
-                        if let Some(release) = this.profile_creation_download(&instance) {
-                            this.install_for_instance(release);
-                        }
-                        if matches!(instance.kind, InstanceKind::Default | InstanceKind::Own) {
+                        if !edited
+                            && matches!(instance.kind, InstanceKind::Default | InstanceKind::Own)
+                        {
                             this.navigate(crate::frame::Page::Home);
                         }
                     }
                     Err(e) => {
                         if let Some(d) = &mut this.instances.dialog {
                             d.busy = false;
-                            d.error = Some(e);
+                            d.error = Some(e.into());
                         }
                     }
                 }

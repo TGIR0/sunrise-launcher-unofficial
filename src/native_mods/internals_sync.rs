@@ -62,6 +62,7 @@ pub(crate) fn check(folder: &Path) -> Result<Value, String> {
 pub fn catalog(folder: &Path, destination: &Path) -> Result<PathBuf, String> {
     let _lease = crate::native_cache::Cache::acquire(&crate::backend::build_dir())
         .map_err(super::cache_error)?;
+    super::build_log::rotate_log()?;
     super::clear_log()?;
     let reply = ask(folder, "native-discover", json!({"catalog": destination}))?;
     Ok(reply["catalog"]

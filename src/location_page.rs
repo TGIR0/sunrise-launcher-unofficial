@@ -1,7 +1,8 @@
 //! Settings' two-step data move. Only the separate worker copies data, after this process exits.
 use super::*;
-use crate::frame::button;
-use crate::settings::{hint, off, row, warning};
+use crate::settings::{hint, off, path_line, row_with};
+use crate::widgets::button::{primary, secondary};
+use crate::widgets::feedback::{banner, Banner, Tone};
 
 fn env_value(key: &str) -> Option<String> {
     std::env::var_os(key)
@@ -48,6 +49,20 @@ fn environment_blocked() -> bool {
     ["SUNRISE_LAUNCHER_HOME", "SUNRISE_HOME"]
         .iter()
         .any(|key| std::env::var_os(key).is_some_and(|value| !value.is_empty()))
+}
+
+/// Why Move… can't be used now, as a calm notice: it is a state of the machine, not a failure.
+fn blocked_notice(why: String) -> Div {
+    if environment_blocked() {
+        Banner::new(
+            Tone::Warning,
+            tr("Data folders are set from outside the launcher"),
+        )
+        .note(why)
+        .build()
+    } else {
+        banner(Tone::Info, why, None)
+    }
 }
 
 impl Launcher {
@@ -226,7 +241,7 @@ impl Launcher {
     /// opened (Retry, Use the default folder), and the move's confirmation.
     pub(super) fn location_row(&self, cx: &mut Context<Self>) -> Div {
         let blocked = self.location_blocked();
-        let move_button = button("alt-move-data", tr("Move…"));
+        let move_button = secondary("alt-move-data", tr("Move…"));
         let move_button = if blocked.is_some() {
             off(move_button)
         } else {
@@ -234,16 +249,21 @@ impl Launcher {
                 this.choose_location(cx);
             }))
         };
-        let mut body = div().flex().flex_col().gap(px(10.)).child(row(
+        let mut body = div().flex().flex_col().gap(px(10.)).child(row_with(
             tr("Data folder"),
-            short(&backend::data_dir()),
+            Some(path_line("alt-data-path", &backend::data_dir())),
             div()
                 .child(
-                    button("alt-open-data", tr("Open folder"))
+                    secondary("alt-open-data", tr("Open folder"))
                         .on_click(|_, _, cx| crate::toast::open(cx, &backend::data_dir())),
                 )
                 .child(move_button),
         ));
+        // The same text is also in `location_error` when Move… found it blocked: said once.
+        let error = self
+            .location_error
+            .clone()
+            .filter(|error| blocked.as_ref() != Some(error));
         body = body
             .child(hint(tr(
                 "Moves all launcher, game and build data, including settings, worlds, profiles and installed versions. Choose an empty folder with enough free space.",
@@ -251,20 +271,20 @@ impl Launcher {
             .child(hint(tr(
                 "The launcher closes while your data is copied and verified, then reopens. Old folders are kept and still use disk space until you verify the move and remove them yourself.",
             )))
-            .children(blocked.map(warning))
+            .children(blocked.map(blocked_notice))
             .children(self.location_note.clone().map(hint))
-            .children(self.location_error.clone().map(warning));
+            .children(error.map(|t| banner(Tone::Danger, t, None)));
         if sunrise_launcher::data_location::startup_error().is_some() {
             body = body.child(
                 div()
                     .flex()
                     .flex_wrap()
                     .gap(px(8.))
-                    .child(button("alt-retry-data-location", tr("Retry")).on_click(
+                    .child(secondary("alt-retry-data-location", tr("Retry")).on_click(
                         cx.listener(|this, _: &ClickEvent, _, cx| this.retry_location(cx)),
                     ))
                     .child(
-                        button(
+                        secondary(
                             "alt-use-default-data-location",
                             tr("Use the default folder"),
                         )
@@ -277,7 +297,7 @@ impl Launcher {
             );
         }
         if let Some(target) = &self.location_target {
-            let confirm = button("alt-confirm-move-data", tr("Move and restart"));
+            let confirm = primary("alt-confirm-move-data", tr("Move and restart"));
             let confirm = if self.location_blocked().is_some() {
                 off(confirm)
             } else {
@@ -294,15 +314,20 @@ impl Launcher {
                         "Move all data to {path}?",
                         &[("path", &target.display().to_string())],
                     ))))
-                    .child(div().flex().gap(px(8.)).child(confirm).child(
-                        button("alt-cancel-move-data", tr("Cancel")).on_click(cx.listener(
-                            |this, _: &ClickEvent, _, cx| {
-                                this.location_target = None;
-                                this.location_error = None;
-                                cx.notify();
-                            },
-                        )),
-                    )),
+                    .child(
+                        div()
+                            .flex()
+                            .justify_end()
+                            .gap(px(8.))
+                            .child(secondary("alt-cancel-move-data", tr("Cancel")).on_click(
+                                cx.listener(|this, _: &ClickEvent, _, cx| {
+                                    this.location_target = None;
+                                    this.location_error = None;
+                                    cx.notify();
+                                }),
+                            ))
+                            .child(confirm),
+                    ),
             );
         }
         body

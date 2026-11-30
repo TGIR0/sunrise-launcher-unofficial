@@ -180,6 +180,8 @@ impl Fixture {
             },
             workflow: attestation::RELEASE_WORKFLOW_PATH.into(),
             releases: Vec::new(),
+            downloads: None,
+            counter: None,
         });
     }
 
@@ -263,18 +265,29 @@ impl Fixture {
         action: Action<'_>,
         progress: &dyn Fn(InstallProgress),
     ) -> Result<InstalledBatch, InstallError> {
+        self.apply_with_options(base, action, progress, V2InstallOptions::default())
+    }
+
+    fn apply_with_options(
+        &self,
+        base: &str,
+        action: Action<'_>,
+        progress: &dyn Fn(InstallProgress),
+        options: V2InstallOptions,
+    ) -> Result<InstalledBatch, InstallError> {
         let target = self.target();
         let request = V2EditRequest {
             target: &target,
             identity: target.identity(),
             index: self.index_for(base),
-            options: V2InstallOptions::default(),
+            options,
             transfer: V2Transfer {
                 fetch_bytes: &fetch_fixture,
                 verify_release: &verify_fixture,
             },
         };
         let hooks = V2Hooks {
+            detail: None,
             install: InstallHooks {
                 progress,
                 continue_after_failure: &|_| false,

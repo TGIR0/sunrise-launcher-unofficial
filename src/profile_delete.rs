@@ -1,14 +1,18 @@
 //! One confirmation for profile removal, whether opened in Settings or in the sidebar.
 use super::*;
+use crate::widgets::button::secondary;
 use crate::{
-    frame::{button, Reach as _},
+    frame::Reach as _,
     mods::refused::{details_box, details_label},
     paint::palette,
-    settings::danger,
     sheets::{modal_frame, title},
 };
 use gpui::{rgb, Global, MouseButton, MouseDownEvent};
 use instances::{DeleteError, Instance};
+
+mod group_menu;
+mod groups;
+mod menu;
 
 /// A native close or Quit must not abandon a folder in the middle of the move.
 #[derive(Default)]
@@ -29,9 +33,34 @@ pub(super) fn defer_shutdown(cx: &mut App) -> bool {
 pub(super) enum Action {
     Menu {
         target: Instance,
+        /// Where its top edge goes: the pointer's height for a right-click, or just under the
+        /// actions button.
         top: f32,
+        /// Opened from the actions button: its left edge and top (the menu goes above it when
+        /// there is no room below). A right-click has none and uses the rail's edge.
+        button: Option<(f32, f32)>,
+        /// The list of groups to move it to is open beside the menu.
+        groups: bool,
+        /// Where the pointer is, for that list to stay open while it travels onto it.
+        sub: menu::GroupSub,
+        /// A group's menu (opened from its heading) rather than the profile's: `target` is
+        /// then the group's first profile, which only stands for the group.
+        group: Option<String>,
     },
     Confirm(Instance),
+    /// Asking for a group's name: renaming the group `rename`, or (None) making a group for
+    /// the profile `profile`.
+    GroupName {
+        rename: Option<String>,
+        profile: Option<String>,
+    },
+    /// Deleting the group `group`: the profiles `doomed` go to the Trash, and `kept` others in it
+    /// (the default profile, packs) can't be deleted and only leave the group.
+    ConfirmGroup {
+        group: String,
+        doomed: Vec<Instance>,
+        kept: usize,
+    },
     Deleting(String),
     Interrupted(Vec<instances::InterruptedDeletion>),
     Problem {
@@ -44,10 +73,52 @@ pub(super) enum Action {
 }
 
 impl Launcher {
+    /// Whether the profile `id` has its menu open, or a dialog opened from it (delete, edit,
+    /// duplicate) is up.
+    pub(crate) fn profile_busy_with(&self, id: &str) -> bool {
+        let menu = match &self.ui.sheets.profile_action {
+            Some(
+                Action::Menu {
+                    target,
+                    group: None,
+                    ..
+                }
+                | Action::Confirm(target),
+            ) => target.id == id,
+            _ => false,
+        };
+        let dialog = self.instances.dialog.as_ref().is_some_and(|d| {
+            d.editing.as_deref() == Some(id) || d.copy.as_ref().is_some_and(|c| c.source().id == id)
+        });
+        menu || dialog
+    }
+
     pub(super) fn open_profile_menu(&mut self, target: &Instance, top: f32) {
+        self.close_menus();
         self.ui.sheets.profile_action = Some(Action::Menu {
             target: target.clone(),
             top,
+            button: None,
+            groups: false,
+            sub: menu::GroupSub::default(),
+            group: None,
+        });
+    }
+
+    /// The menu hung from the actions button at `button` (window coordinates).
+    pub(super) fn open_profile_menu_under(
+        &mut self,
+        target: &Instance,
+        button: gpui::Bounds<gpui::Pixels>,
+    ) {
+        self.close_menus();
+        self.ui.sheets.profile_action = Some(Action::Menu {
+            target: target.clone(),
+            top: f32::from(button.bottom()) + 4.,
+            button: Some((f32::from(button.left()), f32::from(button.top()))),
+            groups: false,
+            sub: menu::GroupSub::default(),
+            group: None,
         });
     }
 
@@ -79,13 +150,14 @@ impl Launcher {
         let (id, name) = (target.id.clone(), target.name.clone());
         self.ui.sheets.profile_action = Some(Action::Deleting(name.clone()));
         cx.set_global(MoveInFlight::default());
+        let since = sunrise_launcher::desktop_seams::restore::clock();
         let task = cx
             .background_executor()
             .spawn(async move { instances::trash_confirmed(target) });
         cx.spawn(async move |this, cx| {
             let result = task.await;
             let _ = this.update(cx, |this, cx| {
-                this.finish_profile_delete(&id, &name, result);
+                this.finish_profile_delete(&id, &name, result, since);
                 let movement = cx.remove_global::<MoveInFlight>();
                 // A failed move or save leaves its result on screen, even after a close request.
                 if movement.quit_requested && this.ui.sheets.profile_action.is_none() {
@@ -103,6 +175,7 @@ impl Launcher {
         id: &str,
         name: &str,
         result: Result<Instance, DeleteError>,
+        since: i64,
     ) {
         self.refresh_instances_list();
         let removed = result.is_ok() || !self.instances.list.iter().any(|i| i.id == id);
@@ -129,7 +202,7 @@ impl Launcher {
                         recovery: None,
                     })
                 } else {
-                    crate::toast::say(heading);
+                    say_profiles_trashed(heading, std::slice::from_ref(&gone), &gone.name, since);
                     None
                 }
             }
@@ -148,24 +221,48 @@ impl Launcher {
         };
     }
 
-    pub(super) fn profile_action_sheet(&self, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
+    pub(super) fn profile_action_sheet(&mut self, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
+        if let Some(Action::GroupName { rename, .. }) = &self.ui.sheets.profile_action {
+            let rename = rename.clone();
+            return Some(self.group_name_sheet(rename.is_some(), cx));
+        }
         let action = self.ui.sheets.profile_action.as_ref()?;
         let body = div().flex().flex_col();
         let footer = || div().flex().justify_end().gap(px(8.));
         let close = |id, label, cx: &mut Context<Self>| {
-            button(id, label).on_click(cx.listener(|this, _, _, cx| {
+            secondary(id, label).on_click(cx.listener(|this, _, _, cx| {
                 this.close_profile_action();
                 cx.notify();
             }))
         };
         let body = match action {
-            Action::Menu { target, top } => return Some(self.profile_actions_menu(target, *top, cx)),
+            Action::Menu {
+                target,
+                top,
+                button,
+                groups,
+                group,
+                ..
+            } => {
+                return Some(match group {
+                    Some(group) => self.group_actions_menu(group, *top, *button, cx),
+                    None => self.profile_actions_menu(target, *groups, *top, *button, cx),
+                })
+            }
+            Action::GroupName { .. } => return None,
+            Action::ConfirmGroup {
+                group,
+                doomed,
+                kept,
+            } => self.group_delete_body(body, group, doomed, *kept, cx),
             Action::Confirm(target) => body
                 .child(title(trf("Delete {name}?", &[("name", &target.name)])))
-                .child(tr(
-                    "This profile and its worlds and mods will move to the Trash.",
-                ))
-                .child(div().text_color(rgb(palette().muted)).child(crate::selectable::selectable(trf(
+                .child(
+                    div()
+                        .text_color(rgb(palette().muted))
+                        .child(tr("This profile and its worlds and mods will move to the Trash. You can restore it from there.")),
+                )
+                .child(div().text_size(px(tokens::SMALL)).text_color(rgb(palette().muted)).child(crate::selectable::selectable(trf(
                     "If you restore it from the Trash, move the restored folder back to {folder} in your game folder.",
                     &[("folder", &target.work.strip_prefix(backend::game_home()).unwrap_or(&target.work).to_string_lossy())],
                 ))))
@@ -173,7 +270,7 @@ impl Launcher {
                     footer()
                         .child(close("profile-delete-cancel", tr("Cancel"), cx))
                         .child(
-                            danger(button("profile-delete-confirm", tr("Delete profile")))
+                            crate::widgets::button::danger("profile-delete-confirm", tr("Delete profile"))
                                 .on_click(cx.listener(|this, _, _, cx| this.delete_profile(cx))),
                         ),
                 ),
@@ -202,7 +299,7 @@ impl Launcher {
                 .child(
                     footer()
                         .child(
-                            button("profile-delete-details", details_label(*details)).on_click(
+                            secondary("profile-delete-details", details_label(*details)).on_click(
                                 cx.listener(|this, _, _, cx| {
                                     if let Some(Action::Problem { details, .. }) =
                                         &mut this.ui.sheets.profile_action
@@ -224,105 +321,21 @@ impl Launcher {
             Self::close_profile_action,
         ))
     }
+}
 
-    fn profile_actions_menu(
-        &self,
-        target: &Instance,
-        top: f32,
-        cx: &mut Context<Self>,
-    ) -> Stateful<Div> {
-        let p = palette();
-        let at = tokens::FRAME_INSET + crate::rail::rail_width(self.rail_open()) + 8.;
-        let name = target.name.clone();
-        let item = |id: &'static str, label: &'static str| {
-            div()
-                .id(id)
-                .reach()
-                .flex()
-                .items_center()
-                .h(px(tokens::FIELD))
-                .px(px(8.))
-                .cursor_pointer()
-                .hover(|s| s.bg(rgb(p.hover)))
-                .child(label)
-        };
-        let edited = target.clone();
-        let edit = item("profile-menu-edit", tr("Edit profile…")).on_click(cx.listener(
-            move |this, _, _, cx| {
-                this.close_profile_action();
-                this.edit_profile(&edited, cx);
-            },
-        ));
-        let target = target.clone();
-        let delete = item("profile-menu-delete", tr("Delete profile…"))
-            .text_color(rgb(p.danger))
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.confirm_profile_delete(&target);
-                cx.notify();
-            }));
-        // Two rows, 26 for the title, 16 padding and 2 border.
-        let action_height = 2. * tokens::FIELD + 44.;
-        div()
-            .id("profile-menu")
-            .absolute()
-            .inset_0()
-            .occlude()
-            .on_scroll(|_, _, cx| cx.stop_propagation())
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _, _, cx| {
-                    this.close_profile_action();
-                    cx.notify();
-                }),
-            )
-            // This layer covers the profiles: a right-click on another one closes this menu
-            // and opens that profile's, and anywhere else it only closes this one.
-            .on_mouse_down(
-                MouseButton::Right,
-                cx.listener(|this, ev: &MouseDownEvent, _, cx| {
-                    let under = this
-                        .ui
-                        .profile_rows
-                        .borrow()
-                        .iter()
-                        .find(|(bounds, _)| bounds.contains(&ev.position))
-                        .map(|(_, profile)| profile.clone());
-                    this.close_profile_action();
-                    if let Some(profile) = under {
-                        this.open_profile_menu(&profile, f32::from(ev.position.y));
-                    }
-                    cx.notify();
-                }),
-            )
-            .child(
-                div()
-                    .absolute()
-                    .left(px(at))
-                    .top(px(top.min(self.window_height - action_height - 8.)))
-                    .w(px(236.))
-                    .p(px(8.))
-                    .rounded(tokens::r(tokens::R_CARD))
-                    .border_1()
-                    .border_color(rgb(p.line))
-                    .bg(rgb(p.raised))
-                    .text_color(rgb(p.text))
-                    .shadow_lg()
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
-                    .child(
-                        div()
-                            .h(px(26.))
-                            .px(px(8.))
-                            .truncate()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_size(px(tokens::SMALL))
-                            .text_color(rgb(p.muted))
-                            .child(name),
-                    )
-                    .child(edit)
-                    .child(delete),
-            )
-    }
+/// Says `heading` (that the profiles `gone`, called `name` together, are in the Trash), with an
+/// Undo that puts their folders back, where the profile list finds them again.
+pub(super) fn say_profiles_trashed(heading: String, gone: &[Instance], name: &str, since: i64) {
+    let items: Vec<_> = gone
+        .iter()
+        .filter_map(|profile| instances::trashed_profile(profile, since))
+        .collect();
+    let undo = crate::toast::Undo {
+        items,
+        name: name.to_owned(),
+        then: crate::toast::Then::Profiles,
+    };
+    crate::toast::say_trashed(heading, undo);
 }
 
 #[cfg(test)]
@@ -438,7 +451,7 @@ mod tests {
         };
         let menu = |cx: &mut gpui::VisualTestContext| {
             launcher.read_with(cx, |l, _| match &l.ui.sheets.profile_action {
-                Some(Action::Menu { target, top }) => Some((target.id.clone(), *top)),
+                Some(Action::Menu { target, top, .. }) => Some((target.id.clone(), *top)),
                 _ => None,
             })
         };
@@ -550,7 +563,7 @@ mod tests {
 
             let trashed = instances::trash_confirmed(profile.clone());
             assert!(trashed.is_ok(), "{trashed:?}");
-            launcher.finish_profile_delete(&profile.id, &profile.name, trashed);
+            launcher.finish_profile_delete(&profile.id, &profile.name, trashed, 0);
             assert!(launcher.ui.sheets.profile_action.is_none());
         });
         let saved = Settings::load();
@@ -733,7 +746,7 @@ mod tests {
                 .unwrap()
                 .folder()
                 .is_dir());
-            launcher.finish_profile_delete(&profile.id, &profile.name, trashed);
+            launcher.finish_profile_delete(&profile.id, &profile.name, trashed, 0);
             assert!(matches!(
                 launcher.ui.sheets.profile_action,
                 Some(Action::Problem { .. })
@@ -757,7 +770,7 @@ mod tests {
             std::fs::create_dir(&settings_path).unwrap();
             let trashed = instances::trash_confirmed(profile.clone());
             assert!(trashed.is_ok(), "{trashed:?}");
-            launcher.finish_profile_delete(&profile.id, &profile.name, trashed);
+            launcher.finish_profile_delete(&profile.id, &profile.name, trashed, 0);
             assert!(launcher.settings.instance.is_none());
             launcher.restart_for_launcher_update = true;
             assert!(launcher.sheet_escape());

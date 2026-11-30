@@ -1,10 +1,23 @@
 //! The launcher look's part of `settings.json`: malformed choices dropped alone, an old light
-//! appearance moved to Taiga, and the indigo theme once saved as "sunrise" read as Twilight.
+//! appearance moved to the Sunrise Light theme, and the indigo theme once saved as "sunrise" read
+//! as Twilight.
 use super::{Appearance, Settings};
 use serde_json::{Map, Value};
 
+/// The settling that files saved by this launcher carry (`Settings::look_version`). Files without
+/// one predate the appearance choice; version 1 files may carry a light or system appearance,
+/// which version 2 has folded into the theme.
+pub(super) const LOOK_VERSION: u8 = 2;
+
 /// Drops the look's fields that aren't what they say, each alone, before the rest is read.
 pub(super) fn tidy(fields: &mut Map<String, Value>) {
+    // A version that isn't a small whole number is as if never saved.
+    if fields
+        .get("look_version")
+        .is_some_and(|v| serde_json::from_value::<u8>(v.clone()).is_err())
+    {
+        fields.remove("look_version");
+    }
     // An accent per theme that isn't one is dropped alone; a map that isn't one, whole.
     match fields.get_mut("theme_accents") {
         Some(Value::Object(accents)) => accents
@@ -26,13 +39,6 @@ pub(super) fn tidy(fields: &mut Map<String, Value>) {
             accents.entry(TWILIGHT).or_insert(kept);
         }
     }
-    // An opacity outside the percentage scale, or not a whole number, loses only itself.
-    if fields
-        .get("panel_opacity")
-        .is_some_and(|value| !value.is_null() && !matches!(value.as_u64(), Some(0..=100)))
-    {
-        fields.remove("panel_opacity");
-    }
     // A switch that isn't on or off is as if never set, not a reason to lose the rest.
     for key in ["performance", "reduce_motion", "cat"] {
         if fields
@@ -44,41 +50,146 @@ pub(super) fn tidy(fields: &mut Map<String, Value>) {
     }
 }
 
-/// A theme is one look now: the light appearance became the Taiga theme, and dark or the system's
-/// opens on the saved theme. Saved back as dark, so this runs once.
+/// Settles the look of a file as it was read. A file from before the appearance choice (no
+/// `look_version`) was always dark: a saved light moves to the Taiga theme, as it always did.
+/// Light is a theme now (Sunrise Light) and no longer a mode: a version 1 file whose appearance
+/// was light on Sunrise (or on no saved theme, which is Sunrise) moves to that theme, and any
+/// other appearance (the system's too) opens dark, which is how every other theme painted. The
+/// appearance kept in memory follows the theme from then on.
 pub(super) fn settle(settings: &mut Settings) {
-    if settings.appearance == Appearance::Light {
+    let from = settings.look_version;
+    if from < 1 && settings.appearance == Appearance::Light {
         settings.theme = Some(crate::themes::TAIGA.id.to_string());
         settings.accent =
             crate::themes::starting_accent(settings.theme.as_deref(), &settings.theme_accents);
+        settings.appearance = Appearance::Dark;
     }
-    settings.appearance = Appearance::Dark;
-    settings.set_panel_opacity(settings.panel_opacity);
+    settings.look_version = LOOK_VERSION;
 
-    // Old Dawn saved its pink default like a picked accent. If it wasn't saved under
-    // the theme as a choice, follow the updated default instead of keeping the old one.
-    use crate::themes::DAWN_THEME;
+    // Older launchers saved their default like a picked accent: Dawn's pink, and the violet
+    // every launcher up to 1.3 started on (`"accent": "violet"`), which on Sunrise's orange
+    // look paints Play blue. If it wasn't saved under the theme as a choice, follow the theme's
+    // own instead of keeping the old default.
+    use crate::themes::{Accent, DAWN_THEME};
     if settings
         .theme
         .as_deref()
         .is_none_or(|id| id == DAWN_THEME.id)
-        && settings.accent.rgb() == 0xc2366f
+        && (settings.accent.rgb() == 0xc2366f || settings.accent == Accent::VIOLET)
         && !settings.theme_accents.contains_key(DAWN_THEME.id)
     {
         settings.accent = DAWN_THEME.accent.accent();
     }
+
+    use crate::themes::DAWN_LIGHT_THEME;
+    if from == 1
+        && settings.appearance == Appearance::Light
+        && settings
+            .theme
+            .as_deref()
+            .is_none_or(|id| id == DAWN_THEME.id)
+    {
+        // The accent picked under Sunrise comes along to its light card.
+        if let Some(kept) = settings.theme_accents.get(DAWN_THEME.id).copied() {
+            settings
+                .theme_accents
+                .entry(DAWN_LIGHT_THEME.id.to_string())
+                .or_insert(kept);
+        }
+        settings.theme = Some(DAWN_LIGHT_THEME.id.to_string());
+    }
+    // The theme alone says whether the launcher is light.
+    settings.appearance = if crate::themes::is_light(settings.theme.as_deref()) {
+        Appearance::Light
+    } else {
+        Appearance::Dark
+    };
 }
 
 #[cfg(test)]
 mod tests {
+    use super::super::Appearance;
     use super::Settings;
+
+    /// A file saved before the appearance choice: a light opens on Taiga, dark or the system's
+    /// on the saved theme, all of them dark, as they always were.
+    #[test]
+    fn a_file_from_before_the_choice_settles_to_dark_as_it_always_did() {
+        let light = Settings::parse(r#"{"appearance": "light", "game_args": "--x"}"#);
+        assert_eq!(light.appearance, Appearance::Dark);
+        assert_eq!(light.theme.as_deref(), Some("taiga"));
+        assert_eq!(light.game_args, "--x");
+        for appearance in ["dark", "system"] {
+            let kept = Settings::parse(&format!(
+                r#"{{"appearance": "{appearance}", "theme": "nord"}}"#
+            ));
+            assert_eq!(kept.appearance, Appearance::Dark, "{appearance}");
+            assert_eq!(kept.theme.as_deref(), Some("nord"), "{appearance}");
+        }
+        assert_eq!(Settings::parse("{}").appearance, Appearance::Dark);
+    }
+
+    /// A light chosen while the mode existed (version 1) on Sunrise, or on no saved theme, is the
+    /// Sunrise Light theme now, with the accent picked under Sunrise. It stays there through
+    /// saves, and the system's choice opens dark.
+    #[test]
+    fn a_saved_light_appearance_becomes_the_light_theme() {
+        for text in [
+            r##"{"appearance": "light", "look_version": 1, "theme_accents": {"dawn": "teal"}}"##,
+            r##"{"appearance": "light", "theme": "dawn", "look_version": 1, "theme_accents": {"dawn": "teal"}}"##,
+        ] {
+            let read = Settings::parse(text);
+            assert_eq!(read.theme.as_deref(), Some("dawn_light"), "{text}");
+            assert_eq!(read.appearance, Appearance::Light, "{text}");
+            assert_eq!(read.look_version, super::LOOK_VERSION);
+            assert_eq!(
+                read.theme_accents["dawn_light"],
+                crate::themes::Accent::TEAL
+            );
+            let again = Settings::parse(&serde_json::to_string(&read).unwrap());
+            assert_eq!(again.theme.as_deref(), Some("dawn_light"), "{text}");
+            assert_eq!(again.appearance, Appearance::Light, "{text}");
+        }
+        let system = Settings::parse(r#"{"appearance": "system", "look_version": 1}"#);
+        assert_eq!(
+            (system.appearance, system.theme.as_deref()),
+            (Appearance::Dark, None)
+        );
+    }
+
+    /// A light under another theme painted dark (only Sunrise had a light look), so it stays
+    /// that theme, dark. Choosing the light theme is light, and nothing else is.
+    #[test]
+    fn light_is_only_the_light_theme() {
+        let other =
+            Settings::parse(r#"{"appearance": "light", "theme": "nord", "look_version": 1}"#);
+        assert_eq!(other.appearance, Appearance::Dark);
+        assert_eq!(other.theme.as_deref(), Some("nord"));
+        let chosen = Settings::parse(r#"{"theme": "dawn_light", "look_version": 2}"#);
+        assert_eq!(chosen.appearance, Appearance::Light);
+        let stale =
+            Settings::parse(r#"{"appearance": "light", "theme": "nord", "look_version": 2}"#);
+        assert_eq!(stale.appearance, Appearance::Dark);
+    }
+
+    /// An appearance this launcher doesn't know is dark; a look version that isn't a number is
+    /// as if never saved, and the rest of the file is kept.
+    #[test]
+    fn unknown_appearance_and_bad_look_version_lose_only_themselves() {
+        let read = Settings::parse(
+            r#"{"appearance": "sepia", "look_version": "new", "game_args": "--x"}"#,
+        );
+        assert_eq!(read.appearance, Appearance::Dark);
+        assert_eq!(read.game_args, "--x");
+        assert_eq!(read.look_version, super::LOOK_VERSION);
+    }
 
     #[test]
     fn dawn_follows_the_new_default_but_keeps_accent_choices() {
         for theme in ["null", "\"dawn\""] {
             let legacy = format!(r##"{{"theme":{theme}, "accent":"#C2366F"}}"##);
             let settled = Settings::parse(&legacy);
-            assert_eq!(settled.accent.rgb(), 0xb4552f);
+            assert_eq!(settled.accent.rgb(), 0xc2552d);
             let saved = serde_json::to_string(&settled).unwrap();
             assert_eq!(Settings::parse(&saved).accent, settled.accent);
             let picked = format!(
@@ -93,35 +204,6 @@ mod tests {
         ] {
             assert_eq!(Settings::parse(json).accent.rgb(), expected);
         }
-    }
-
-    #[test]
-    fn panel_opacity_defaults_on_bad_values_without_losing_other_settings() {
-        use super::super::{PANEL_OPACITY_MAX, PANEL_OPACITY_MIN};
-        for bad in [
-            "null", "true", "{}", "\"82\"", "-1", "80.5", "101", "256", "1e128",
-        ] {
-            let parsed = Settings::parse(&format!(
-                r#"{{"panel_opacity":{bad}, "theme":"cherry_blossom", "game_args":"--x"}}"#
-            ));
-            assert_eq!(parsed.panel_opacity, None, "{bad}");
-            assert_eq!(parsed.theme.as_deref(), Some("cherry_blossom"), "{bad}");
-            assert_eq!(parsed.game_args, "--x", "{bad}");
-        }
-        let old = Settings::parse(r#"{"game_args":"--x"}"#);
-        assert_eq!(old.panel_opacity, None);
-        assert!(serde_json::to_value(&old)
-            .unwrap()
-            .get("panel_opacity")
-            .is_none());
-        // 0% is a choice like any other, read back as 0 and not raised.
-        let clear = Settings::parse(r#"{"panel_opacity":0,"game_args":"--x"}"#);
-        assert_eq!(clear.panel_opacity, Some(PANEL_OPACITY_MIN));
-        assert_eq!(clear.panel_opacity, Some(0));
-        let maximum = Settings::parse(r#"{"panel_opacity":100,"game_args":"--x"}"#);
-        assert_eq!(maximum.panel_opacity, Some(PANEL_OPACITY_MAX));
-        let saved = serde_json::to_string(&maximum).unwrap();
-        assert_eq!(Settings::parse(&saved).panel_opacity, maximum.panel_opacity);
     }
 
     /// A wrong accent under one theme, or a motion choice that isn't one, loses only itself.
@@ -199,7 +281,7 @@ mod tests {
         // The orange one is untouched: saved as dawn it stays dawn, and none saved is the same.
         for text in [r#"{"theme": "dawn"}"#, "{}"] {
             let orange = Settings::parse(text);
-            assert_eq!(orange.accent.rgb(), 0xb4552f, "{text}");
+            assert_eq!(orange.accent.rgb(), 0xc2552d, "{text}");
             assert!(matches!(
                 themes::resolve(orange.theme.as_deref()),
                 themes::Resolved::Builtin(t) if t.id == "dawn" && t.name == "Sunrise"
@@ -246,6 +328,48 @@ mod tests {
         assert_eq!(
             Settings::parse(r#"{"cat": null, "game_args": "--y"}"#).game_args,
             "--y"
+        );
+    }
+
+    /// Panel opacity, glass and blur are gone: a file that still carries them is read as before,
+    /// whatever their values, and the next save leaves them out.
+    #[test]
+    fn a_file_with_the_removed_look_settings_still_loads() {
+        for old in [
+            r#"{"panel_opacity":40,"glass":12,"blur":8.5,"theme":"nord","game_args":"--x"}"#,
+            r#"{"panel_opacity":"x","glass":"frosty","blur":null,"theme":"nord","game_args":"--x"}"#,
+        ] {
+            let read = Settings::parse(old);
+            assert_eq!(read.theme.as_deref(), Some("nord"), "{old}");
+            assert_eq!(read.game_args, "--x", "{old}");
+            let saved = serde_json::to_value(&read).unwrap();
+            for key in ["panel_opacity", "glass", "blur"] {
+                assert!(saved.get(key).is_none(), "{key} is not written again");
+            }
+        }
+    }
+
+    /// A launcher up to 1.3 saved its violet default as the accent. On Sunrise's look that
+    /// painted Play blue: it follows the theme's own orange now, unless violet was picked under
+    /// Sunrise, or another theme is chosen.
+    #[test]
+    fn an_old_saved_violet_default_follows_sunrise_orange() {
+        let dawn = crate::themes::DAWN_THEME.accent.accent();
+        for text in [
+            r#"{"accent": "violet"}"#,
+            r#"{"accent": "violet", "theme": "dawn"}"#,
+        ] {
+            assert_eq!(Settings::parse(text).accent, dawn, "{text}");
+        }
+        let picked = Settings::parse(
+            r#"{"accent": "violet", "theme": "dawn", "theme_accents": {"dawn": "violet"}}"#,
+        );
+        assert_eq!(picked.accent, crate::themes::Accent::VIOLET);
+        let other = Settings::parse(r#"{"accent": "violet", "theme": "nord"}"#);
+        assert_eq!(other.accent, crate::themes::Accent::VIOLET);
+        assert_eq!(
+            Settings::parse(r#"{"accent": "teal"}"#).accent,
+            crate::themes::Accent::TEAL
         );
     }
 }

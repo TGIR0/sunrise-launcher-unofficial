@@ -3,18 +3,30 @@
 use super::*;
 use crate::i18n::{tr, trf};
 
-/// The configured Azure app, if any: the run-time variable wins over the build-time one, and an
-/// empty value means none.
+/// The configured Azure app: runtime `SUNRISE_MSA_CLIENT_ID` overrides (empty disables sign-in),
+/// then the build-time value, else [`crate::config::MSA_CLIENT_ID`].
 pub fn client_id() -> Option<String> {
     client_id_from(std::env::var("SUNRISE_MSA_CLIENT_ID").ok())
 }
 
 /// [`client_id`] with the run-time variable's value given, so tests don't set it process-wide.
 pub(super) fn client_id_from(run_time: Option<String>) -> Option<String> {
-    run_time
-        .or_else(|| option_env!("SUNRISE_MSA_CLIENT_ID").map(str::to_owned))
-        .map(|id| id.trim().to_owned())
+    client_id_with(run_time, option_env!("SUNRISE_MSA_CLIENT_ID"))
+}
+
+/// Resolves the Azure client ID from optional run-time and build-time values, falling back to
+/// [`crate::config::MSA_CLIENT_ID`].
+pub(super) fn client_id_with(run_time: Option<String>, build_time: Option<&str>) -> Option<String> {
+    if let Some(id) = run_time {
+        let trimmed = id.trim();
+        return (!trimmed.is_empty()).then(|| trimmed.to_owned());
+    }
+    let id = build_time
+        .map(str::trim)
         .filter(|id| !id.is_empty())
+        .unwrap_or(crate::config::MSA_CLIENT_ID);
+    let trimmed = id.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
 }
 
 /// Where the requests go: the real services, or a mock in tests.
@@ -30,16 +42,18 @@ pub struct Endpoints {
 
 impl Endpoints {
     pub fn live() -> Self {
-        // Development builds only: `SUNRISE_MSA_MICROSOFT_ENDPOINT` points the device-code and
-        // token requests at a local mock, to see and screenshot the sign-in panel.
+        // Development and test builds only: `SUNRISE_MSA_MICROSOFT_ENDPOINT` points the
+        // device-code and token requests at a local mock, to see and screenshot the sign-in
+        // panel. A release test build has `debug_assertions` off, so tests count too, or the
+        // loopback fixtures would sign in against the live service.
         let microsoft = std::env::var("SUNRISE_MSA_MICROSOFT_ENDPOINT")
             .ok()
-            .filter(|_| cfg!(debug_assertions));
+            .filter(|_| cfg!(any(test, debug_assertions)));
         // The same for the Minecraft services (the profile, its skin and capes), to see and
         // screenshot the Skins tab against a local mock.
         let minecraft = std::env::var("SUNRISE_MINECRAFT_SERVICES_ENDPOINT")
             .ok()
-            .filter(|_| cfg!(debug_assertions));
+            .filter(|_| cfg!(any(test, debug_assertions)));
         Self::at(microsoft.as_deref(), minecraft.as_deref())
     }
 

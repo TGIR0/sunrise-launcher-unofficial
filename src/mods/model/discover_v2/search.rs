@@ -7,25 +7,24 @@ pub(in crate::mods) enum V2Sort {
     #[default]
     Relevance,
     Updated,
+    Downloads,
     Name,
 }
 
 impl V2Sort {
-    pub(in crate::mods) const ALL: [V2Sort; 3] = [V2Sort::Relevance, V2Sort::Updated, V2Sort::Name];
+    pub(in crate::mods) const ALL: [V2Sort; 4] = [
+        V2Sort::Relevance,
+        V2Sort::Updated,
+        V2Sort::Downloads,
+        V2Sort::Name,
+    ];
 
     pub(in crate::mods) fn label(self) -> &'static str {
         match self {
             V2Sort::Relevance => tr("Relevance"),
             V2Sort::Updated => tr("Recently updated"),
+            V2Sort::Downloads => tr("Most downloaded"),
             V2Sort::Name => tr("Name"),
-        }
-    }
-
-    pub(in crate::mods) fn summary_label(self) -> &'static str {
-        match self {
-            V2Sort::Relevance => tr("Ranked by relevance"),
-            V2Sort::Updated => tr("Sorted by recently updated"),
-            V2Sort::Name => tr("Sorted by name"),
         }
     }
 }
@@ -136,6 +135,13 @@ pub(in crate::mods) fn discover(cards: &[V2Card], filters: &V2Filters) -> Vec<us
                 .cmp(&a.updated)
                 .then_with(|| a.name_lc.cmp(&b.name_lc))
                 .then_with(|| a.id.cmp(&b.id)),
+            // Most first. `None` orders below every count, so a mod the registry has no count
+            // for goes last.
+            V2Sort::Downloads => b
+                .downloads
+                .cmp(&a.downloads)
+                .then_with(|| a.name_lc.cmp(&b.name_lc))
+                .then_with(|| a.id.cmp(&b.id)),
             V2Sort::Name => a.name_lc.cmp(&b.name_lc).then_with(|| a.id.cmp(&b.id)),
         }
     });
@@ -156,4 +162,26 @@ pub(in crate::mods) fn hidden_other_build_count(cards: &[V2Card], filters: &V2Fi
         })
         .filter(|c| card_matches_query(c, &words))
         .count()
+}
+
+/// How many cards each of `categories` holds under `filters`, its own category pick aside: what the
+/// filter column counts beside each category, so a count never changes with the pick.
+pub(in crate::mods) fn category_counts(
+    cards: &[V2Card],
+    categories: &[String],
+    filters: &V2Filters,
+) -> Vec<(String, usize)> {
+    let words = query_words(&filters.text);
+    let kept: Vec<&V2Card> = cards
+        .iter()
+        .filter(|c| filters.show_all || c.fit.fits())
+        .filter(|c| card_matches_query(c, &words))
+        .collect();
+    categories
+        .iter()
+        .map(|k| {
+            let n = kept.iter().filter(|c| c.categories.contains(k)).count();
+            (k.clone(), n)
+        })
+        .collect()
 }

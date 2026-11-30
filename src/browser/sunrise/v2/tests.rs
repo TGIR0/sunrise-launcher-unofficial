@@ -627,3 +627,40 @@ fn the_loaded_serial_reads_back_the_top_two_serials_exactly() {
         "an answer at the top serial stays current, so its redraw doesn't start the check again"
     );
 }
+
+/// A CDN edge still serving an older index than the one this launcher accepted: Discover keeps
+/// the newer verified list (in memory, or on disk after a restart) instead of an error, and the
+/// older index is still never taken.
+#[test]
+fn an_older_index_from_the_network_keeps_the_newer_verified_one() {
+    let temp = tempfile::tempdir().unwrap();
+    let cache = temp.path().join(CACHE_DIR);
+    let loaded = Mutex::new(None);
+    let (bytes_42, sig_42) = load_fixture("serial-42.json");
+    let (bytes_41, sig_41) = load_fixture("two-ports-index.json");
+    newest_known_in(&loaded, &change_context(&cache, true), |_| {
+        Ok((bytes_42, sig_42))
+    })
+    .unwrap();
+
+    let kept = newest_known_in(&loaded, &change_context(&cache, true), |_| {
+        Ok((bytes_41.clone(), sig_41.clone()))
+    })
+    .unwrap();
+    assert_eq!(kept.index.serial, 42);
+    assert!(!kept.from_cache);
+
+    // After a restart, nothing in memory: the newer copy on disk serves.
+    let restarted = Mutex::new(None);
+    let from_disk = newest_known_in(&restarted, &change_context(&cache, true), |_| {
+        Ok((bytes_41, sig_41))
+    })
+    .unwrap();
+    assert_eq!(from_disk.index.serial, 42);
+    let mut reopened = Store::new(cache, REGISTRY_KEYS);
+    assert_eq!(reopened.highest_serial().unwrap(), Some(42));
+    assert_eq!(
+        reopened.load_cached(now_2026_11_24()).unwrap().index.serial,
+        42
+    );
+}

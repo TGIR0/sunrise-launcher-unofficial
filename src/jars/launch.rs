@@ -78,13 +78,10 @@ pub fn prepare_for_command(
     let executable =
         std::fs::canonicalize(cwd.join(command.get_program())).map_err(command_error)?;
     let native = packages::adjacent_manifests(&executable).map_err(LaunchError::Packages)?;
-    let state = ModList::load(&args.context.game_dir);
-    let content: Vec<_> = selection::content_packages(
-        &args.context.game_dir,
-        &state.enabled,
-        &args.context.dev_mods,
-    )
-    .collect();
+    let enabled = ModList::load(&args.context.game_dir).active_enabled();
+    let content: Vec<_> =
+        selection::content_packages(&args.context.game_dir, &enabled, &args.context.dev_mods)
+            .collect();
     let jars = collect_jar_requirements(
         native
             .iter()

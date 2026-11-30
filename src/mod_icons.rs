@@ -21,7 +21,7 @@ pub(crate) fn tile(
         tokens::R_CONTROL
     });
     let colours = palette().tile(id);
-    let initial = crate::join::initial(name);
+    let initial = initial(name);
     let letter = move || {
         div()
             .size_full()
@@ -54,4 +54,13 @@ pub(crate) fn tile(
         }
         None => square.child(letter()),
     }
+}
+
+/// The letter a server or mod without a picture shows: its name's first, in upper case.
+pub(crate) fn initial(name: &str) -> String {
+    name.trim()
+        .chars()
+        .next()
+        .map(|c| c.to_uppercase().collect())
+        .unwrap_or_else(|| "?".into())
 }

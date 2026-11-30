@@ -10,9 +10,8 @@
 //! Minecraft: Java Edition, as other launchers do, and the game plays as the selected account.
 //! The game binary itself, its harnesses and the servers don't go through the launcher's gate.
 //!
-//! The Azure app (client ID) is configuration read at build time: `SUNRISE_MSA_CLIENT_ID`
-//! (release builds take it from the repository variable), which the same variable at run time
-//! overrides. Without one, sign-in says it is not configured.
+//! The Azure app (client ID) defaults to [`crate::config::MSA_CLIENT_ID`]; `SUNRISE_MSA_CLIENT_ID`
+//! at build time or run time overrides it, and an empty run-time value disables sign-in.
 mod background_sign_in;
 pub mod capes;
 mod game_launch;

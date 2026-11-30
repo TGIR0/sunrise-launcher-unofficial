@@ -43,31 +43,43 @@ pub mod fonts {
         include_bytes!("../fonts/BricolageGrotesqueHeading-SemiBold.ttf");
 }
 
-/// The glass look's icons: Hugeicons' free set (MIT, `icons/glass/LICENSE-hugeicons.txt`), the
-/// ones the mockup uses, 24 unit outlines stroked 1.6 in `currentColor`, by Hugeicons' name
+/// The launcher's line icons: Hugeicons' free set (MIT, `icons/line/LICENSE-hugeicons.txt`),
+/// the ones the launcher uses, 24 unit outlines stroked 1.6 in `currentColor`, by Hugeicons' name
 /// (`"folder-01"`, `"more-vertical"`…). `github` is GitHub's mark, drawn for Sunrise (filled,
 /// its cat cut out by a mask), for Settings' credit link. `sparkles` (Home's What's
 /// new), `chat` (the sidebar's Discord link), `t-shirt` (the Skins tab) and `alert-02`
 /// (unreviewed-mod warnings) are drawn for Sunrise in the same 1.6 stroke, and so are `star` and
-/// `star-filled` (mod ratings), the second filled.
-pub mod glass_icons {
+/// `star-filled` (mod ratings), the second filled, `arrow-left-01` (the title bar's Back) and
+/// `sidebar-left`, `menu-01`, `compass-01`
+/// `server-stack` and
+/// `help-circle` (the sidebar's Discover, Servers and Help).
+pub mod line_icons {
     macro_rules! icons {
         ($($name:literal),* $(,)?) => {
             /// Every icon, `(name, svg)`.
             pub const ALL: &[(&str, &[u8])] = &[
-                $(($name, include_bytes!(concat!("../icons/glass/", $name, ".svg")))),*
+                $(($name, include_bytes!(concat!("../icons/line/", $name, ".svg")))),*
             ];
         };
     }
     icons!(
         "ai-chat-02",
         "alert-02",
+        "alert-circle",
         "arrow-down-01",
+        "arrow-left-01",
         "arrow-right-01",
+        "arrow-up-right-01",
+        "arrow-up-01",
         "book",
         "chat",
+        "compass-01",
+        "help-circle",
         "map",
+        "server-stack",
+        "menu-01",
         "cancel-01",
+        "sidebar-left",
         "clock",
         "color-picker",
         "computer",
@@ -84,6 +96,7 @@ pub mod glass_icons {
         "github",
         "globe-02",
         "hammer",
+        "home-01",
         "image-01",
         "information-circle",
         "link-01",
@@ -97,14 +110,18 @@ pub mod glass_icons {
         "puzzle",
         "refresh",
         "search-01",
+        "scale",
         "settings-01",
         "shield",
+        "shield-check",
         "sliders-horizontal",
+        "source-code",
         "sparkles",
         "star",
         "star-filled",
         "stop",
         "t-shirt",
+        "tag-01",
         "tick-02",
         "upload-04",
         "user",
@@ -174,10 +191,6 @@ pub mod icons {
         ALL.iter().find(|(n, _)| *n == name).map(|(_, svg)| *svg)
     }
 }
-
-/// Sunrise's icon at 64 px (PNG), for window title bars and task bars at run time. Rendered from
-/// `docs/media/brand/icon.svg` by `cargo run -p xtask -- icons`.
-pub const ICON_PNG: &[u8] = include_bytes!("../icons/sunrise-64.png");
 
 /// How a type step sizes on the web.
 #[derive(Clone, Copy, Debug, PartialEq)]

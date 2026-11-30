@@ -51,12 +51,12 @@ fn the_launcher_row_says_what_its_check_found() {
     );
     assert_eq!(
         launcher_check_line(None, now, true),
-        ("up to date · checked just now".into(), false)
+        ("Up to date · checked just now".into(), false)
     );
     let long_ago = Instant::now().checked_sub(Duration::from_secs(120));
     assert_eq!(
         launcher_check_line(None, long_ago, true),
-        ("up to date".into(), false)
+        ("Up to date".into(), false)
     );
     assert_eq!(
         launcher_check_line(None, None, false),

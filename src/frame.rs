@@ -5,38 +5,54 @@ use crate::paint::palette;
 use crate::sheets::Sheet;
 use gpui::{rgb, AnimationExt};
 
-mod controls;
-mod header;
 mod page;
 mod play;
-mod scrolls;
-#[cfg(test)]
-use controls::copy_key;
-use controls::focus_mark;
-pub(crate) use controls::{
-    button, button_base, button_drawn, c, copy_button, copy_face, focus_ring, input, mix, primary,
-    segmented, Reach,
-};
-pub(crate) use page::{Page, State};
-use scrolls::scroll_to_show;
-use scrolls::scrolls_begin;
-pub(crate) use scrolls::{drawn_scroll, focused_bounds, scrolls, scrolls_with};
+mod title_bar;
+pub(crate) use crate::widgets::focus::Reach;
+use crate::widgets::scrolls::scrolls_begin;
+pub(crate) use page::{Page, ProfileRows, State};
 
 impl Launcher {
+    /// Shows `page`, remembering the one left so Back returns to it.
     pub(super) fn navigate(&mut self, page: Page) {
+        if page != self.ui.page {
+            let from = self.ui.page;
+            self.ui.remember(from);
+        }
+        self.open_page(page);
+    }
+
+    /// Back: shows the page navigated away from last. Returns whether there was one.
+    pub(super) fn go_back(&mut self) -> bool {
+        // A mod's or pack's page has its own way back (a dependency returns to the mod it was
+        // opened from); the rest of the time Back is the history.
+        if self.ui.page.is_details() && self.details_go_back() {
+            return true;
+        }
+        let Some(page) = self.ui.back.pop() else {
+            return false;
+        };
+        self.open_page(page);
+        true
+    }
+
+    /// Shows `page` without remembering the one left (`navigate` and Back do that).
+    fn open_page(&mut self, page: Page) {
         let before = self.ui.page;
-        self.multiplayer.target = None;
         match page {
             Page::Discover => self.open_mods(),
-            Page::Packs => self.open_packs(),
-            Page::Join | Page::Hosting => {
-                self.ui.last_server = Some(page);
-                self.ui.page = page;
+            // The profile's resource packs are Home's Packs tab; the shelf of the data packs
+            // opens from Discover's "Installed" link for that kind.
+            Page::Packs => {
+                self.select_home_tab(crate::home::tabs::Collection::Resource);
+                self.ui.page = Page::Home;
             }
             Page::Skins => {
                 self.skins_open();
                 self.ui.page = page;
             }
+            // A hosted server's page needs a server: with none open, its list is Home's tab.
+            Page::Hosting if !self.hosted_open() => self.show_saved_servers(),
             _ => self.ui.page = page,
         }
         self.finish_page_change(before);
@@ -44,9 +60,14 @@ impl Launcher {
 
     pub(crate) fn finish_page_change(&mut self, before: Page) {
         if self.ui.page != before {
+            // "Your data" stays open while the player is on Settings, and closes once they leave.
+            if before == Page::Settings {
+                self.collection.view = None;
+            }
             if before == Page::Hosting {
                 self.servers.reset_public_lookup();
             }
+            self.close_server_layers();
             self.storage_builds.confirm = None;
             self.storage_confirm = None;
             if self.ui.page == Page::Settings
@@ -65,6 +86,8 @@ impl Launcher {
         );
         cx.set_reduce_motion(crate::motion::still());
         crate::motion::note_power(cx);
+        crate::motion::note_benchmark(self.bench.is_some());
+        crate::widgets::dropdown::new_frame(&self.theme);
         let size = window.viewport_size();
         self.window_width = f32::from(size.width);
         self.window_height = f32::from(size.height);
@@ -75,12 +98,7 @@ impl Launcher {
         // Tint the frame from the very same decoded picture that will be drawn behind the page.
         // The picture is behind every page, not Home's alone, so leaving Home keeps it.
         let photo = self.home_photo(window, cx);
-        crate::paint::begin(
-            &self.settings,
-            &self.theme,
-            photo.as_ref(),
-            self.panel_opacity_preview(),
-        );
+        crate::paint::begin(&self.theme);
         scrolls_begin();
         // Records start-up and UI frame times, and lets a benchmark window begin once the
         // window has drawn. Nothing on screen is read here: a benchmark reads where the build
@@ -95,6 +113,50 @@ impl Launcher {
         if let Some(bench) = &mut self.bench {
             bench.frame(now, gap);
         }
+        // The scenery (or the player's picture) stands in the profile banner, not behind the
+        // window: the window is the flat chrome and the page one solid panel.
+        self.ui.home.art = (page == Page::Home && self.settings.scenery()).then(|| {
+            // Sunrise's day draws its painted banner (mountains and pines that fade into the
+            // light panel themselves); a picture or another theme stands its scene.
+            let sunrise = photo.is_none()
+                && matches!(
+                    sunrise_launcher::themes::resolve(self.settings.theme.as_deref()),
+                    sunrise_launcher::themes::Resolved::Builtin(t) if t.is_sunrise()
+                );
+            if sunrise && !self.theme.dark {
+                crate::home::Art::Fading(
+                    div().absolute().inset_0().child(
+                        gpui::img("banner-light.svg")
+                            .size_full()
+                            .object_fit(gpui::ObjectFit::Cover),
+                    ),
+                )
+            } else {
+                // A built-in theme with a banner design (Sunrise's night among them, whichever
+                // of its two themes is picked) draws it in place of its scene (a sky shows only
+                // stars in a banner's height); a picture or any other theme stands its scene.
+                let design = photo.is_none().then(|| {
+                    match sunrise_launcher::themes::resolve(self.settings.theme.as_deref()) {
+                        sunrise_launcher::themes::Resolved::Builtin(t) if t.is_sunrise() => {
+                            crate::home::banner_art(sunrise_launcher::themes::DAWN_THEME.id)
+                        }
+                        sunrise_launcher::themes::Resolved::Builtin(t) => {
+                            crate::home::banner_art(t.id)
+                        }
+                        _ => None,
+                    }
+                });
+                match design.flatten() {
+                    Some(art) => crate::home::Art::Fading(art),
+                    None => crate::home::Art::Scene(self.ui.backdrop.render(
+                        &self.settings,
+                        &self.theme,
+                        photo.clone(),
+                        window,
+                    )),
+                }
+            }
+        });
         crate::selectable::begin();
         crate::tokens::set_roundness(self.corner_roundness());
         // The plates drawn with `glass::backdrop` (the title bar, dialogs' backdrops) take the
@@ -102,64 +164,59 @@ impl Launcher {
         crate::glass::set_panel(self.theme.look.plate);
         self.modal_before(window, cx);
         self.servers.note_focus(window, cx);
-        self.friend_focused = self.friend_focus.is_focused(window);
         if window.focused(cx).is_none() {
             window.focus(&self.root_focus, cx);
         }
-        // Tooltips made from here to the layers belong to the page (`glass_ui::tip`).
-        crate::glass_ui::tips_page(self.layer_open());
+        // Tooltips made from here to the layers belong to the page (`tooltip::tip`).
+        crate::widgets::tooltip::tips_page(self.layer_open());
         let rail = self.sidebar(cx);
         if self.ui.rail.is_some_and(|fade| fade.moving(now)) {
             window.request_animation_frame();
         }
-        let header = self.header(cx);
+        let title_bar = self.title_bar(window, cx);
         let content = match page {
             Page::Settings => self.settings(window, cx),
             Page::Skins => self.skins_page(window, cx).into_any_element(),
             Page::Home => self.home(window, cx),
-            Page::Join | Page::Hosting => {
-                let body = if page == Page::Hosting {
-                    self.hosting(cx)
-                } else {
-                    self.join(cx)
-                };
-                // Join and Host as underline sub-tabs, matching Mods and Packs.
-                let tabs = div().px(px(24.)).pt(px(20.)).child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .border_b_1()
-                        .border_color(palette().rule())
-                        .child(
-                            segmented(
-                                "servers-tabs",
-                                [
-                                    (
-                                        "servers-join",
-                                        tr("Join").into(),
-                                        page == Page::Join,
-                                        Page::Join,
-                                    ),
-                                    (
-                                        "servers-host",
-                                        tr("Host").into(),
-                                        page == Page::Hosting,
-                                        Page::Hosting,
-                                    ),
-                                ],
-                                Launcher::navigate,
-                                cx,
-                            )
-                            .seen(),
-                        ),
-                );
+            Page::Hosting => {
+                let body = self.hosting(cx);
+                // Back to Home's Servers tab, where the server's card is.
+                let back = div()
+                    .id("host-back-home")
+                    .reach()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap(px(6.))
+                    .text_size(px(tokens::LABEL))
+                    .text_color(rgb(palette().muted))
+                    .cursor_pointer()
+                    .hover(|s| s.text_color(rgb(palette().text)))
+                    .child(crate::widgets::icons::line(
+                        "arrow-left-01",
+                        16.,
+                        crate::widgets::focus::c(palette().muted),
+                    ))
+                    .child(tr("Servers"))
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        this.leave_hosted();
+                        cx.notify();
+                    }));
+                let head = div()
+                    .px(px(24.))
+                    .pt(px(20.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.))
+                    .child(div().flex().child(back))
+                    .child(crate::widgets::nav::page_head(self.hosted_title(), None));
                 div()
                     .flex()
                     .flex_col()
                     .flex_1()
                     .min_h_0()
                     .text_color(rgb(palette().text))
-                    .child(tabs)
+                    .child(head)
                     .child(body)
                     .into_any_element()
             }
@@ -192,9 +249,25 @@ impl Launcher {
             static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
             let start = *START.get_or_init(Instant::now);
             let id = since.saturating_duration_since(start).as_micros() as usize;
+            let toast_layer = self.toast_layer.clone();
+            let measure = gpui::canvas(
+                move |bounds, _, cx| {
+                    let h = f32::from(bounds.size.height);
+                    if h > 0. {
+                        let toast_layer = toast_layer.clone();
+                        cx.defer(move |cx| {
+                            crate::toast::set_top_extra(h + 8., toast_layer.as_ref(), cx);
+                        });
+                    }
+                },
+                |_, _, _, _| {},
+            )
+            .absolute()
+            .inset_0();
             Some(
                 div()
                     .id("status-strip-wrapper")
+                    .relative()
                     .flex_none()
                     .overflow_hidden()
                     .with_animation(
@@ -208,9 +281,11 @@ impl Launcher {
                             }
                         },
                     )
-                    .child(strip),
+                    .child(strip)
+                    .child(measure),
             )
         } else {
+            crate::toast::set_top_extra(0., self.toast_layer.as_ref(), cx);
             if self.ui.status_strip_since.take().is_some() {
                 self.ui.status_strip_gone = Some(Instant::now());
             }
@@ -237,21 +312,13 @@ impl Launcher {
             .flex()
             .flex_col()
             .rounded(crate::tokens::r(crate::tokens::R_PANEL))
-            .when(page != Page::Home, |d| {
-                d.bg(palette().chrome_plate())
-                    .border_1()
-                    .border_color(palette().rule())
-            })
+            .bg(rgb(palette().background))
+            .border_1()
+            .border_color(rgb(palette().divider))
             .overflow_hidden()
             .children(status)
             .children(self.registry_notice_strip(cx))
             .child(content);
-        let titlebar = titlebar::render(&self.theme, window, cx);
-        let titlebar_h = if titlebar.is_some() {
-            titlebar::HEIGHT
-        } else {
-            0.
-        };
         let mut frame = div()
             .id("launcher-frame")
             .track_focus(&self.root_focus)
@@ -262,8 +329,20 @@ impl Launcher {
             .text_color(rgb(palette().text))
             .font_family(sunrise_launcher_theme::glass::FONT)
             .text_size(px(tokens::BODY))
-            .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
+            .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+                // An open menu that filters as it is typed in takes the keys first.
+                if crate::widgets::dropdown::type_key(ev, window, cx) {
+                    cx.stop_propagation();
+                    cx.notify();
+                    return;
+                }
                 let k = &ev.keystroke;
+                // Alt+Left goes back, unless a layer (a dialog, a sheet, the search) has the keys.
+                if k.modifiers.alt && k.key == "left" && !this.layer_open() && this.go_back() {
+                    cx.stop_propagation();
+                    cx.notify();
+                    return;
+                }
                 let command = if cfg!(target_os = "macos") {
                     k.modifiers.platform
                 } else {
@@ -290,10 +369,9 @@ impl Launcher {
                         }
                     }
                     "escape" if this.viewer_close(cx) => {}
-                    // The Logs panel lies over every dialog while it is open.
-                    "escape" if this.close_logs() => {}
                     "left" if this.viewer_step(-1, cx) => {}
                     "right" if this.viewer_step(1, cx) => {}
+                    "escape" if this.sign_in_screen.open && this.close_sign_in_menu() => {}
                     "escape" if this.sign_in_screen.open => {
                         this.cancel_sign_in();
                         this.sign_in_screen.open = false;
@@ -303,65 +381,49 @@ impl Launcher {
                         this.instance_escape();
                     }
                     "escape" if this.ui.page == Page::Hosting && this.hosting_escape() => {}
+                    "escape" if this.servers_escape() => {}
+                    // Ticked mods or packs: Escape clears them, Ctrl/Cmd+A ticks every row shown.
+                    "escape" | "a" if this.selection_key(ev, window) => {}
                     _ => return,
                 }
                 cx.stop_propagation();
                 cx.notify();
             }))
-            .children(titlebar)
+            .child(title_bar)
             .children(self.settings_save_notice(cx))
             .child(
                 div()
                     .flex()
                     .flex_1()
                     .min_h_0()
-                    .p(px(tokens::FRAME_INSET))
-                    .gap(px(12.))
+                    // The sidebar runs flush to the window's edge; the page panel keeps a margin
+                    // on its other sides (Figma: 12).
+                    .pr(px(12.))
+                    .pb(px(12.))
                     .child(rail)
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .flex_1()
-                            .min_w_0()
-                            .min_h_0()
-                            .gap(px(10.))
-                            .child(header)
-                            .child(pane),
-                    ),
+                    .child(pane),
             );
         // What lies over the page, bottom to top. The top one has the keyboard (`modal`).
-        crate::glass_ui::tips_layers();
+        crate::widgets::tooltip::tips_layers();
         self.versions_focus(window);
-        let create = (page == Page::Hosting)
+        let create = (page == Page::Home && self.home_on_servers())
             .then(|| self.hosting_create(cx))
             .flatten();
         let sheet = self.live_sheet(window, cx);
         let sign_in = self.sign_in_screen.open.then(|| self.owner_screen(cx));
-        let profile = self.profile_dialog(window, cx);
+        let profile = self.profile_dialog(cx);
         let mut layers: Vec<_> = [create, profile, sheet, sign_in]
             .into_iter()
             .flatten()
             .collect();
         let top = self.modal(layers.pop(), window, cx);
         frame = frame.children(layers).children(top);
-        // Over the dialogs too, so a sign-in that hangs shows its step while its dialog is up.
-        frame = frame.children(self.logs_layer(window, cx));
         frame = frame.children(self.viewer(window, cx));
-        frame = frame.children(self.toast_float(titlebar_h));
         self.pictures.free_retired(window);
-        let scenery = self
-            .ui
-            .backdrop
-            .render(&self.settings, &self.theme, photo, window);
         div()
             .relative()
             .size_full()
-            .child(scenery)
-            .children(
-                (page == Page::Home && self.settings.scenery())
-                    .then(|| self.ui.home.profile_scrim()),
-            )
+            .bg(rgb(palette().chrome))
             .child(frame)
             .children(titlebar::resize_handles(window))
     }
@@ -372,23 +434,11 @@ mod tests {
     use super::Page;
 
     #[test]
-    fn a_new_text_starts_its_copy_button_at_its_label() {
-        use super::copy_key;
-        let log = copy_key("nightly-log-copy", "first log");
-        assert_eq!(log, copy_key("nightly-log-copy", "first log"));
-        assert_ne!(log, copy_key("nightly-log-copy", "second log"));
-        assert_ne!(log, copy_key("receipt-copy", "first log"));
-        crate::code_box::remember_copy(&log);
-        assert!(crate::code_box::copied(&log).is_some());
-        assert!(crate::code_box::copied(&copy_key("nightly-log-copy", "second log")).is_none());
-    }
-
-    #[test]
     fn pack_views_keep_the_packs_tab_selected() {
         for page in [Page::Packs, Page::PackFind, Page::PackProject] {
             assert!(page.active_tab() == Page::Packs);
         }
-        for page in [Page::Discover, Page::Installed, Page::Project] {
+        for page in [Page::Discover, Page::Project] {
             assert!(page.active_tab() == Page::Discover);
         }
     }
@@ -421,23 +471,14 @@ mod tests {
         assert!(state.page_transition(Page::Home, t2, true).is_none());
         // Sub-tabs within the same top-level section do not replay the whole-page entrance.
         let t3 = t2 + std::time::Duration::from_millis(50);
-        assert_eq!(state.page_transition(Page::Installed, t3, false), Some(t3));
+        assert_eq!(state.page_transition(Page::Project, t3, false), Some(t3));
         let t4 = t3 + std::time::Duration::from_millis(300);
         assert!(state.page_transition(Page::Discover, t4, false).is_none());
     }
 
     #[test]
-    fn leaving_storage_for_installed_mods_or_packs_cancels_counts_and_clears_confirmations() {
-        let mut mods = crate::mods::ModsState::default();
-        for to in [
-            crate::mods::Installed::ModNamed("JEI".into()),
-            crate::mods::Installed::PackNamed(
-                sunrise_launcher::packs::Kind::Shader,
-                "Meadow Shaders".into(),
-            ),
-        ] {
-            let destination = mods.enter(&to);
-            assert_ne!(destination, Page::Settings);
+    fn leaving_storage_cancels_counts_and_clears_confirmations() {
+        {
             let mut settings = crate::settings::SettingsView::default();
             let mut builds = crate::storage_builds::View::default();
             let count = crate::storage_report::Work::count_for_test();

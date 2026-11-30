@@ -136,6 +136,7 @@ fn registry_library_aliases_keep_their_exact_names_and_bytes_inside_private_root
             output,
             dependency.clone(),
         ],
+        packages: Vec::new(),
         records: vec![
             make_record(&mod_output, tool::LibraryKind::Mod, "greeter", "1.0.0"),
             make_record(&patch, tool::LibraryKind::Patch, "sunrise_patch", "0"),
@@ -225,6 +226,7 @@ fn an_sdk_can_only_supply_its_own_files_and_the_exact_requested_mods() {
         route: tool::CheckRoute::PrebuiltApi,
         binary: binary.clone(),
         libraries: vec![lib.clone()],
+        packages: Vec::new(),
         mods: vec!["greeter".into()],
         records: vec![tool::LibraryRecord {
             file: "greeter.dll".into(),
@@ -350,6 +352,7 @@ fn a_library_names_the_identities_of_the_mods_it_links() {
         route: tool::CheckRoute::PrebuiltApi,
         binary,
         libraries: Vec::new(),
+        packages: Vec::new(),
         mods: vec!["base".into(), "dependent".into()],
         records: Vec::new(),
         internals: Default::default(),
@@ -1074,7 +1077,7 @@ printf '%s\n' '{"event":"built","route":"prebuilt-api","binary":"unused","librar
                 error: failure.error,
                 retryable: false,
             },
-            |_, _| Ok(Vec::new()),
+            |_, _| Ok(()),
         )
     };
     let assert_plan = |stage: &Workspace, tmp: &Path, cargo: &Path| {
@@ -1236,6 +1239,7 @@ fn a_persistent_build_binds_each_output_to_the_one_root_it_belongs_to() {
                 .chain(more.iter().copied())
                 .map(Path::to_path_buf)
                 .collect(),
+            packages: Vec::new(),
             records: vec![
                 record(mod_at, tool::LibraryKind::Mod, "greeter", "1.0.0"),
                 record(&patch, tool::LibraryKind::Patch, "sunrise_patch", "0"),
@@ -1380,6 +1384,7 @@ fn prebuilt_route_rejects_noncanonical_work_executables_and_requires_joined_patc
             route: tool::CheckRoute::Prebuilt,
             binary: binary.to_path_buf(),
             libraries,
+            packages: Vec::new(),
             records,
             mods: vec!["greeter".into()],
             internals: Default::default(),
@@ -1411,4 +1416,150 @@ fn prebuilt_route_rejects_noncanonical_work_executables_and_requires_joined_patc
     );
     assert!(check(&runtime_binary, false, false).is_ok());
     assert!(check(&joined_binary, true, true).is_ok());
+}
+
+#[test]
+fn engine_route_installs_runtime_slice_libraries_reported_from_the_joined_package() {
+    let dir = tempfile::tempdir().unwrap();
+    let stage = Workspace::new(dir.path()).unwrap();
+    let package = Package::at(&dir.path().join("package"));
+    let rust = crate::rust_toolchain::Toolchain {
+        dir: dir.path().join("rust"),
+        host: crate::rust_toolchain::hosts().first().unwrap(),
+    };
+    let work = stage.work();
+    let binary = package.runtime.join("bin").join(crate::backend::CLIENT);
+    // The engine route compiles against the joined package and reports its runtime
+    // libraries there; the file is the runtime slice's own, linked or copied in.
+    let slice = package.runtime.join("deps/libmod_api.so");
+    let joined = work.join("prebuilt-package/deps/libmod_api.so");
+    let patch = work.join("prebuilt-build/rustc-fixture/libsunrise_patch.so");
+    for (file, bytes) in [
+        (&binary, b"game".as_slice()),
+        (&slice, b"runtime slice bytes"),
+        (&joined, b"runtime slice bytes"),
+        (&patch, b"patched functions"),
+    ] {
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(file, bytes).unwrap();
+    }
+    let rust_version = crate::rust_toolchain::VERSION;
+    let built = |joined_bytes: &[u8]| {
+        fs::write(&joined, joined_bytes).unwrap();
+        tool::Built {
+            route: tool::CheckRoute::Prebuilt,
+            binary: binary.clone(),
+            libraries: vec![joined.clone(), patch.clone()],
+            packages: Vec::new(),
+            records: vec![tool::LibraryRecord {
+                file: "libsunrise_patch.so".into(),
+                sha256: sha256_file(&patch).unwrap(),
+                kind: tool::LibraryKind::Patch,
+                mod_id: "sunrise_patch".into(),
+                identity: format!("fixture-build sunrise_patch 0 {rust_version} unwind"),
+            }],
+            mods: Vec::new(),
+            internals: Default::default(),
+        }
+    };
+    let verify = |built: &tool::Built| {
+        stage.verify_outputs(
+            built,
+            &package,
+            &rust,
+            Some(tool::CheckRoute::Prebuilt),
+            "fixture-build",
+            std::iter::empty(),
+        )
+    };
+    let accepted = verify(&built(b"runtime slice bytes")).unwrap();
+    assert_eq!(accepted.len(), 2);
+    let library = accepted
+        .iter()
+        .find(|file| file.name == "libmod_api.so")
+        .unwrap();
+    // The runtime slice's file is installed, not the copy the tool wrote.
+    assert_eq!(library.source, slice);
+    // A joined copy the slice doesn't hold is still refused.
+    assert!(verify(&built(b"different bytes")).is_err());
+}
+
+#[test]
+fn verify_packages_installs_unflattened_tree_and_refuses_traversal() {
+    let dir = tempfile::tempdir().unwrap();
+    let stage = Workspace::new(dir.path()).unwrap();
+    let work = stage.work();
+    let package = Package::at(&dir.path().join("package"));
+    fs::create_dir_all(&work).unwrap();
+    fs::create_dir_all(&package.runtime).unwrap();
+
+    let staged_root = work.join("sunrise-native-mods/sunrise_controllers");
+    let files = [
+        (
+            "sunrise-native-mods/sunrise_controllers/sunrise-mod.toml",
+            b"id = 'sunrise_controllers'\n".as_slice(),
+        ),
+        (
+            "sunrise-native-mods/sunrise_controllers/assets/sunrise_controllers/lang/en_us.json",
+            b"{}",
+        ),
+        (
+            "sunrise-native-mods/sunrise_controllers/data/sunrise_controllers/config.json",
+            b"{}",
+        ),
+        (
+            "sunrise-native-mods/sunrise_controllers/runtime/layout.json",
+            b"{}",
+        ),
+        ("sunrise-native-mods/sunrise_controllers/icon.png", b"PNG"),
+    ];
+    let mut package_files = Vec::new();
+    for (relative, bytes) in files {
+        let source = work.join(relative);
+        fs::create_dir_all(source.parent().unwrap()).unwrap();
+        fs::write(&source, bytes).unwrap();
+        package_files.push(tool::PackageFile {
+            source,
+            relative: PathBuf::from(relative),
+        });
+    }
+    assert!(staged_root.is_dir());
+
+    let mut built = tool::Built {
+        route: tool::CheckRoute::PrebuiltApi,
+        binary: work.join("sunrise-client"),
+        libraries: Vec::new(),
+        packages: package_files,
+        mods: Vec::new(),
+        records: Vec::new(),
+        internals: Default::default(),
+    };
+    let verified = stage.verify_packages(&built, &package).unwrap();
+    assert_eq!(verified.len(), files.len());
+
+    let dest = dir.path().join("published");
+    fs::create_dir_all(&dest).unwrap();
+    for entry in &verified {
+        entry.copy_into(&dest).unwrap();
+    }
+    for (relative, bytes) in files {
+        assert_eq!(fs::read(dest.join(relative)).unwrap(), bytes);
+    }
+
+    // Traversal, paths outside sunrise-native-mods/, and outside-root sources are refused.
+    for relative in ["../escape.png", "native-mods.json"] {
+        built.packages = vec![tool::PackageFile {
+            source: work.join("sunrise-native-mods/sunrise_controllers/icon.png"),
+            relative: PathBuf::from(relative),
+        }];
+        assert!(stage.verify_packages(&built, &package).is_err());
+    }
+
+    let outside = dir.path().join("outside.txt");
+    fs::write(&outside, b"nope").unwrap();
+    built.packages = vec![tool::PackageFile {
+        source: outside,
+        relative: PathBuf::from("sunrise-native-mods/sunrise_controllers/outside.txt"),
+    }];
+    assert!(stage.verify_packages(&built, &package).is_err());
 }

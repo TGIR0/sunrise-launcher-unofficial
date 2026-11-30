@@ -75,14 +75,25 @@ impl Job {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum JobAct {
     StopGameDownload,
+    /// Stops the preparation the player started.
+    StopPrepare,
+    /// Stops Play on its way to the game (its download, preparation and mod build).
+    StopStart,
+    StopLauncherUpdate,
+    /// Stops copying another launcher's profile into a new one.
+    StopImport,
     StopRegistryInstall,
     StopSourceBuild,
     StopNativeBuild,
     /// Cancels a build switch (`true`) or a provider switch.
     CancelSwitch(bool),
+    CancelHorizonImport,
     ShowNativeBuild,
+    ShowModInstall,
+    ShowGameLogs,
     ShowSwitch(bool),
     ShowLauncherUpdate,
+    ShowHorizonImport,
     Go(Page),
 }
 
@@ -151,12 +162,27 @@ impl Launcher {
         // A build switch prepares its build itself, and its own row says each step.
         let switching = jobs.iter().any(|job| job.key == "switch");
         if self.preparing && !switching {
-            jobs.push(prepare_job(
-                tr("Preparing the game"),
-                ["prepare", "prepare-java"],
-            ));
-        } else if self.starting_client.is_some() || self.play_admission.is_some() {
-            jobs.push(self.start_job());
+            let job = prepare_job(tr("Preparing the game"), ["prepare", "prepare-java"])
+                .show(JobAct::ShowGameLogs);
+            jobs.push(match &self.prepare_stop {
+                Some(stop) => stoppable(job, JobAct::StopPrepare, stop),
+                None => job,
+            });
+        } else if (self.starting_client.is_some() || self.play_admission.is_some())
+            && !self
+                .mods_state
+                .build
+                .as_ref()
+                .is_some_and(|run| run.for_play && run.running() && self.native_step.is_some())
+        {
+            let job = self.start_job().show(JobAct::ShowGameLogs);
+            // Only the admitted worker holds a stop; a pack's older start has none.
+            jobs.push(
+                match (&self.native_cancellation, self.starting_client.is_some()) {
+                    (Some(stop), true) => stoppable(job, JobAct::StopStart, stop),
+                    _ => job,
+                },
+            );
         }
     }
 
@@ -186,14 +212,13 @@ impl Launcher {
         if let Some(activity) = self.source_activity() {
             let step = activity.progress;
             let publishing = step == InstallProgress::Publishing;
-            let job = Job::new(
-                "source",
-                trf(
-                    "Building {mods}",
-                    &[("mods", &crate::mods::names(activity.names))],
-                ),
-            )
-            .step(if activity.stopping {
+            let mods = crate::mods::names(activity.names);
+            let title = if activity.update {
+                trf("Updating {mods}", &[("mods", &mods)])
+            } else {
+                trf("Installing {mods}", &[("mods", &mods)])
+            };
+            let job = Job::new("source", title).step(if activity.stopping {
                 tr("Stopping…").into()
             } else {
                 step_name(step)
@@ -203,7 +228,7 @@ impl Launcher {
                 eta: (!publishing && !activity.stopping)
                     .then(|| self.registry_eta())
                     .flatten(),
-                ..job
+                ..job.show(JobAct::ShowModInstall)
             };
             jobs.push(if publishing {
                 job
@@ -221,6 +246,7 @@ impl Launcher {
                     step_name(stage)
                 })
             };
+            let job = job.show(JobAct::ShowModInstall);
             jobs.push(match stage {
                 InstallProgress::Publishing => job,
                 _ => job.stop(JobAct::StopRegistryInstall, stopping),
@@ -229,17 +255,18 @@ impl Launcher {
         if let Some(run) = (self.mods_state.build.as_ref())
             .filter(|run| run.running() && self.native_step.is_some())
         {
-            let job = Job::new("native", tr("Building your mods"))
-                .measured(run.fraction())
-                .stop(JobAct::StopNativeBuild, false)
-                .show(JobAct::ShowNativeBuild);
-            jobs.push(match run.at() {
-                Some((at, total)) => job.step(trf(
-                    "{done} of {total}",
-                    &[("done", &at.to_string()), ("total", &total.to_string())],
-                )),
-                None => job,
-            });
+            let step = if run.stop_requested {
+                tr("Stopping…").to_owned()
+            } else {
+                run.step.clone()
+            };
+            jobs.push(
+                Job::new("native", tr("Building your mods"))
+                    .step(step)
+                    .measured(run.fraction())
+                    .stop(JobAct::StopNativeBuild, run.stop_requested)
+                    .show(JobAct::ShowNativeBuild),
+            );
         }
         if let Some((line, fraction)) = self.mods_change() {
             let job = Job::new("mods", line);
@@ -296,6 +323,30 @@ impl Launcher {
                 .measured(*fraction)
                 .show(JobAct::ShowLauncherUpdate),
             );
+            if let (Some(job), Some(stop)) = (jobs.last_mut(), &self.update_stop) {
+                job.stop = Some(JobAct::StopLauncherUpdate);
+                job.stopping = stop.is_stopped();
+                if job.stopping {
+                    job.step = Some(tr("Stopping…").into());
+                }
+            }
+        }
+        if let Some(import) = &self.instances.importing {
+            let stopping = import.cancel.is_stopped();
+            let job = Job::new(
+                "import-profile",
+                trf("Importing {name}", &[("name", &import.name)]),
+            )
+            .step(if stopping {
+                tr("Stopping…")
+            } else {
+                tr("Copying")
+            });
+            let job = match import.progress.fraction() {
+                Some(fraction) => job.measured(fraction),
+                None => job,
+            };
+            jobs.push(job.stop(JobAct::StopImport, stopping));
         }
         for tag in &self.removing {
             jobs.push(
@@ -317,6 +368,27 @@ impl Launcher {
         if self.ui.settings.storage_clearing() {
             jobs.push(Job::new("clear", tr("Clearing downloads")).show(JobAct::Go(Page::Settings)));
         }
+        if let Some(running) = &self.ui.sheets.horizon_import.running {
+            let finishing = running.progress.step == sunrise_launcher::carry_over::Step::Finishing;
+            let step = if running.cancelling {
+                tr("Cancelling…").to_string()
+            } else {
+                crate::sheets::horizon_import::progress_label(&running.progress)
+            };
+            let mut job = Job::new("horizon-import", tr("Importing from Horizon"))
+                .step(step)
+                .show(JobAct::ShowHorizonImport);
+            if let Some((fraction, _)) =
+                crate::sheets::horizon_import::progress_fraction(&running.progress)
+            {
+                job = job.measured(fraction);
+            }
+            jobs.push(if finishing {
+                job
+            } else {
+                job.stop(JobAct::CancelHorizonImport, running.cancelling)
+            });
+        }
         if let Some((what, line)) = self.servers.job() {
             let job = Job::new("server", what).show(JobAct::Go(Page::Hosting));
             jobs.push(match line {
@@ -334,16 +406,42 @@ impl Launcher {
                     stop.stop();
                 }
             }
+            JobAct::StopPrepare => self.halt(crate::launch_state::Halt::Prepare),
+            JobAct::StopStart => self.halt(crate::launch_state::Halt::Start),
+            JobAct::StopLauncherUpdate => {
+                if let Some(stop) = &self.update_stop {
+                    stop.stop();
+                }
+            }
+            JobAct::StopImport => {
+                if let Some(job) = &self.instances.importing {
+                    job.cancel.stop();
+                }
+            }
             JobAct::StopRegistryInstall => self.stop_registry_install(),
             JobAct::StopSourceBuild => self.stop_source(),
             JobAct::StopNativeBuild => self.stop_build(),
             JobAct::CancelSwitch(true) => self.cancel_switch(),
             JobAct::CancelSwitch(false) => self.cancel_provider_switch(),
-            JobAct::ShowNativeBuild => self.build_all(),
+            JobAct::CancelHorizonImport => self.cancel_horizon_import(),
+            JobAct::ShowNativeBuild | JobAct::ShowModInstall => self.show_build_logs(),
+            JobAct::ShowGameLogs => self.show_game_logs(),
             JobAct::ShowSwitch(build) => self.show_switch(build),
             JobAct::ShowLauncherUpdate => self.open_sheet(crate::sheets::Sheet::LauncherUpdate),
+            JobAct::ShowHorizonImport => self.open_horizon_import(),
             JobAct::Go(page) => self.navigate(page),
         }
+    }
+}
+
+/// `job` with its Stop, which says "Stopping…" once `stop` has been asked.
+fn stoppable(job: Job, act: JobAct, stop: &native_mods::Cancellation) -> Job {
+    let stopping = stop.is_stopped();
+    let job = job.stop(act, stopping);
+    if stopping {
+        job.step(tr("Stopping…"))
+    } else {
+        job
     }
 }
 

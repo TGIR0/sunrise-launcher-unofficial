@@ -9,12 +9,6 @@ use sunrise_launcher::{
 };
 
 impl Launcher {
-    /// Queue the saved profile's Play target, not the former dialog draft.
-    pub(super) fn profile_creation_download(&self, saved: &instances::Instance) -> Option<Release> {
-        let tag = self.target_version(saved.version.as_ref(), saved.channel)?;
-        self.release_to_install(tag)
-    }
-
     /// The exact build the profile will play, including an explicit pin.
     pub(super) fn target_version<'a>(
         &'a self,
@@ -58,6 +52,18 @@ impl Launcher {
         profile_build_choices(channel, self.game_releases(), &self.installed)
     }
 
+    /// The build the profile's saved choice names while it still plays another one: a choice
+    /// made in the build chooser that nothing has switched to yet. Play shows it as its
+    /// install action. None for a profile on its chosen build, one never played, a pack, or a
+    /// choice that can't be carried out (not installed, and nothing to download).
+    pub(crate) fn pending_build(&self, instance: &instances::Instance) -> Option<String> {
+        let active = display_active(&instance.home).ok()??;
+        let tag = pending_choice(instance, active.base(), |channel| {
+            self.channel_switch_target(channel).cloned()
+        })?;
+        (self.installed.contains(&tag) || self.release_to_install(&tag).is_some()).then_some(tag)
+    }
+
     /// The release to download for the Sunrise version `tag`, when it isn't installed.
     pub(super) fn release_to_install(&self, tag: &str) -> Option<Release> {
         let Load::Ready(releases) = &self.releases else {
@@ -67,6 +73,32 @@ impl Launcher {
             .then(|| releases.iter().find(|r| r.tag == tag && r.asset.is_some()))
             .flatten()
             .cloned()
+    }
+}
+
+/// The build `instance`'s saved choice names when it differs from `base`, the one it plays.
+/// A game pin names its build. Legacy native pins select a derived executable and cannot
+/// request a game build switch once there is a committed base. Following a channel the played build isn't on names that channel's
+/// newest build (`newest`); following the channel it is on is the update offer's business,
+/// not a pending choice, and a played build of no known channel never counts as different.
+fn pending_choice(
+    instance: &instances::Instance,
+    base: &str,
+    newest: impl FnOnce(Channel) -> Option<String>,
+) -> Option<String> {
+    if instance.kind == instances::Kind::Pack {
+        return None;
+    }
+    match &instance.version {
+        Some(pin) => (pin != base && !native_mods::is_native(pin)).then(|| pin.clone()),
+        None => {
+            let on = Channel::of_build(base)?;
+            if on == instance.channel {
+                None
+            } else {
+                newest(instance.channel)
+            }
+        }
     }
 }
 
@@ -197,6 +229,23 @@ impl Launcher {
             };
         }
         build_import::label(tag).unwrap_or_else(|| crate::sheets::build_name(tag))
+    }
+
+    /// [`Self::version_label`], with a Dev build's short commit after it: several Dev builds
+    /// can share a day, and a list of them should never show two alike.
+    pub(super) fn build_name_with_commit(&self, tag: &str) -> String {
+        let name = self.version_label(tag);
+        if instances::Channel::of_build(tag) != Some(instances::Channel::Dev) {
+            return name;
+        }
+        let commit = tag.rsplit_once('-').map_or(tag, |(_, sha)| sha);
+        trf(
+            "{build} · {commit}",
+            &[
+                ("build", &name),
+                ("commit", &sunrise_launcher::nightly::short_commit(commit)),
+            ],
+        )
     }
 }
 
@@ -449,7 +498,55 @@ mod tests {
     }
 
     #[test]
-    fn creation_download_uses_the_saved_copy_pin_instead_of_follow_latest() {
+    fn a_saved_choice_that_differs_from_the_played_build_is_pending() {
+        let played = "dev-2026-11-24-aaaaaaa";
+        let nightly = "nightly-2026-11-26-bbbbbbb".to_owned();
+        let pending = |profile: &instances::Instance| {
+            pending_choice(profile, played, |channel| {
+                (channel == Channel::Nightly).then(|| nightly.clone())
+            })
+        };
+        // On the build it plays, pinned or following its channel: nothing is pending.
+        assert_eq!(
+            pending(&home_profile("a", Channel::Dev, Some(played))),
+            None
+        );
+        assert_eq!(pending(&home_profile("b", Channel::Dev, None)), None);
+        assert_eq!(
+            pending(&home_profile(
+                "native",
+                Channel::Stable,
+                Some("native-aaaaaaa-123456789abc")
+            )),
+            None
+        );
+        // Another pin, or another channel (its newest build): that is pending.
+        let other = "dev-2026-11-20-ccccccc";
+        assert_eq!(
+            pending(&home_profile("c", Channel::Dev, Some(other))).as_deref(),
+            Some(other)
+        );
+        assert_eq!(
+            pending(&home_profile("d", Channel::Nightly, None)),
+            Some(nightly.clone())
+        );
+        // A channel with no build to name, a pack, and a played build of no channel.
+        assert_eq!(pending(&home_profile("e", Channel::Stable, None)), None);
+        let mut pack = home_profile("f", Channel::Nightly, None);
+        pack.kind = instances::Kind::Pack;
+        assert_eq!(pending(&pack), None);
+        assert_eq!(
+            pending_choice(
+                &home_profile("g", Channel::Nightly, None),
+                "imported",
+                |_| { Some(nightly.clone()) }
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn a_new_profile_targets_its_saved_pin_instead_of_follow_latest() {
         let saved = "nightly-2026-11-16-aaaaaaa".to_owned();
         let newest = "nightly-2026-11-20-bbbbbbb";
         let releases = [release(newest, true, true), release(&saved, true, true)];

@@ -3,8 +3,8 @@ use super::{details, FileRef, Kind, Project, Query, Source, SourceId, Version};
 use crate::i18n::{tr, trf};
 use serde_json::Value;
 
-pub(crate) const API: &str = "https://api.modrinth.com/v2";
-const SITE: &str = "https://modrinth.com";
+pub(crate) const API: &str = crate::config::MODRINTH_API;
+const SITE: &str = crate::config::MODRINTH_SITE;
 
 pub struct Modrinth;
 

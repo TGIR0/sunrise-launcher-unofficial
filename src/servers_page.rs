@@ -3,7 +3,7 @@
 //! action runs `sunrise-server` or calls the running server's control API (`sunrise_launcher::servers`).
 use super::line_edit::{self, Key, LineEdit};
 use super::*;
-use crate::frame::Reach as _;
+use crate::widgets::focus::Reach as _;
 use serde_json::Value;
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
@@ -63,9 +63,10 @@ pub(super) enum Field {
     /// The instance dialog's (`instances_page.rs`).
     InstanceName,
     InstanceGroup,
-    /// Home's Multiplayer section's (`multiplayer_page.rs`).
-    ServerName,
-    ServerAddress,
+    /// The new-profile dialog's "New group" popup.
+    NewGroup,
+    /// The new-profile dialog's search over the profiles of other launchers.
+    ImportSearch,
     /// The Launch panel's (`launch_page.rs`).
     PreLaunch,
     Wrapper,
@@ -122,6 +123,8 @@ pub(super) enum Event {
     Deleted {
         dir: PathBuf,
         result: Result<(), String>,
+        /// The trash's clock when the move started, for the toast's Undo.
+        since: i64,
     },
     Details {
         dir: PathBuf,
@@ -149,9 +152,11 @@ enum PublicLookup {
 
 /// The Create dialog's answers.
 pub(super) struct Create {
-    new_world: bool,
-    copy: Option<PathBuf>,
-    worlds: Vec<(String, PathBuf)>,
+    world: WorldChoice,
+    /// The player's worlds in every profile, the last played first.
+    worlds: Vec<CreateWorld>,
+    /// The dropdown that is open.
+    menu: Option<CreateMenu>,
     mode: &'static str,
     difficulty: &'static str,
     max_players: u32,
@@ -163,6 +168,36 @@ pub(super) struct Create {
     /// The glass dialog's friends let in, the first an operator (the light one types them in
     /// `Field::Players`).
     friends: Vec<String>,
+}
+
+/// What the new server's world is made from.
+#[derive(Clone, PartialEq)]
+enum WorldChoice {
+    New,
+    /// A copy of one of the player's worlds (its folder).
+    Copy(PathBuf),
+    /// A world file or folder the player picked.
+    Import(PathBuf),
+}
+
+/// One of the player's worlds, as the dialog's World dropdown lists it.
+struct CreateWorld {
+    /// Its name in the game's list.
+    name: String,
+    /// The profile it is in.
+    profile: String,
+    path: PathBuf,
+    /// Its mode and when it was last played.
+    hint: String,
+}
+
+/// The dropdowns of the Create dialog.
+#[derive(Clone, Copy, PartialEq)]
+enum CreateMenu {
+    World,
+    Mode,
+    Difficulty,
+    Who,
 }
 
 pub(super) fn stop_on_quit() {

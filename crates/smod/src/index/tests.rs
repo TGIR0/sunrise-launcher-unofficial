@@ -26,8 +26,8 @@ fn reads_the_sample_and_keeps_unknown_kinds() {
     let index = sample();
     assert_eq!(index.schema, SCHEMA);
     let kinds: Vec<&str> = index.projects.iter().map(|p| p.kind.name()).collect();
-    assert_eq!(kinds, ["mod", "modpack", "shader", "world"]);
-    assert_eq!(index.projects[3].kind, Kind::Other("world".into()));
+    assert_eq!(kinds, ["mod", "modpack", "world"]);
+    assert_eq!(index.projects[2].kind, Kind::Other("world".into()));
     let hud = index.project("coords_hud").unwrap();
     assert_eq!(
         hud.versions[0].capabilities.known(),
@@ -80,8 +80,6 @@ fn files_pass_against_their_entries() {
     assert_eq!(check(&index, "coords_hud", &smod), Ok(Trust::Verified));
     let spack = fixtures().join("cozy-1.0.0.spack");
     assert_eq!(check(&index, "cozy", &spack), Ok(Trust::Unsigned));
-    let sshader = fixtures().join("glow-1.0.0.sshader");
-    assert_eq!(check(&index, "glow", &sshader), Ok(Trust::Unsigned));
     let world = index.project("skyblock_start").unwrap();
     let e = check_file(&index, world, &world.versions[0], &spack).unwrap_err();
     assert!(e.contains("bytes"), "{e}");
@@ -200,7 +198,7 @@ fn with_hnmod() -> Index {
 fn a_project_with_no_usable_version_is_left_out_and_the_rest_loads() {
     let index = reread(&with_hnmod());
     let ids: Vec<&str> = index.projects.iter().map(|p| p.id.as_str()).collect();
-    assert_eq!(ids, ["coords_hud", "cozy", "glow", "skyblock_start"]);
+    assert_eq!(ids, ["coords_hud", "cozy", "skyblock_start"]);
     let reasons: Vec<(&str, Option<&str>)> = index
         .left_out
         .iter()
@@ -239,7 +237,7 @@ fn a_modpack_whose_mod_was_left_out_is_left_out_too() {
     let index = reread(&index);
     assert!(index.project("coords_hud").is_none());
     assert!(index.project("cozy").is_none());
-    assert!(index.project("glow").is_some());
+    assert!(index.project("skyblock_start").is_some());
     let cozy = index.left_out.iter().find(|l| l.id == "cozy").unwrap();
     assert!(cozy.reason.contains("not in the index"), "{}", cozy.reason);
 }
@@ -250,7 +248,7 @@ fn an_id_listed_twice_leaves_out_both() {
     let twin = index.projects[2].clone();
     index.projects.push(twin);
     let index = reread(&index);
-    assert!(index.project("glow").is_none());
+    assert!(index.project("skyblock_start").is_none());
     let twice = index
         .left_out
         .iter()

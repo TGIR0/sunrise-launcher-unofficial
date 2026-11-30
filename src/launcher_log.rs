@@ -1025,7 +1025,7 @@ mod tests {
                 fs::write(game.join("instances"), "not a directory").unwrap();
                 for proposed in ["Proposed Secret Name", "Q7"] {
                     let error = crate::instances::create(proposed, None).unwrap_err();
-                    let scrubbed = scrub(&error);
+                    let scrubbed = scrub(&error.to_string());
                     assert!(
                         !scrubbed.contains(proposed)
                             && !scrubbed.contains(&proposed.to_lowercase()),
@@ -1042,7 +1042,7 @@ mod tests {
                 );
                 let dup_create = crate::instances::create("OBSERVATORY BETA", None).unwrap_err();
                 assert!(
-                    !scrub(&dup_create)
+                    !scrub(&dup_create.to_string())
                         .to_ascii_lowercase()
                         .contains("observatory beta"),
                     "{dup_create:?}"
@@ -1095,7 +1095,7 @@ mod tests {
                 // Headless Play lookup without calling `instances::list()` hides display name and slug.
                 let profile = crate::instances::for_play(Some("Headless Secret")).unwrap();
                 let missing = profile.resolve_version(None).unwrap_err();
-                let scrubbed_missing = scrub(&missing);
+                let scrubbed_missing = scrub(&missing.to_string());
                 assert!(
                     !scrubbed_missing.contains("Headless Secret")
                         && scrubbed_missing.contains("26.3-9.9.9"),

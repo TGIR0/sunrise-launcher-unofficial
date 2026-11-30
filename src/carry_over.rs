@@ -1,25 +1,21 @@
-//! A Sunrise build's first start. The launcher before it (Sunrise's own, then the arismoko
-//! fork's: `identity::EARLIER`) left the player's settings, accounts and instances; they are
-//! copied into Sunrise's own folders, never moved, so the player keeps them and the earlier
-//! launcher keeps working. The earlier launcher's folders are only read.
+//! Opt-in import of a player's data from an earlier Horizon launcher (`identity::EARLIER`).
+//!
+//! Nothing is copied automatically at startup: startup only cleans up any partial `.carry-over`
+//! staging folder left by an older launcher without finishing it. After the window opens, a
+//! background worker checks whether Horizon data exists, measures what would come over, and
+//! imports it only if the player accepts. Horizon's own folders are only read, and existing
+//! Sunrise files are never overwritten.
 use crate::data_location::{self, Roots};
-use std::fs;
-use std::path::Path;
-use std::sync::Mutex;
-
-static STARTUP_ERROR: Mutex<Option<String>> = Mutex::new(None);
-
-/// The error from [`at_start`], if carrying over an earlier launcher's data failed.
-pub fn startup_error() -> Option<String> {
-    STARTUP_ERROR
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .clone()
-}
+use std::fmt;
+use std::fs::{self, File};
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 /// What a launcher folder holds that is the player's: settings, accounts (with the secrets file
-/// of a computer without a keychain), the instances' names and icons, the servers made in the
-/// launcher. Game builds, downloads, caches and logs are made again.
+/// of a computer without a keychain), the instances' names and icons, and servers. Game builds,
+/// downloads, caches and logs are made again.
 const LAUNCHER_STATE: [&str; 7] = [
     crate::paths::SETTINGS,
     "accounts.json",
@@ -30,193 +26,653 @@ const LAUNCHER_STATE: [&str; 7] = [
     "servers",
 ];
 
-/// What a game folder holds that the game makes again: its content cache (under the earlier
-/// launcher's name or this one's), compiled scripts and downloads. Not copied: a Horizon game
-/// folder's `.horizon-cache` is most of its files, and its entries are links into the earlier
-/// launcher's game builds, which a copy refuses.
+/// What a game folder holds that the game makes again: its content cache, compiled scripts and
+/// downloads. Not copied: a Horizon game folder's `.horizon-cache` is most of its files and
+/// contains links into the earlier launcher's builds.
 const GAME_CACHES: [&str; 4] = [".horizon-cache", ".sunrise-cache", "wasm-cache", "cache"];
 
-/// The file that says the stage holds the whole copy, written before the first rename.
-const COMPLETE: &str = "complete";
-
-/// All a start whose carry-over failed makes in the launcher folder: the instances list's lock
-/// and the caches. A launcher folder holding anything else is the player's and is never replaced,
-/// even something this list doesn't know (a theme, a saved skin, a publisher pin).
+/// Entries an earlier failed start left in a launcher folder; anything else is player data.
 const LEFT_BY_A_FAILED_START: [&str; 2] = [".instances.lock", "cache"];
 
-/// Where a launcher folder holding only [`LEFT_BY_A_FAILED_START`] goes while the copy takes
-/// its place.
+/// Where an older launcher moved a failed-start launcher folder while publishing a carry-over.
 const LEFTOVER: &str = ".carry-over-leftover";
 
-/// Runs [`carry_over`] on the player's folders before anything reads them, unless a home
-/// override or a moved Sunrise location decides where the data is. A failure is remembered in
-/// [`startup_error`] and reported to stderr so startup skips creating an empty root and the
-/// player can repair the earlier location and restart to retry.
-pub fn at_start() -> Result<(), String> {
-    *STARTUP_ERROR
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
-    let overridden = ["SUNRISE_LAUNCHER_HOME", "SUNRISE_HOME"]
-        .iter()
-        .any(|name| std::env::var_os(name).is_some_and(|v| !v.is_empty()));
-    if crate::identity::EARLIER.is_empty()
-        || overridden
-        || !matches!(data_location::configured_roots(), Ok(None))
-    {
+/// Optional override for manual testing and screenshot captures in a scratch environment.
+const HORIZON_DATA_ENV: &str = "SUNRISE_HORIZON_DATA_DIR";
+
+/// Cancellation token shared between the UI and the Horizon import worker.
+#[derive(Clone, Default)]
+pub struct Cancel(Arc<AtomicBool>);
+
+impl Cancel {
+    pub fn cancel(&self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.0.load(Ordering::Relaxed)
+    }
+}
+
+/// Which phase an accepted Horizon import is in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Step {
+    Scanning,
+    Copying,
+    Finishing,
+}
+
+/// Live progress reported by [`import_into`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Progress {
+    pub step: Step,
+    pub files_done: u64,
+    pub files_total: u64,
+    pub bytes_done: u64,
+    pub bytes_total: u64,
+}
+
+/// Summary of Horizon data found on disk, computed off the UI thread before offering import.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Preview {
+    pub source: Roots,
+    pub total_bytes: u64,
+    pub file_count: u64,
+    pub has_worlds: bool,
+    pub has_packs: bool,
+    pub has_mods: bool,
+    pub has_settings: bool,
+}
+
+/// Result of a completed Horizon import.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Outcome {
+    pub files_copied: u64,
+    pub bytes_copied: u64,
+}
+
+/// Typed failure for Horizon import detection and execution.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ImportError {
+    Cancelled,
+    NothingToImport,
+    Failed(String),
+}
+
+impl fmt::Display for ImportError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Cancelled => f.write_str(crate::i18n::tr("Import cancelled.")),
+            Self::NothingToImport => {
+                f.write_str(crate::i18n::tr("No Horizon data found to import."))
+            }
+            Self::Failed(error) => f.write_str(error),
+        }
+    }
+}
+
+impl std::error::Error for ImportError {}
+
+/// Cleans up any partial `.carry-over` staging directory, lock file, or empty failed-start
+/// leftover beside `launcher` without finishing an interrupted carry-over.
+/// Never reads, scans, or copies Horizon's folders.
+pub fn cleanup_partial_in(launcher: &Path) {
+    let stage = launcher.with_file_name(".carry-over");
+    if is_real_dir(&stage) {
+        match fs::remove_dir_all(&stage) {
+            Ok(()) => crate::launcher_log::line("Removed leftover .carry-over staging folder."),
+            Err(error) => crate::launcher_log::line(format!(
+                "Could not remove leftover .carry-over folder: {}",
+                crate::launcher_log::safe_error(&error.to_string())
+            )),
+        }
+    }
+    let lock = launcher.with_file_name(".carry-over.lock");
+    if is_real_file(&lock) {
+        let _ = fs::remove_file(&lock);
+    }
+    let leftover = launcher.with_file_name(LEFTOVER);
+    if is_real_dir(&leftover) && matches!(launcher_in_use(&leftover), Ok(false)) {
+        let _ = fs::remove_dir_all(&leftover);
+    }
+}
+
+/// Detects Horizon data for the current environment and computes its preview off the UI thread.
+/// Returns `None` when no Horizon data is present or when scratch home overrides are active
+/// without `SUNRISE_HORIZON_DATA_DIR`.
+pub fn detect_preview() -> Option<Preview> {
+    let (data, config) = default_search_roots()?;
+    detect_preview_in(&data, &config).ok().flatten()
+}
+
+/// Detects Horizon data under `data` / `config` and computes its [`Preview`].
+pub fn detect_preview_in(data: &Path, config: &Path) -> Result<Option<Preview>, ImportError> {
+    let Some(source) = find_earlier_roots(data, config)? else {
+        return Ok(None);
+    };
+    preview_roots(&source)
+}
+
+/// Computes what would be copied from `source` (worlds, packs, mods, settings) and its total size.
+pub fn preview_roots(source: &Roots) -> Result<Option<Preview>, ImportError> {
+    let mut summary = Preview {
+        source: source.clone(),
+        total_bytes: 0,
+        file_count: 0,
+        has_worlds: false,
+        has_packs: false,
+        has_mods: false,
+        has_settings: false,
+    };
+    for name in LAUNCHER_STATE {
+        let path = source.launcher.join(name);
+        let (files, bytes) = measure_tree(&path, &[])?;
+        if files > 0 {
+            summary.file_count += files;
+            summary.total_bytes += bytes;
+            summary.has_settings = true;
+        }
+    }
+    if is_real_dir(&source.game) {
+        let entries = fs::read_dir(&source.game)
+            .map_err(|e| ImportError::Failed(format!("{}: {e}", source.game.display())))?;
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            if GAME_CACHES.iter().any(|skip| name == *skip) {
+                continue;
+            }
+            let path = entry.path();
+            let (files, bytes) = measure_tree(&path, &[])?;
+            if files == 0 {
+                continue;
+            }
+            summary.file_count += files;
+            summary.total_bytes += bytes;
+            classify_game_entry(&name.to_string_lossy(), &path, &mut summary);
+        }
+    }
+    Ok((summary.file_count > 0).then_some(summary))
+}
+
+/// Imports Horizon data from `source` into `target` through a transient staging directory beside
+/// `target.launcher`. Cancelling stops copying and deletes the staging directory without changing
+/// either `source` or `target`. Existing files in `target` are never overwritten.
+pub fn import_into(
+    source: &Roots,
+    target: &Roots,
+    cancel: &Cancel,
+    mut progress: impl FnMut(Progress),
+) -> Result<Outcome, ImportError> {
+    if cancel.is_cancelled() {
+        return Err(ImportError::Cancelled);
+    }
+    progress(Progress {
+        step: Step::Scanning,
+        files_done: 0,
+        files_total: 0,
+        bytes_done: 0,
+        bytes_total: 0,
+    });
+    let preview = preview_roots(source)?.ok_or(ImportError::NothingToImport)?;
+    if cancel.is_cancelled() {
+        return Err(ImportError::Cancelled);
+    }
+    let stage_parent = target
+        .launcher
+        .parent()
+        .unwrap_or(target.launcher.as_path());
+    fs::create_dir_all(stage_parent)
+        .map_err(|e| ImportError::Failed(format!("{}: {e}", stage_parent.display())))?;
+    let stage = tempfile::Builder::new()
+        .prefix(".horizon-import-")
+        .tempdir_in(stage_parent)
+        .map_err(|e| ImportError::Failed(format!("{}: {e}", stage_parent.display())))?;
+    let staged = Roots {
+        launcher: stage.path().join("launcher"),
+        game: stage.path().join("game"),
+        build: stage.path().join("launcher"),
+    };
+    fs::create_dir_all(&staged.launcher)
+        .map_err(|e| ImportError::Failed(format!("{}: {e}", staged.launcher.display())))?;
+    fs::create_dir_all(&staged.game)
+        .map_err(|e| ImportError::Failed(format!("{}: {e}", staged.game.display())))?;
+
+    let mut state = CopyState {
+        progress: Progress {
+            step: Step::Copying,
+            files_done: 0,
+            files_total: preview.file_count,
+            bytes_done: 0,
+            bytes_total: preview.total_bytes,
+        },
+        cancel,
+        report: &mut progress,
+    };
+    (state.report)(state.progress.clone());
+
+    for name in LAUNCHER_STATE {
+        let from = source.launcher.join(name);
+        if from.exists() {
+            copy_cancellable(&from, &staged.launcher.join(name), &[], &mut state)?;
+        }
+    }
+    if is_real_dir(&source.game) {
+        copy_cancellable(&source.game, &staged.game, &GAME_CACHES, &mut state)?;
+    }
+    if state.cancel.is_cancelled() {
+        return Err(ImportError::Cancelled);
+    }
+    crate::relocation::prepare_paths(&staged, source, target).map_err(ImportError::Failed)?;
+    if state.cancel.is_cancelled() {
+        return Err(ImportError::Cancelled);
+    }
+
+    let files_copied = state.progress.files_done;
+    let bytes_copied = state.progress.bytes_done;
+    (state.report)(Progress {
+        step: Step::Finishing,
+        files_done: files_copied,
+        files_total: preview.file_count,
+        bytes_done: bytes_copied,
+        bytes_total: preview.total_bytes,
+    });
+    merge_tree(&staged.game, &target.game)?;
+    merge_launcher_state(&staged.launcher, &target.launcher)?;
+    Ok(Outcome {
+        files_copied,
+        bytes_copied,
+    })
+}
+
+struct CopyState<'a, F> {
+    progress: Progress,
+    cancel: &'a Cancel,
+    report: &'a mut F,
+}
+
+fn copy_cancellable<F: FnMut(Progress)>(
+    source: &Path,
+    dest: &Path,
+    skip: &[&str],
+    state: &mut CopyState<'_, F>,
+) -> Result<(), ImportError> {
+    if state.cancel.is_cancelled() {
+        return Err(ImportError::Cancelled);
+    }
+    let meta = match fs::symlink_metadata(source) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(ImportError::Failed(format!("{}: {e}", source.display()))),
+    };
+    if crate::native_cache::linked(&meta) {
         return Ok(());
     }
-    let (Some(data), Some(config)) = (dirs::data_dir(), dirs::config_dir()) else {
-        return Ok(());
-    };
-    if let Err(error) = carry_over(&data, &config) {
-        log_startup_failure(&error);
-        *STARTUP_ERROR
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(error.clone());
-        return Err(error);
+    if meta.is_dir() {
+        fs::create_dir_all(dest)
+            .map_err(|e| ImportError::Failed(format!("{}: {e}", dest.display())))?;
+        let entries = fs::read_dir(source)
+            .map_err(|e| ImportError::Failed(format!("{}: {e}", source.display())))?;
+        for entry in entries {
+            if state.cancel.is_cancelled() {
+                return Err(ImportError::Cancelled);
+            }
+            let entry =
+                entry.map_err(|e| ImportError::Failed(format!("{}: {e}", source.display())))?;
+            if skip.iter().any(|name| entry.file_name() == *name) {
+                continue;
+            }
+            copy_cancellable(&entry.path(), &dest.join(entry.file_name()), &[], state)?;
+        }
+    } else if meta.is_file() {
+        if let Some(parent) = dest.parent() {
+            fs::create_dir_all(parent)
+                .map_err(|e| ImportError::Failed(format!("{}: {e}", parent.display())))?;
+        }
+        copy_file_cancellable(source, dest, &meta, state)?;
     }
     Ok(())
 }
 
-/// Reports a startup carry-over failure locally on stderr and records only a path-free summary
-/// in the launcher log (carry-over runs before `launcher_log::init` registers private roots).
-fn log_startup_failure(error: &str) {
-    eprintln!("Could not copy the earlier launcher's data: {error}");
-    crate::launcher_log::line(format!(
-        "Could not copy the earlier launcher's data: {}",
-        crate::launcher_log::safe_error(error)
-    ));
+fn copy_file_cancellable<F: FnMut(Progress)>(
+    source: &Path,
+    dest: &Path,
+    meta: &fs::Metadata,
+    state: &mut CopyState<'_, F>,
+) -> Result<(), ImportError> {
+    let mut input = File::open(source)
+        .map_err(|e| ImportError::Failed(format!("{}: {e}", source.display())))?;
+    let mut output =
+        File::create(dest).map_err(|e| ImportError::Failed(format!("{}: {e}", dest.display())))?;
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        if state.cancel.is_cancelled() {
+            return Err(ImportError::Cancelled);
+        }
+        let n = input
+            .read(&mut buf)
+            .map_err(|e| ImportError::Failed(format!("{}: {e}", source.display())))?;
+        if n == 0 {
+            break;
+        }
+        output
+            .write_all(&buf[..n])
+            .map_err(|e| ImportError::Failed(format!("{}: {e}", dest.display())))?;
+        state.progress.bytes_done = state.progress.bytes_done.saturating_add(n as u64);
+    }
+    let _ = fs::set_permissions(dest, meta.permissions());
+    state.progress.files_done += 1;
+    (state.report)(state.progress.clone());
+    Ok(())
 }
 
-/// Copies the data of the first earlier launcher that has any into this launcher's folders under
-/// `data`, when neither this launcher's data folder nor its game folder exists yet. Earlier
-/// launchers' folders are looked for under `data`, or where their `location.json` under `config`
-/// moved them. Returns whether anything was copied.
-///
-/// Everything is copied into a stage beside the targets before publication. A later start
-/// resumes a finished stage and copies an unfinished one again from the beginning.
-pub fn carry_over(data: &Path, config: &Path) -> Result<bool, String> {
-    let launcher = crate::identity::launcher_folder_in(data);
-    let game = crate::identity::game_folder_in(data);
-    let stage = launcher.with_file_name(".carry-over");
-    let leftover = launcher.with_file_name(LEFTOVER);
-    // Lock-free fast paths so steady-state launches and clean installs with no earlier launcher
-    // never leave a `.carry-over.lock` dotfile behind. Check `game`/`launcher_in_use` before
-    // `!present(&stage)` so an in-progress publish that already renamed one target still takes
-    // the lock and rechecks everything underneath it.
-    if (present(&game)? || launcher_in_use(&launcher)?) && !present(&stage)? {
-        return Ok(false);
+/// Non-destructively merges `staged` into `target`: existing files in `target` stay untouched.
+fn merge_tree(staged: &Path, target: &Path) -> Result<(), ImportError> {
+    if !staged.is_dir() {
+        return Ok(());
     }
-    if !present(&stage)? && find_earlier_roots(data, config)?.is_none() {
-        return Ok(false);
-    }
-    // Shared startup leases allow two first-run launchers to enter carry-over together.
-    // Serialize the shared staging directory across read, copy, resume, publish, and cleanup.
-    let _lock =
-        data_location::lock_exclusive_blocking(&launcher.with_file_name(".carry-over.lock"))?;
-    if refuse_link(&stage)?.is_some() {
-        let marker = refuse_link(&stage.join(COMPLETE))?;
-        refuse_link(&stage.join("launcher"))?;
-        refuse_link(&stage.join("game"))?;
-        if marker.is_some_and(|m| m.is_file()) || first_rename_done(&stage, &launcher, &game) {
-            return resume(&stage, &launcher, &game, &leftover);
-        }
-        // A finished copy may have left an unmarked stage it couldn't remove.
-        if launcher.exists() && game.exists() {
-            settle(&stage);
+    fs::create_dir_all(target)
+        .map_err(|e| ImportError::Failed(format!("{}: {e}", target.display())))?;
+    for entry in fs::read_dir(staged)
+        .map_err(|e| ImportError::Failed(format!("{}: {e}", staged.display())))?
+    {
+        let entry = entry.map_err(|e| ImportError::Failed(format!("{}: {e}", staged.display())))?;
+        let from = entry.path();
+        let to = target.join(entry.file_name());
+        if from.is_dir() {
+            if !to.exists() {
+                move_entry(&from, &to)?;
+            } else if to.is_dir() {
+                merge_tree(&from, &to)?;
+            }
+        } else if !to.exists() {
+            move_entry(&from, &to)?;
         }
     }
-    if present(&game)? || launcher_in_use(&launcher)? {
-        return Ok(false);
-    }
-    let Some(source) = find_earlier_roots(data, config)? else {
-        return Ok(false);
-    };
-    if refuse_link(&stage)?.is_some() {
-        fs::remove_dir_all(&stage).map_err(|e| format!("{}: {e}", stage.display()))?;
-    }
-    let staged = Roots {
-        launcher: stage.join("launcher"),
-        game: stage.join("game"),
-        build: stage.join("launcher"),
-    };
-    fs::create_dir_all(&staged.launcher).map_err(|e| format!("{}: {e}", stage.display()))?;
-    let mut quiet = |_: &str| {};
-    for name in LAUNCHER_STATE {
-        let from = source.launcher.join(name);
-        if from.exists() {
-            data_location::copy_tree(&from, &staged.launcher.join(name), &[], &mut quiet)?;
-        }
-    }
-    data_location::copy_tree_except(&source.game, &staged.game, &[], &GAME_CACHES, &mut quiet)?;
-    let target = Roots {
-        launcher: launcher.clone(),
-        game: game.clone(),
-        build: launcher.clone(),
-    };
-    crate::relocation::prepare_paths(&staged, &source, &target)?;
-    // What a failed start left in the launcher folder goes aside before the marker, so a stage
-    // marked complete never meets a launcher folder it would have to step around. Another window
-    // can write the player's files there while the copy runs: then the copy is dropped.
-    let set_aside = match set_aside(&launcher, &leftover)? {
-        Some(moved) => moved,
-        None => {
-            discard(&stage);
-            return Ok(false);
-        }
-    };
-    // From here the stage holds the whole copy: a later start finishes the renames (`resume`)
-    // even if the original folders are no longer available.
-    // The marker is what a later start trusts: it must be on disk before a rename is.
-    let marker = stage.join(COMPLETE);
-    fs::File::create(&marker)
-        .and_then(|file| file.sync_all())
-        .map_err(|e| format!("{}: {e}", marker.display()))?;
-    data_location::sync_dir(&stage)?;
-    fs::rename(&staged.launcher, &launcher).map_err(|e| format!("{}: {e}", launcher.display()))?;
-    fs::rename(&staged.game, &game).map_err(|e| format!("{}: {e}", game.display()))?;
-    discard(&stage);
-    if set_aside {
-        remove_leftover(&leftover);
-    }
-    Ok(true)
+    Ok(())
 }
 
-/// Whether anything is at `path`, a broken link included.
-fn present(path: &Path) -> Result<bool, String> {
-    match fs::symlink_metadata(path) {
-        Ok(_) => Ok(true),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
-        Err(e) => Err(format!("{}: {e}", path.display())),
+/// Merges staged launcher state into `target`: structured JSON files (`instances.json`,
+/// `servers.json`, `settings.json`) are merged at the data level so existing Sunrise entries
+/// stay intact while Horizon's profiles, servers and unset settings come over, and
+/// `horizon_import_prompted = true` is persisted atomically.
+fn merge_launcher_state(staged: &Path, target: &Path) -> Result<(), ImportError> {
+    merge_instances_json(
+        &staged.join("instances.json"),
+        &target.join("instances.json"),
+    )?;
+    merge_servers_json(&staged.join("servers.json"), &target.join("servers.json"))?;
+    merge_settings_json(
+        &staged.join(crate::paths::SETTINGS),
+        &target.join(crate::paths::SETTINGS),
+    )?;
+    merge_tree(staged, target)?;
+    Ok(())
+}
+
+fn read_json_file(path: &Path) -> Option<serde_json::Value> {
+    let text = fs::read_to_string(path).ok()?;
+    serde_json::from_str(&text).ok()
+}
+
+fn write_json_atomic(
+    path: &Path,
+    value: &serde_json::Value,
+    private: bool,
+) -> Result<(), ImportError> {
+    let parent = path.parent().unwrap_or(Path::new("."));
+    fs::create_dir_all(parent)
+        .map_err(|e| ImportError::Failed(format!("{}: {e}", parent.display())))?;
+    let bytes = serde_json::to_vec_pretty(value).map_err(|e| ImportError::Failed(e.to_string()))?;
+    let mut temp = tempfile::Builder::new()
+        .prefix(".horizon-merge-")
+        .tempfile_in(parent)
+        .map_err(|e| ImportError::Failed(format!("{}: {e}", parent.display())))?;
+    #[cfg(unix)]
+    if private {
+        let _ = temp
+            .as_file()
+            .set_permissions(std::os::unix::fs::PermissionsExt::from_mode(0o600));
+    }
+    #[cfg(not(unix))]
+    let _ = private;
+    temp.write_all(&bytes)
+        .and_then(|()| temp.as_file().sync_all())
+        .map_err(|e| ImportError::Failed(format!("{}: {e}", path.display())))?;
+    temp.persist(path)
+        .map_err(|e| ImportError::Failed(format!("{}: {}", path.display(), e.error)))?;
+    Ok(())
+}
+
+/// Merges Horizon's `instances.json` into an existing Sunrise `instances.json` by instance id.
+fn merge_instances_json(staged: &Path, target: &Path) -> Result<(), ImportError> {
+    if !staged.is_file() || !target.is_file() {
+        return Ok(());
+    }
+    let (Some(mut dst), Some(src)) = (read_json_file(target), read_json_file(staged)) else {
+        return Ok(());
+    };
+    let (Some(dst_obj), Some(src_obj)) = (dst.as_object_mut(), src.as_object()) else {
+        return Ok(());
+    };
+    if let Some(src_instances) = src_obj
+        .get("instances")
+        .and_then(serde_json::Value::as_object)
+    {
+        let dst_instances = dst_obj
+            .entry("instances".to_string())
+            .or_insert_with(|| serde_json::json!({}));
+        if let Some(map) = dst_instances.as_object_mut() {
+            for (id, meta) in src_instances {
+                map.entry(id.clone()).or_insert_with(|| meta.clone());
+            }
+        }
+    }
+    for (key, value) in src_obj {
+        if key != "instances" {
+            dst_obj.entry(key.clone()).or_insert_with(|| value.clone());
+        }
+    }
+    write_json_atomic(target, &dst, false)
+}
+
+/// Appends non-duplicate server entries from Horizon's `servers.json` into Sunrise's.
+fn merge_servers_json(staged: &Path, target: &Path) -> Result<(), ImportError> {
+    if !staged.is_file() || !target.is_file() {
+        return Ok(());
+    }
+    let (Some(mut dst), Some(src)) = (read_json_file(target), read_json_file(staged)) else {
+        return Ok(());
+    };
+    let (Some(dst_entries), Some(src_entries)) = (dst.as_array_mut(), src.as_array()) else {
+        return Ok(());
+    };
+    for entry in src_entries {
+        let duplicate = dst_entries.iter().any(|existing| {
+            if entry.get("dir").is_some() {
+                existing.get("host") == entry.get("host") && existing.get("dir") == entry.get("dir")
+            } else {
+                existing == entry
+            }
+        });
+        if !duplicate {
+            dst_entries.push(entry.clone());
+        }
+    }
+    write_json_atomic(target, &dst, false)
+}
+
+/// Copies unset keys from Horizon's `settings.json` into Sunrise's and persists
+/// `horizon_import_prompted = true` atomically.
+fn merge_settings_json(staged: &Path, target: &Path) -> Result<(), ImportError> {
+    let mut dst = read_json_file(target)
+        .filter(serde_json::Value::is_object)
+        .unwrap_or_else(|| serde_json::json!({}));
+    if let Some(src_obj) = read_json_file(staged)
+        .as_ref()
+        .and_then(serde_json::Value::as_object)
+    {
+        if let Some(dst_obj) = dst.as_object_mut() {
+            for (key, value) in src_obj {
+                if key == "horizon_import_prompted" || value.is_null() {
+                    continue;
+                }
+                if dst_obj.get(key).is_none_or(serde_json::Value::is_null) {
+                    dst_obj.insert(key.clone(), value.clone());
+                }
+            }
+        }
+    }
+    if let Some(dst_obj) = dst.as_object_mut() {
+        dst_obj.insert(
+            "horizon_import_prompted".into(),
+            serde_json::Value::Bool(true),
+        );
+    }
+    write_json_atomic(target, &dst, true)
+}
+
+fn move_entry(from: &Path, to: &Path) -> Result<(), ImportError> {
+    if let Some(parent) = to.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| ImportError::Failed(format!("{}: {e}", parent.display())))?;
+    }
+    if fs::rename(from, to).is_ok() {
+        return Ok(());
+    }
+    if from.is_dir() {
+        merge_tree(from, to)
+    } else {
+        fs::copy(from, to).map_err(|e| ImportError::Failed(format!("{}: {e}", to.display())))?;
+        let _ = fs::remove_file(from);
+        Ok(())
     }
 }
 
-/// Whether `launcher` holds anything but failed-start leftovers or logs made by earlier versions.
-/// A link there, even a broken one, is treated as player data.
-fn launcher_in_use(launcher: &Path) -> Result<bool, String> {
+/// The folders of the earlier Horizon launcher on this computer, if there are any: where its
+/// profiles can be imported from one by one (`instances::import_launchers`).
+pub fn horizon_roots() -> Option<Roots> {
+    let (data, config) = default_search_roots()?;
+    find_earlier_roots(&data, &config).ok().flatten()
+}
+
+fn default_search_roots() -> Option<(PathBuf, PathBuf)> {
+    if let Some(dir) = std::env::var_os(HORIZON_DATA_ENV).filter(|v| !v.is_empty()) {
+        let dir = PathBuf::from(dir);
+        return Some((dir.clone(), dir));
+    }
+    let overridden = ["SUNRISE_LAUNCHER_HOME", "SUNRISE_HOME"]
+        .iter()
+        .any(|name| std::env::var_os(name).is_some_and(|v| !v.is_empty()));
+    if crate::identity::EARLIER.is_empty() || overridden {
+        return None;
+    }
+    Some((dirs::data_dir()?, dirs::config_dir()?))
+}
+
+fn classify_game_entry(name: &str, path: &Path, summary: &mut Preview) {
+    match name {
+        "saves" => summary.has_worlds = true,
+        "resourcepacks" | "shaderpacks" | "datapacks" | "sunrise-packs" | "horizon-packs"
+        | "ports" => summary.has_packs = true,
+        "mods"
+        | "sunrise-mods"
+        | "horizon-mods"
+        | "sunrise-native-mods"
+        | "horizon-native-mods"
+        | "sunrise-mods.txt"
+        | "horizon-mods.txt" => summary.has_mods = true,
+        "options.txt" => summary.has_settings = true,
+        "instances" => classify_instances(path, summary),
+        _ => {}
+    }
+}
+
+fn classify_instances(instances_dir: &Path, summary: &mut Preview) {
+    let Ok(entries) = fs::read_dir(instances_dir) else {
+        return;
+    };
+    for inst in entries.flatten() {
+        let Ok(children) = fs::read_dir(inst.path()) else {
+            continue;
+        };
+        for child in children.flatten() {
+            let name = child.file_name();
+            if name != "instances" {
+                classify_game_entry(&name.to_string_lossy(), &child.path(), summary);
+            }
+        }
+    }
+}
+
+fn measure_tree(path: &Path, skip: &[&str]) -> Result<(u64, u64), ImportError> {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((0, 0)),
+        Err(e) => return Err(ImportError::Failed(format!("{}: {e}", path.display()))),
+    };
+    if crate::native_cache::linked(&meta) {
+        return Ok((0, 0));
+    }
+    if meta.is_file() {
+        return Ok((1, meta.len()));
+    }
+    if !meta.is_dir() {
+        return Ok((0, 0));
+    }
+    let mut files = 0u64;
+    let mut bytes = 0u64;
+    for entry in
+        fs::read_dir(path).map_err(|e| ImportError::Failed(format!("{}: {e}", path.display())))?
+    {
+        let entry = entry.map_err(|e| ImportError::Failed(format!("{}: {e}", path.display())))?;
+        if skip.iter().any(|name| entry.file_name() == *name) {
+            continue;
+        }
+        let (f, b) = measure_tree(&entry.path(), &[])?;
+        files += f;
+        bytes += b;
+    }
+    Ok((files, bytes))
+}
+
+fn is_real_dir(path: &Path) -> bool {
+    fs::symlink_metadata(path)
+        .is_ok_and(|meta| meta.is_dir() && !crate::native_cache::linked(&meta))
+}
+
+fn is_real_file(path: &Path) -> bool {
+    fs::symlink_metadata(path)
+        .is_ok_and(|meta| meta.is_file() && !crate::native_cache::linked(&meta))
+}
+
+/// Whether `launcher` holds anything besides failed-start leftovers or logs.
+fn launcher_in_use(launcher: &Path) -> Result<bool, ImportError> {
     match fs::symlink_metadata(launcher) {
         Ok(meta) if crate::native_cache::linked(&meta) || !meta.is_dir() => return Ok(true),
         Ok(_) => {}
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-        Err(e) => return Err(format!("{}: {e}", launcher.display())),
+        Err(e) => return Err(ImportError::Failed(format!("{}: {e}", launcher.display()))),
     }
-    let entries = fs::read_dir(launcher).map_err(|e| format!("{}: {e}", launcher.display()))?;
-    for entry in entries {
-        let entry = entry.map_err(|e| format!("{}: {e}", launcher.display()))?;
+    for entry in fs::read_dir(launcher)
+        .map_err(|e| ImportError::Failed(format!("{}: {e}", launcher.display())))?
+    {
+        let entry =
+            entry.map_err(|e| ImportError::Failed(format!("{}: {e}", launcher.display())))?;
         let name = entry.file_name();
         if name == "logs" {
             let path = entry.path();
-            let meta =
-                fs::symlink_metadata(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+            let meta = fs::symlink_metadata(&path)
+                .map_err(|e| ImportError::Failed(format!("{}: {e}", path.display())))?;
             if !meta.is_dir() || crate::native_cache::linked(&meta) {
                 return Ok(true);
             }
-            let logs = fs::read_dir(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-            for log in logs {
-                let log = log.map_err(|e| format!("{}: {e}", path.display()))?;
-                let log_path = log.path();
-                let meta = fs::symlink_metadata(&log_path)
-                    .map_err(|e| format!("{}: {e}", log_path.display()))?;
+            for log in fs::read_dir(&path)
+                .map_err(|e| ImportError::Failed(format!("{}: {e}", path.display())))?
+            {
+                let log =
+                    log.map_err(|e| ImportError::Failed(format!("{}: {e}", path.display())))?;
+                let meta = fs::symlink_metadata(log.path())
+                    .map_err(|e| ImportError::Failed(format!("{}: {e}", log.path().display())))?;
                 if !meta.is_file()
                     || crate::native_cache::linked(&meta)
                     || !crate::launcher_log::is_rotation_file(&log.file_name())
@@ -234,176 +690,7 @@ fn launcher_in_use(launcher: &Path) -> Result<bool, String> {
     Ok(false)
 }
 
-/// Moves a launcher folder that holds only what a failed start left to `leftover`, so the copy
-/// can take its place. `Some(true)` when it was moved, `Some(false)` when there was none, and
-/// `None` when it is the player's: then it stays where it is. It is checked again once moved, so
-/// a file written into it just before the move puts it back.
-fn set_aside(launcher: &Path, leftover: &Path) -> Result<Option<bool>, String> {
-    if !present(launcher)? {
-        return Ok(Some(false));
-    }
-    if launcher_in_use(launcher)? {
-        return Ok(None);
-    }
-    if present(leftover)? {
-        // Only ever what an earlier start set aside; anything else there is left alone.
-        if launcher_in_use(leftover)? {
-            return Ok(None);
-        }
-        fs::remove_dir_all(leftover).map_err(|e| format!("{}: {e}", leftover.display()))?;
-    }
-    fs::rename(launcher, leftover).map_err(|e| format!("{}: {e}", launcher.display()))?;
-    if launcher_in_use(leftover)? {
-        fs::rename(leftover, launcher).map_err(|e| format!("{}: {e}", launcher.display()))?;
-        return Ok(None);
-    }
-    Ok(Some(true))
-}
-
-/// Removes what [`set_aside`] moved, once the copy is in its place. It is checked again first,
-/// and a failure leaves it for a later start.
-fn remove_leftover(leftover: &Path) {
-    match launcher_in_use(leftover) {
-        Ok(false) => {
-            if let Err(error) = fs::remove_dir_all(leftover) {
-                eprintln!("Could not remove {}: {error}", leftover.display());
-                crate::launcher_log::line(format!(
-                    "Could not remove leftover carry-over folder: {}",
-                    crate::launcher_log::safe_error(&error.to_string())
-                ));
-            }
-        }
-        Ok(true) => {
-            eprintln!(
-                "Kept {}: something besides caches was written to it.",
-                leftover.display()
-            );
-            crate::launcher_log::line(
-                "Kept leftover carry-over folder: something besides caches was written to it.",
-            );
-        }
-        Err(error) => {
-            eprintln!("{error}");
-            crate::launcher_log::line(format!(
-                "Could not inspect leftover carry-over folder: {}",
-                crate::launcher_log::safe_error(&error)
-            ));
-        }
-    }
-}
-
-/// Whether an unmarked stage (one a launcher before the marker, 1.0.0 or 1.0.1, left) is provably
-/// a finished copy. Those launchers copied everything, and made `launcher/` in the stage first,
-/// before renaming it into place and then `game/`: so a stage without `launcher/` but with
-/// `game/`, beside a launcher folder and no game folder, stopped between the two renames.
-/// Any other unmarked stage may be half a copy.
-fn first_rename_done(stage: &Path, launcher: &Path, game: &Path) -> bool {
-    launcher.is_dir()
-        && !game.exists()
-        && !stage.join("launcher").exists()
-        && stage.join("game").is_dir()
-}
-
-/// Finishes a copy that stopped between its two renames: each folder still in the stage whose
-/// target does not exist is renamed into place. A target that exists is never replaced, so saves
-/// already there stay as they are, and what is left in the stage is removed once both are there.
-fn resume(stage: &Path, launcher: &Path, game: &Path, leftover: &Path) -> Result<bool, String> {
-    let mut moved = false;
-    for (part, target) in [("launcher", launcher), ("game", game)] {
-        let from = stage.join(part);
-        if !from.is_dir() {
-            continue;
-        }
-        // A launcher folder that a failed start made after the copy was marked complete holds
-        // nothing of the player's: the copy goes in its place, not into a kept stage.
-        if part == "launcher" {
-            set_aside(target, leftover)?;
-        }
-        if !present(target)? {
-            fs::rename(&from, target).map_err(|e| format!("{}: {e}", target.display()))?;
-            moved = true;
-        }
-    }
-    if launcher.exists() && game.exists() {
-        settle(stage);
-        if leftover.exists() {
-            remove_leftover(leftover);
-        }
-    }
-    Ok(moved)
-}
-
-/// Ends a stage whose copy is over. When something in it did not go into place (its target
-/// already existed), the stage is kept as `.carry-over-kept-<UTC time>` beside it, with one line
-/// saying where; only a stage with nothing left in it is removed.
-fn settle(stage: &Path) {
-    let left: Vec<&str> = ["launcher", "game"]
-        .into_iter()
-        .filter(|part| stage.join(part).is_dir())
-        .collect();
-    if left.is_empty() {
-        return discard(stage);
-    }
-    let kept = stage.with_file_name(format!(
-        ".carry-over-kept-{}",
-        chrono::Utc::now().format("%Y%m%d-%H%M%S")
-    ));
-    match fs::rename(stage, &kept) {
-        Ok(()) => {
-            eprintln!(
-                "Kept {} ({}): the data folder it was copied for already existed, so it was not replaced.",
-                kept.display(),
-                left.join(", ")
-            );
-            crate::launcher_log::line(format!(
-                "Kept carry-over stage ({}): the data folder it was copied for already existed, so it was not replaced.",
-                left.join(", ")
-            ));
-        }
-        Err(error) => {
-            eprintln!("Could not keep {}: {error}", stage.display());
-            crate::launcher_log::line(format!(
-                "Could not keep carry-over stage: {}",
-                crate::launcher_log::safe_error(&error.to_string())
-            ));
-        }
-    }
-}
-
-/// Removes the stage of a finished copy. A failure is reported and leaves it for the next start.
-fn discard(stage: &Path) {
-    if let Err(error) = fs::remove_dir_all(stage) {
-        eprintln!(
-            "{}",
-            crate::i18n::trf(
-                "Could not remove {path}, left from copying the earlier launcher's data; the next start tries again: {error}",
-                &[
-                    ("path", &stage.display().to_string()),
-                    ("error", &error.to_string()),
-                ],
-            )
-        );
-        crate::launcher_log::line(format!(
-            "Could not remove carry-over stage; the next start tries again: {}",
-            crate::launcher_log::safe_error(&error.to_string())
-        ));
-    }
-}
-
-/// Returns `path`'s own metadata (without following links), refusing symlinks and junctions.
-fn refuse_link(path: &Path) -> Result<Option<fs::Metadata>, String> {
-    match fs::symlink_metadata(path) {
-        Ok(meta) if crate::native_cache::linked(&meta) => Err(crate::i18n::trf(
-            "Symbolic links and reparse points cannot be relocated: {path}",
-            &[("path", &path.display().to_string())],
-        )),
-        Ok(meta) => Ok(Some(meta)),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(format!("{}: {e}", path.display())),
-    }
-}
-
-fn find_earlier_roots(data: &Path, config: &Path) -> Result<Option<Roots>, String> {
+fn find_earlier_roots(data: &Path, config: &Path) -> Result<Option<Roots>, ImportError> {
     for &(old_launcher, old_game, location) in crate::identity::EARLIER {
         if let Some(roots) = earlier_roots(data, config, old_launcher, old_game, location)? {
             return Ok(Some(roots));
@@ -412,16 +699,15 @@ fn find_earlier_roots(data: &Path, config: &Path) -> Result<Option<Roots>, Strin
     Ok(None)
 }
 
-/// An earlier launcher's folders, when its launcher or game folder exists: where its
-/// `location.json` moved them, else its default folders under `data`.
 fn earlier_roots(
     data: &Path,
     config: &Path,
     launcher: &str,
     game: &str,
     location: &str,
-) -> Result<Option<Roots>, String> {
-    let moved = data_location::resolve_at(&config.join(location).join(crate::paths::LOCATION))?;
+) -> Result<Option<Roots>, ImportError> {
+    let moved = data_location::resolve_at(&config.join(location).join(crate::paths::LOCATION))
+        .map_err(ImportError::Failed)?;
     let roots = moved.unwrap_or_else(|| Roots {
         launcher: data.join(launcher),
         game: data.join(game),

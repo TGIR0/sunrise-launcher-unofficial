@@ -6,6 +6,7 @@ pub mod backend;
 pub mod browser;
 pub mod build_import;
 pub mod carry_over;
+pub use sunrise_launcher_config as config;
 pub mod data_location;
 pub mod datapacks;
 pub mod desktop;

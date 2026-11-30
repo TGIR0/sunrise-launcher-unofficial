@@ -1,6 +1,7 @@
 //! The Mods page's frame: the page it shows, its shared strip and header.
 
 use super::*;
+use crate::widgets::button::{button, Look, Size, Style};
 
 impl Launcher {
     /// The Mods screen for `self.ui.page`: Discover, Installed or a mod's page.
@@ -14,10 +15,6 @@ impl Launcher {
         let m = &mut self.mods_state;
         let find_focus = m
             .find_focus
-            .get_or_insert_with(|| cx.focus_handle().tab_index(0).tab_stop(true))
-            .clone();
-        let have_focus = m
-            .have_focus
             .get_or_insert_with(|| cx.focus_handle().tab_index(0).tab_stop(true))
             .clone();
         match self.ui.page {
@@ -41,8 +38,9 @@ impl Launcher {
                     if open.installed.is_some()
                         && (scope.profile != open.scope.profile || scope.home != open.scope.home)
                     {
-                        self.ui.page = Page::Installed;
-                        return self.installed(window, &have_focus, cx);
+                        // A profile change leaves an installed mod's page for Home.
+                        self.leave_details_to(Page::Home);
+                        return div().into_any_element();
                     }
                     if open.v2 {
                         self.mods_load_v2_page(open.id, open.from);
@@ -53,6 +51,11 @@ impl Launcher {
                         now.parent = open.parent;
                     }
                 }
+                let from = self
+                    .mods_state
+                    .open
+                    .as_ref()
+                    .map_or(Page::Home, |open| open.from);
                 let listing = self.mods_state.open.as_ref().and_then(|open| {
                     let Some(InstalledProject::Local(file)) = &open.installed else {
                         return None;
@@ -67,7 +70,7 @@ impl Launcher {
                         .as_ref()
                         .is_none_or(|open| open.source != source)
                     {
-                        self.inspect_nightly_from(source, false, Page::Installed);
+                        self.inspect_nightly_from(source, false, from, true);
                     }
                     self.nightly_project(cx)
                 } else {
@@ -75,7 +78,6 @@ impl Launcher {
                     self.project(cx)
                 }
             }
-            Page::Installed => self.installed(window, &have_focus, cx),
             Page::PackFind => self.pack_find(window, &find_focus, cx),
             Page::PackProject => self.pack_project(cx),
             _ => self.discover(window, &find_focus, cx),
@@ -131,55 +133,82 @@ impl Launcher {
         )
     }
 
-    /// Title, Discover/Installed switch and the search field, shared by both lists.
+    /// The Installed pages' head: the title with the way to Discover, the pack kinds as tabs on
+    /// Packs, then the search field (with Add from source on Mods).
     pub(super) fn mods_header(
         &mut self,
-        installed: bool,
         focus: &FocusHandle,
         window: &Window,
         cx: &mut Context<Self>,
     ) -> Div {
-        use ui::field_theme;
+        let packs = matches!(self.ui.page, Page::Packs | Page::PackFind);
+        let field = self.installed_search(packs, focus, window, cx);
+        let discover_page = if packs {
+            Page::PackFind
+        } else {
+            Page::Discover
+        };
+        let to_discover = button(
+            "alt-installed-discover",
+            tr("Discover"),
+            Look::new(Style::Ghost, Size::Medium).icon("compass-01"),
+        )
+        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+            this.choose_view(discover_page);
+            cx.notify();
+        }));
+        let toolbar = div()
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .child(field)
+            .when(!packs, |d| d.child(self.add_from_source_button(cx)));
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(12.))
+            .child(crate::widgets::nav::page_head(
+                tr("Installed"),
+                Some(to_discover.into_any_element()),
+            ))
+            .when(packs, |d| d.child(self.collection_tabs(cx)))
+            .child(toolbar)
+    }
+
+    /// The search field over what is installed: Mods, or the shelf of the pack kind on show.
+    fn installed_search(
+        &self,
+        packs: bool,
+        focus: &FocusHandle,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        use crate::widgets::field::field_theme;
         let t = field_theme(self.theme);
         let focused = focus.is_focused(window);
-        let packs = matches!(self.ui.page, Page::Packs | Page::PackFind);
-        let placeholder: SharedString = match (packs, installed) {
-            (false, false) => tr("Search mods…"),
-            (false, true) => tr("Search your mods…"),
-            (true, false) => match self.mods_state.packs.scope {
-                pack_discover::Scope::Resource => tr("Search resource packs…"),
-                pack_discover::Scope::Shader => tr("Search shader packs…"),
-                pack_discover::Scope::Data => tr("Search data packs…"),
-            },
-            (true, true) => match self.mods_state.shelf {
+        let placeholder: SharedString = if packs {
+            match self.mods_state.shelf {
                 Shelf::Resource => tr("Search your resource packs…"),
                 Shelf::Shader => tr("Search your shader packs…"),
                 Shelf::Data => tr("Search your data packs…"),
-            },
+            }
+        } else {
+            tr("Search your mods…")
         }
         .into();
-        let edit = if installed {
-            &self.mods_state.have
-        } else {
-            &self.mods_state.find
-        };
-        let field = crate::frame::input(focused)
-            .id(if installed {
-                "alt-mods-have"
-            } else {
-                "alt-mods-find"
-            })
+        let field = crate::widgets::field::field_box(focused, false)
+            .id("alt-mods-have")
             .track_focus(focus)
             .seen()
             .flex_1()
             .min_w(px(120.))
-            .h(px(tokens::ACTION))
+            .h(px(tokens::FIELD))
             .px(px(16.))
             .rounded(crate::tokens::r(crate::tokens::R_CARD))
             .text_size(px(tokens::BODY))
             .cursor_text()
             .child(line_edit::content_with(
-                edit,
+                &self.mods_state.have,
                 &t,
                 focused,
                 false,
@@ -194,89 +223,21 @@ impl Launcher {
                 })
             })
             .on_key_down(cx.listener(move |this, ev: &KeyDownEvent, window, cx| {
-                let packs_scope = this.ui.page == Page::PackFind;
                 let m = &mut this.mods_state;
-                let edit = if installed { &mut m.have } else { &mut m.find };
-                match line_edit::handle(edit, ev, cx) {
+                match line_edit::handle(&mut m.have, ev, cx) {
                     Key::Escape => window.blur(cx),
                     Key::Pass => return,
-                    Key::Enter if !installed && packs_scope => {
-                        this.pack_search();
-                    }
                     Key::Edited => {
-                        let text = edit.text().to_owned();
-                        if installed {
-                            m.row_filter.text = text;
-                            // A new filter is a new scope: nothing stays selected out of sight.
-                            m.selection.clear();
-                            m.anchor = None;
-                        } else {
-                            m.filters.text = text;
-                            m.limit = 0;
-                        }
+                        m.row_filter.text = m.have.text().to_owned();
+                        // A new filter is a new scope: nothing stays selected out of sight.
+                        m.selection.clear();
+                        m.anchor = None;
                     }
                     _ => {}
                 }
                 cx.stop_propagation();
                 cx.notify();
             }));
-        let field = if installed {
-            line_edit::mouse(field, cx, |this: &mut Launcher| &mut this.mods_state.have)
-        } else {
-            line_edit::mouse(field, cx, |this: &mut Launcher| &mut this.mods_state.find)
-        };
-        let sub_tabs = div()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .justify_between()
-            .gap_x(px(16.))
-            .gap_y(px(8.))
-            .border_b_1()
-            .border_color(palette().rule())
-            .child(
-                segmented(
-                    "alt-mods-tabs",
-                    [
-                        (
-                            "alt-mods-tab-installed",
-                            tr("Installed").into(),
-                            installed,
-                            if packs { Page::Packs } else { Page::Installed },
-                        ),
-                        (
-                            "alt-mods-tab-discover",
-                            tr("Discover").into(),
-                            !installed,
-                            if packs {
-                                Page::PackFind
-                            } else {
-                                Page::Discover
-                            },
-                        ),
-                    ],
-                    Launcher::choose_view,
-                    cx,
-                )
-                .seen(),
-            );
-        let toolbar = if installed && !packs {
-            div()
-                .flex()
-                .flex_wrap()
-                .items_center()
-                .gap(px(8.))
-                .child(field)
-                .child(self.add_from_source_button(cx))
-                .into_any_element()
-        } else {
-            div().flex().items_center().child(field).into_any_element()
-        };
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(12.))
-            .child(sub_tabs)
-            .child(toolbar)
+        line_edit::mouse(field, cx, |this: &mut Launcher| &mut this.mods_state.have)
     }
 }

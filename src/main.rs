@@ -10,11 +10,10 @@ mod account_chip;
 mod app;
 mod launcher_messages;
 mod launcher_play;
-mod logs_panel;
 mod updates;
 pub(crate) use widgets::*;
+mod assets;
 mod backdrop;
-mod blocks;
 mod build;
 mod build_mode;
 mod cat;
@@ -32,7 +31,6 @@ mod eta;
 mod frame;
 mod game_tools;
 mod github_mods_page;
-mod glass_ui;
 mod home;
 mod home_fit;
 mod home_mods;
@@ -46,6 +44,7 @@ mod launch_page;
 mod launch_state;
 mod line_edit;
 mod location_page;
+mod look;
 mod markdown;
 mod mcp;
 mod microsoft;
@@ -61,7 +60,6 @@ mod packs_page;
 mod paint;
 mod perf;
 mod picture_cache;
-mod plate;
 mod profile_builds;
 mod profile_delete;
 mod profile_dialog;
@@ -72,6 +70,7 @@ mod scrollbar;
 mod selectable;
 mod servers_page;
 mod settings;
+#[cfg(windows)]
 #[cfg(windows)]
 mod setup_page;
 mod sheets;
@@ -94,10 +93,10 @@ mod widgets;
 mod window_root;
 
 use gpui::{
-    actions, div, ease_out_quint, prelude::*, px, relative, size, Animation, AnimationExt,
-    AnyElement, App, Bounds, ClickEvent, Context, Div, ElementId, FocusHandle, FontWeight, Hsla,
-    KeyBinding, KeyDownEvent, Menu, MenuItem, PathPromptOptions, SharedString, Stateful,
-    Subscription, Window, WindowBounds, WindowOptions,
+    actions, div, prelude::*, px, relative, size, AnimationExt, AnyElement, App, Bounds,
+    ClickEvent, Context, Div, ElementId, FocusHandle, FontWeight, Hsla, KeyBinding, KeyDownEvent,
+    Menu, MenuItem, PathPromptOptions, SharedString, Stateful, Subscription, Window, WindowBounds,
+    WindowOptions,
 };
 use scrollbar::Scrollbar;
 use std::borrow::Cow;
@@ -214,6 +213,11 @@ struct Launcher {
     installing: Option<(String, backend::InstallPhase)>,
     /// Stops the game build download under way: its own, or the build switch's it serves.
     install_stop: Option<native_mods::Cancellation>,
+    /// Stops the preparation under way that the player started (Prepare in Play's menu). A build
+    /// switch's own preparation is stopped by the switch.
+    prepare_stop: Option<native_mods::Cancellation>,
+    /// Stops the launcher's own update download.
+    update_stop: Option<native_mods::Cancellation>,
     /// The status strip's list of work under way: open or folded, and the time left it measures.
     jobs: status_strip::Jobs,
     /// The confirmed builds whose removal is in progress.
@@ -292,8 +296,10 @@ struct Launcher {
     /// Its Friends over the internet panel (`internet.rs`).
     internet: internet::Internet,
     /// The window's own focus, so Tab reaches the controls when nothing else has the keyboard.
-    /// The toast last drawn (`toast`), by its number.
-    toast_seen: Option<(u64, bool)>,
+    /// The toasts last drawn, by number and whether each is sliding out, newest first.
+    toast_seen: Vec<(u64, bool)>,
+    /// The toasts' own view over this one (`toast::Layer`), drawn again when the stack changes.
+    toast_layer: Option<gpui::WeakEntity<toast::Layer>>,
     root_focus: FocusHandle,
     /// Microsoft accounts (accounts.json), the sign-in under way and what it last showed.
     accounts: Accounts,
@@ -309,7 +315,6 @@ struct Launcher {
     /// When page switches last checked every account's sign-in.
     auth_checked: Option<Instant>,
     sign_in_screen: launcher_play::SignInScreen,
-    sign_in_copies: owner_page::SignInCopies,
     auth_busy: HashMap<String, u64>,
     auth_next: u64,
     sign_in: Option<SignIn>,
@@ -338,7 +343,6 @@ struct Launcher {
     play_when_prepared: Option<(String, launcher_play::PlayIntent)>,
     /// Join a friend: the code typed on the Play page.
     friend_code: line_edit::LineEdit,
-    friend_focused: bool,
     friend_focus: FocusHandle,
     window_width: f32,
     window_height: f32,

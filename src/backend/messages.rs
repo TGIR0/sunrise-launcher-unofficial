@@ -73,6 +73,9 @@ pub enum Msg {
     /// A saved or default skin's file for the Skins tab, by the page's key for it and the
     /// number of the read that asked for it (none: it couldn't be read).
     SkinFile(String, u64, Option<Vec<u8>>),
+    /// The game's default skins read from the client jar at `.0` for the Skins tab: each by its
+    /// name, whether its arms are slim, and its picture (none: the jar couldn't be read).
+    DefaultSkins(PathBuf, Vec<(String, bool, Vec<u8>)>),
     /// The skin account `.0` wears, at URL `.1`, kept among its saved skins, or why not, and the
     /// list after.
     SkinKept(

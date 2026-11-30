@@ -68,6 +68,9 @@ fn api() -> String {
 /// Namespaces no mod may claim: vanilla's, the convention tags' (mods add
 /// to those, docs/modding/src/how-to/content-mods.md) and the game's own.
 const RESERVED_NAMESPACES: [&str; 3] = ["minecraft", "c", "sunrise"];
+/// Prefix reserved for Sunrise's built-in mods (`builtin = true`). Third-party registry mods
+/// cannot publish under it.
+pub const BUILTIN_PREFIX: &str = "sunrise_";
 /// A mod's saved settings, shared by native mods and modpack overrides.
 pub const STORAGE_DIR: &str = ".sunrise-mod-data";
 /// The largest manifest this build reads.
@@ -144,6 +147,21 @@ pub struct Manifest {
     pub jar: Vec<JarRef>,
     /// Exact build pins and support modules for a code mod.
     pub native: Option<Native>,
+    /// Statically linked built-in mod shipped with the game binary; carries no `[native]` source.
+    #[serde(default)]
+    pub builtin: bool,
+    /// Whether a built-in mod exports its Rust crate as a linkable library in the SDK.
+    /// Only valid when `builtin = true`; feature built-ins leave this `false` and never enter
+    /// the SDK.
+    #[serde(default)]
+    pub library: bool,
+    /// Whether this mod starts enabled when `sunrise-mods.txt` has no `mod.<id>` line (default `true`).
+    #[serde(default = "default_enabled_true")]
+    pub default_enabled: bool,
+    /// Legacy option keys in the game directory that enable this built-in mod once when
+    /// `sunrise-mods.txt` has no explicit preference for it yet. Accepted only with `builtin = true`.
+    #[serde(default)]
+    pub legacy_enabled_from: Vec<LegacyEnabledFrom>,
     /// A native mod's `runtime/` files, each with its SHA-512. Not pack data.
     #[serde(default)]
     pub runtime: Option<RuntimeTable>,
@@ -153,6 +171,21 @@ pub struct Manifest {
     /// Free-form values other mods read through `PackageInfo::property`.
     #[serde(default)]
     pub properties: std::collections::BTreeMap<String, Property>,
+}
+
+fn default_enabled_true() -> bool {
+    true
+}
+
+/// One legacy option key in the game directory that enables a built-in mod once
+/// when `sunrise-mods.txt` has no explicit preference for it yet.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct LegacyEnabledFrom {
+    /// Plain filename inside the game directory (e.g. `sunrise-extras.txt`).
+    pub file: String,
+    /// Key whose `:true` line enables the built-in mod (e.g. `mouseTweaks`).
+    pub key: String,
 }
 
 /// The most `[properties]` keys a manifest may declare.
@@ -439,14 +472,6 @@ impl Manifest {
         let m: Manifest = toml::from_str(text).map_err(|e| format!("{MANIFEST}: {e}"))?;
 
         Internal::check_all(&m.internals)?;
-        if !m.internals.is_empty() && m.native.is_none() {
-            return Err(format!("{MANIFEST}: internals need a [native] mod"));
-        }
-        if m.runtime.is_some() && m.native.is_none() {
-            return Err(format!(
-                "{MANIFEST}: a content mod has no code, so no [runtime]"
-            ));
-        }
         if reserved_mod_id(&m.id) {
             return Err(format!(
                 "{MANIFEST}: id {:?} is a reserved Windows device name",
@@ -457,6 +482,68 @@ impl Manifest {
             return Err(format!(
                 "{MANIFEST}: id {:?} is not [a-z0-9_]{{1,64}}",
                 m.id
+            ));
+        }
+        if m.library && !m.builtin {
+            return Err(format!(
+                "{MANIFEST}: library = true is only allowed on built-in mods (builtin = true)"
+            ));
+        }
+        if m.builtin {
+            if m.native.is_some() {
+                return Err(format!(
+                    "{MANIFEST}: a built-in mod cannot declare [native]"
+                ));
+            }
+            if m.served_by.is_some() {
+                return Err(format!(
+                    "{MANIFEST}: a built-in mod cannot declare served_by"
+                ));
+            }
+            if !m.internals.is_empty() {
+                return Err(format!(
+                    "{MANIFEST}: a built-in mod cannot declare internals"
+                ));
+            }
+            if m.runtime.is_some() {
+                return Err(format!(
+                    "{MANIFEST}: a built-in mod cannot declare [runtime]"
+                ));
+            }
+        }
+        if !m.legacy_enabled_from.is_empty() {
+            if !m.builtin {
+                return Err(format!(
+                    "{MANIFEST}: legacy_enabled_from is only allowed on built-in mods (builtin = true)"
+                ));
+            }
+            for entry in &m.legacy_enabled_from {
+                if entry.file.is_empty()
+                    || entry.file.contains('/')
+                    || entry.file.contains('\\')
+                    || entry.file == "."
+                    || entry.file == ".."
+                    || entry.file.contains('\0')
+                {
+                    return Err(format!(
+                        "{MANIFEST}: legacy_enabled_from file {:?} must be a plain filename",
+                        entry.file
+                    ));
+                }
+                if entry.key.is_empty() || entry.key.contains(':') || entry.key.contains('\n') {
+                    return Err(format!(
+                        "{MANIFEST}: legacy_enabled_from key {:?} must be non-empty without ':'",
+                        entry.key
+                    ));
+                }
+            }
+        }
+        if !m.internals.is_empty() && m.native.is_none() {
+            return Err(format!("{MANIFEST}: internals need a [native] mod"));
+        }
+        if m.runtime.is_some() && m.native.is_none() {
+            return Err(format!(
+                "{MANIFEST}: a content mod has no code, so no [runtime]"
             ));
         }
         if let Some(host) = &m.served_by {
@@ -692,9 +779,29 @@ impl Manifest {
         }
         Ok(m)
     }
+    /// Whether this manifest declares code (either a `[native]` mod or a `builtin = true` mod).
+    pub fn is_code(&self) -> bool {
+        self.native.is_some() || self.builtin
+    }
     /// The namespaces the mod's content owns: its id, then `namespaces`.
     pub fn owned_namespaces(&self) -> impl Iterator<Item = &str> {
         std::iter::once(self.id.as_str()).chain(self.namespaces.iter().map(String::as_str))
+    }
+    /// Refuses any registry declaration when `self` is a `side = "client"` built-in mod:
+    /// client-only built-ins must not alter `content_identity`.
+    pub fn client_builtin_declaration_for<'a>(
+        &self,
+        mut declared: impl Iterator<Item = (&'a str, &'a str)>,
+    ) -> Option<String> {
+        if !(self.builtin && self.side == Side::Client) {
+            return None;
+        }
+        let (kind, id) = declared.next()?;
+        Some(format!(
+            "{}: a side = \"client\" built-in mod declares the {kind} {id}, which adds registry \
+             entries; declare side = \"both\" or remove registry entries",
+            self.id
+        ))
     }
     /// The refusal of a `side = "server"` mod whose code declares registry content (one of
     /// `declared`, each its registry kind and id, in a namespace it owns), naming the mod, the
@@ -738,6 +845,11 @@ impl Package {
     /// The kind of this validated package, independent of its install folder.
     pub fn is_native(&self) -> bool {
         self.manifest.native.is_some()
+    }
+
+    /// Whether this package carries or backs compiled code (`[native]` or `builtin = true`).
+    pub fn is_code(&self) -> bool {
+        self.manifest.is_code()
     }
 
     /// Read a flat `.smod` or project folder, without executing native code.
@@ -903,6 +1015,9 @@ impl Package {
             icon,
             layouts: layouts.unwrap_or_default(),
         };
+        if package.manifest.builtin {
+            return Err("a built-in mod cannot be loaded from a .smod archive".into());
+        }
         if uses && !package.is_native() {
             return Err(format!("a content mod has no code, so no {USES_FILE}"));
         }
@@ -1131,6 +1246,9 @@ impl Package {
     pub fn write_files(manifest_text: &str, files: &[(&str, &[u8])]) -> Result<Vec<u8>, String> {
         use std::io::Write;
         let manifest = Manifest::parse(manifest_text)?;
+        if manifest.builtin {
+            return Err("a built-in mod cannot be packed as a .smod archive".into());
+        }
         let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
         let options = zip::write::SimpleFileOptions::default();
         let err = |e: zip::result::ZipError| e.to_string();
@@ -2571,5 +2689,91 @@ issues = \"http://example.org/issues\"
                 );
             }
         }
+    }
+
+    #[test]
+    fn builtin_manifest_rules_and_zip_refusal() {
+        let builtin = Manifest::parse(
+            "id = 'sunrise_controllers'\nname = 'Controller Support'\nversion = '1.0.0'\n\
+             builtin = true\ndefault_enabled = true\nlibrary = false\n",
+        )
+        .unwrap();
+        assert!(builtin.builtin);
+        assert!(builtin.default_enabled);
+        assert!(!builtin.library);
+        assert!(builtin.is_code());
+
+        let port = Manifest::parse(
+            "id = 'retro_port'\nname = 'Retro Port'\nversion = '1.0.0'\n\
+             builtin = true\ndefault_enabled = false\nlibrary = true\n",
+        )
+        .unwrap();
+        assert!(port.builtin);
+        assert!(!port.default_enabled);
+        assert!(port.library);
+
+        // A built-in cannot declare [native], served_by, or [runtime].
+        assert!(
+            Manifest::parse(
+                "id = 'sunrise_bad'\nname = 'Bad'\nversion = '1'\nbuiltin = true\n\
+                 [native]\ngame = '26.3'\nsunrise = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'\n\
+                 mixins = 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb'\n",
+            )
+            .is_err()
+        );
+        assert!(
+            Manifest::parse(
+                "id = 'sunrise_bad'\nname = 'Bad'\nversion = '1'\nbuiltin = true\nserved_by = 'host'\n",
+            )
+            .is_err()
+        );
+
+        // .smod archives refuse builtin = true manifests.
+        let err = Package::write_files(
+            "id = 'sunrise_bad'\nname = 'Bad'\nversion = '1'\nbuiltin = true\n",
+            &[],
+        )
+        .unwrap_err();
+        assert!(err.contains("built-in"), "{err}");
+    }
+
+    #[test]
+    fn library_flag_requires_builtin() {
+        let ok = "id = 'demo_lib'\nname = 'Demo Lib'\nversion = '1.0.0'\nside = 'both'\nbuiltin = true\nlibrary = true\n";
+        let m = Manifest::parse(ok).unwrap();
+        assert!(m.builtin && m.library);
+
+        let bad = "id = 'demo_lib'\nname = 'Demo Lib'\nversion = '1.0.0'\nside = 'both'\nlibrary = true\n";
+        let err = Manifest::parse(bad).unwrap_err();
+        assert!(
+            err.contains("library = true is only allowed on built-in mods"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn legacy_enabled_from_requires_builtin_and_valid_file_and_key() {
+        let ok = "id = 'sunrise_probe'\nname = 'Probe'\nversion = '0.1.0'\nside = 'client'\nbuiltin = true\ndefault_enabled = false\nlegacy_enabled_from = [{ file = 'sunrise-extras.txt', key = 'mouseTweaks' }]\n";
+        let m = Manifest::parse(ok).unwrap();
+        assert_eq!(m.legacy_enabled_from.len(), 1);
+        assert_eq!(m.legacy_enabled_from[0].file, "sunrise-extras.txt");
+        assert_eq!(m.legacy_enabled_from[0].key, "mouseTweaks");
+
+        let non_builtin = "id = 'third_probe'\nname = 'Probe'\nversion = '0.1.0'\nside = 'client'\nlegacy_enabled_from = [{ file = 'sunrise-extras.txt', key = 'mouseTweaks' }]\n";
+        assert!(
+            Manifest::parse(non_builtin)
+                .unwrap_err()
+                .contains("only allowed on built-in mods")
+        );
+
+        let bad_file = ok.replace("sunrise-extras.txt", "../options.txt");
+        assert!(
+            Manifest::parse(&bad_file)
+                .unwrap_err()
+                .contains("plain filename")
+        );
+
+        let bad_key = ok.replace("mouseTweaks", "bad:key");
+        assert!(Manifest::parse(&bad_key).unwrap_err().contains("non-empty"));
     }
 }

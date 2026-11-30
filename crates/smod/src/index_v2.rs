@@ -61,6 +61,13 @@ pub struct Collection {
     pub icon: String,
     /// Listed projects in the collection's own order.
     pub members: Vec<Member>,
+    /// How many times the collection itself was installed; absent when the registry doesn't say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub downloads: Option<u64>,
+    /// The HTTPS address a launcher fetches once per collection install so the registry can
+    /// count it; absent when the registry doesn't count installs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub counter: Option<String>,
 }
 
 /// One project in a collection, and whether it is picked when a player opens the collection.
@@ -119,6 +126,13 @@ pub struct Project {
     /// Expected signer workflow path (without `@ref`).
     pub workflow: String,
     pub releases: Vec<Release>,
+    /// How many times players installed the project; absent when the registry doesn't say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub downloads: Option<u64>,
+    /// The HTTPS address a launcher fetches once per install of the project so the registry can
+    /// count it; absent when the registry doesn't count installs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub counter: Option<String>,
 }
 
 /// One gallery screenshot entry on a project's page.

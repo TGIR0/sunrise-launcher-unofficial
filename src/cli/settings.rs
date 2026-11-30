@@ -2,12 +2,13 @@
 use super::*;
 
 /// The keys `settings` sets.
-pub(super) const SETTING_KEYS: [&str; 18] = [
+pub(super) const SETTING_KEYS: [&str; 19] = [
     "selected-version",
     "minecraft-dir",
     "server-dir",
     "prune-old-versions",
     "keep-versions",
+    // Accepted for older scripts although the redesign has no opening animation.
     "opening-animation",
     "cat",
     "game-architecture",
@@ -19,8 +20,10 @@ pub(super) const SETTING_KEYS: [&str; 18] = [
     "accent",
     "background",
     "scenery",
-    "panel-opacity",
     "reduced-graphics",
+    "header-align",
+    // Accepted for older scripts although the redesign's panels are solid.
+    "panel-opacity",
 ];
 
 pub(super) fn on_off(value: &str) -> Result<bool, String> {
@@ -49,6 +52,8 @@ pub(super) fn set_setting(s: &mut backend::Settings, key: &str, value: &str) -> 
                 ),
             }
         }
+        // The redesign has no opening animation; the choice is kept so an older settings file
+        // and a script that sets it keep working unchanged.
         "opening-animation" => s.skip_opening = !on_off(value)?,
         "cat" => s.cat = Some(on_off(value)?),
         "game-architecture" => {
@@ -86,20 +91,14 @@ pub(super) fn set_setting(s: &mut backend::Settings, key: &str, value: &str) -> 
             )?,
         },
         "scenery" => s.scenery_on = Some(on_off(value)?),
-        "panel-opacity" => {
-            let percent =
-                match value.trim() {
-                    "default" => None,
-                    value => Some(value.parse::<u8>().ok().filter(|n| *n <= 100).ok_or_else(
-                        || {
-                            tr("Enter a whole panel opacity percentage from 0 to 100, or default.")
-                                .to_string()
-                        },
-                    )?),
-                };
-            s.set_panel_opacity(percent);
-        }
+        // The redesign's panels are solid, so there is no opacity to set; any value is accepted
+        // and ignored, so a script written for the glass look doesn't start failing.
+        "panel-opacity" => {}
         "reduced-graphics" => s.reduced_graphics = Some(on_off(value)?),
+        "header-align" => {
+            s.header_align = backend::HeaderAlign::parse(value)
+                .ok_or_else(|| format!("{value}: say left, right, center-panel or center-window"))?
+        }
         "language" => {
             use sunrise_launcher::i18n::Language;
             s.language = match value.trim() {

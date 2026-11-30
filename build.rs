@@ -13,24 +13,8 @@ fn main() {
         }
     }
     let dir = std::env::var("CARGO_MANIFEST_DIR").unwrap_or_default();
-    // Microsoft sign-in in a local build: the fork's own Azure client ID from an untracked
-    // `launcher/.msa-client-id` (never committed), when the variable isn't set. Release builds
-    // set SUNRISE_MSA_CLIENT_ID from the repository variable instead. Watched only once it exists
-    // (a missing watched file would rerun this script on every build): after adding it, change
-    // build.rs or clean once.
-    let id_file = format!("{dir}/.msa-client-id");
-    if std::path::Path::new(&id_file).is_file() {
-        println!("cargo:rerun-if-changed={id_file}");
-    }
+    // Optional build-time override for `crates/config`'s built-in Microsoft OAuth client ID.
     println!("cargo:rerun-if-env-changed=SUNRISE_MSA_CLIENT_ID");
-    if std::env::var_os("SUNRISE_MSA_CLIENT_ID").is_none() {
-        if let Ok(id) = std::fs::read_to_string(&id_file) {
-            let id = id.trim();
-            if !id.is_empty() {
-                println!("cargo:rustc-env=SUNRISE_MSA_CLIENT_ID={id}");
-            }
-        }
-    }
     let icon = "sunrise.ico";
     let ico = format!("{dir}/assets/icons/{icon}");
     println!("cargo:rerun-if-changed={ico}");

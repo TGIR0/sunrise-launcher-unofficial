@@ -40,6 +40,7 @@ impl Servers {
 
     pub(super) fn finish_job(&mut self, result: Result<String, Problem>) {
         self.busy = None;
+        self.job_dir = None;
         self.polled = None;
         match result {
             Ok(note) if !note.is_empty() => self.note = Some(note),
@@ -74,9 +75,12 @@ impl Launcher {
 
     /// Called with the launcher's other work: what the background sent, and the next status poll.
     pub(crate) fn servers_tick(&mut self) -> bool {
-        // The Hosting page shows how friends reach the server beside it, whatever the tab.
-        let showing = self.ui.page == crate::frame::Page::Hosting;
-        let overview = showing && self.servers.open.is_some() && self.servers.tab == Tab::Overview;
+        // A server's page shows how friends reach it beside it, whatever the tab; Home's Servers
+        // tab shows each hosted server's status.
+        let on_page = self.ui.page == crate::frame::Page::Hosting;
+        let showing =
+            on_page || (self.ui.page == crate::frame::Page::Home && self.home_on_servers());
+        let overview = on_page && self.servers.open.is_some() && self.servers.tab == Tab::Overview;
         let mut changed = self.internet_tick(overview);
         if !overview && self.servers.public_lookup != PublicLookup::Idle {
             self.servers.reset_public_lookup();
@@ -88,18 +92,15 @@ impl Launcher {
         if !showing || self.servers.polling || !self.servers.loaded {
             return changed;
         }
-        let every = if self.servers.open.is_some() {
-            POLL_OPEN
-        } else {
-            POLL_LIST
-        };
+        let open = self.servers.open.clone().filter(|_| on_page);
+        let every = if open.is_some() { POLL_OPEN } else { POLL_LIST };
         if self.servers.polled.is_some_and(|at| at.elapsed() < every) {
             return changed;
         }
         self.servers.polled = Some(Instant::now());
         self.servers.polling = true;
         let tx = self.servers.tx.clone();
-        match self.servers.open.clone() {
+        match open {
             Some(dir) => {
                 let since = if self.servers.log_dir.as_ref() == Some(&dir) {
                     self.servers.log_next
@@ -168,7 +169,9 @@ impl Launcher {
                 s.polling = false;
                 let mut changed = false;
                 for (dir, status) in all {
-                    if s.open.as_ref() != Some(&dir) {
+                    // The open server's own poll reads its status, while its page is up.
+                    if s.open.as_ref() != Some(&dir) || self.ui.page != crate::frame::Page::Hosting
+                    {
                         changed |= s.note_status(dir, status);
                     }
                 }
@@ -198,8 +201,19 @@ impl Launcher {
                             "{name} is ready. Press Start, then give your friends the address below.",
                             &[("name", &entry.name)],
                         ));
+                        // Made from Home's Servers tab: its page opens, where Start is.
+                        if self.ui.page == crate::frame::Page::Home && self.home_on_servers() {
+                            self.navigate(crate::frame::Page::Hosting);
+                        }
                     }
-                    Err(p) => s.problem = Some(p),
+                    Err(p) => {
+                        // The dialog was closed while it ran: the page shows the problem, and a
+                        // toast says it where the player is.
+                        if s.create.is_none() {
+                            crate::toast::fail(p.message.to_string());
+                        }
+                        s.problem = Some(p);
+                    }
                 }
                 true
             }
@@ -226,7 +240,12 @@ impl Launcher {
                     false
                 }
             }
-            Event::Deleted { dir, result } => {
+            Event::Deleted { dir, result, since } => {
+                let name = s
+                    .list
+                    .iter()
+                    .find(|entry| entry.host.is_none() && entry.dir == dir)
+                    .map(|entry| entry.name.clone());
                 s.busy = None;
                 s.confirm_delete = false;
                 s.list = servers::list();
@@ -243,8 +262,15 @@ impl Launcher {
                     self.side_servers = s.list.clone();
                 }
                 match result {
-                    Ok(()) => s.note = Some(tr("Server moved to the trash.").into()),
+                    Ok(()) => {
+                        s.note = Some(tr("Server moved to the trash.").into());
+                        say_server_trashed(dir, name, since);
+                    }
                     Err(e) => s.problem = Some(Problem::plain(e)),
+                }
+                // Its page is gone with it: back to the tab it was opened from.
+                if self.ui.page == crate::frame::Page::Hosting && self.servers.open.is_none() {
+                    self.show_saved_servers();
                 }
                 true
             }
@@ -288,6 +314,14 @@ impl Launcher {
         }
     }
 
+    /// A restored server is back in the list (`toast::Then::Server`): the page and the
+    /// sidebar read it again.
+    pub(crate) fn servers_restored(&mut self) {
+        self.servers.list = servers::list();
+        self.servers.modes.clear();
+        self.side_servers = self.servers.list.clone();
+    }
+
     pub(super) fn find_server_public_address(&mut self) {
         if self.ui.page != crate::frame::Page::Hosting
             || self.servers.open.is_none()
@@ -328,4 +362,22 @@ impl Launcher {
             let _ = tx.send(Event::Pvp(on));
         });
     }
+}
+
+/// Says the server in `dir` is in the trash, with an Undo that puts its folder back and lists it
+/// again under `name` (its folder's name when the list didn't have one).
+fn say_server_trashed(dir: PathBuf, name: Option<String>, since: i64) {
+    let name = name.unwrap_or_else(|| {
+        dir.file_name()
+            .map_or_else(String::new, |n| n.to_string_lossy().into_owned())
+    });
+    let undo = crate::toast::Undo {
+        items: vec![sunrise_launcher::desktop_seams::restore::Trashed::at(
+            dir.clone(),
+            since,
+        )],
+        name: name.clone(),
+        then: crate::toast::Then::Server { name, dir },
+    };
+    crate::toast::say_trashed(tr("Server moved to the trash.").to_string(), undo);
 }

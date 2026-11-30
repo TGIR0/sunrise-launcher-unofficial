@@ -266,12 +266,18 @@ impl Installs {
         match event {
             Worker::Progress(step) => {
                 if let Some(run) = &mut self.running {
+                    run.details.progress(step);
                     run.stage = step;
                     run.eta.update(
                         crate::eta::install_stage_key(step),
                         stage_fraction(step),
                         Instant::now(),
                     );
+                }
+            }
+            Worker::Detail(detail) => {
+                if let Some(run) = &mut self.running {
+                    run.details.note(detail);
                 }
             }
             Worker::SourceRejected(id, error) => {
@@ -304,6 +310,7 @@ impl Installs {
                 let Some(run) = self.running.take() else {
                     return false;
                 };
+                self.last_details = Some(run.details.finish(&result));
                 let ready = result.is_ok();
                 if let Some(mut source) = run.source {
                     self.source_question.take();

@@ -10,29 +10,44 @@ use crate::backend;
 use crate::browser::sunrise::pack as registry_pack;
 use crate::launch::Launch;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+mod copy_options;
 mod create;
 mod delete;
 mod deletion_recovery;
 mod edit;
+mod foreign;
+mod groups;
 pub(crate) mod lifecycle;
 mod list;
+mod order;
 mod play;
 use crate::managed_play::{Profile as ManagedProfile, ReferencePublication};
 use crate::profile_txn::{durable, Identity, NameGate};
+pub use copy_options::CopyOptions;
 pub use create::*;
 pub use delete::*;
 pub use deletion_recovery::{interrupted_deletions, InterruptedDeletion};
 pub use edit::*;
+pub use foreign::{
+    create_importing, find_import, import_from, import_launchers, import_launchers_in,
+    import_sources, import_sources_in, read_import_folder, Contents as ImportContents, Foreign,
+    HorizonFolders, ImportLauncher, Progress as ImportProgress,
+};
+pub use groups::{
+    collapse_group, fold_profiles, group_choices, group_names, move_group, move_group_options,
+    rename_group, ungroup_group, GroupChoices,
+};
 use lifecycle::{initial_choices, GATES, INITIAL, RETIRED};
 #[cfg(test)]
 use list::list_snapshot_until;
 pub use list::*;
+pub use order::{move_options, move_profile};
 pub use play::*;
 
 /// The default instance's id: the game's home itself.
@@ -43,6 +58,57 @@ const OWN: &str = "instances";
 /// Where a new instance is put together, in the game's home (the same disk as [`OWN`], so
 /// moving it there is one rename). Never listed: an instance exists once it is whole.
 const STAGING: &str = ".new-instance";
+
+/// Why a profile could not be made, changed or read: the message the player reads, exactly as
+/// it was written. A newtype over that text, so the domain's functions say what they fail with
+/// while `?` still carries a `String` error in, and callers that keep strings get it back out.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProfileError(String);
+
+impl std::fmt::Display for ProfileError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for ProfileError {}
+
+impl From<String> for ProfileError {
+    fn from(message: String) -> Self {
+        Self(message)
+    }
+}
+
+impl From<&str> for ProfileError {
+    fn from(message: &str) -> Self {
+        Self(message.to_owned())
+    }
+}
+
+impl From<ProfileError> for String {
+    fn from(error: ProfileError) -> Self {
+        error.0
+    }
+}
+
+/// An error is its message: comparing it with the text it should say needs no unwrapping.
+impl PartialEq<str> for ProfileError {
+    fn eq(&self, message: &str) -> bool {
+        self.0 == message
+    }
+}
+
+impl PartialEq<&str> for ProfileError {
+    fn eq(&self, message: &&str) -> bool {
+        self.0 == *message
+    }
+}
+
+impl PartialEq<String> for ProfileError {
+    fn eq(&self, message: &String) -> bool {
+        &self.0 == message
+    }
+}
 
 /// The most a picture drawn as artwork (a profile's, a world's, a texture) is read: one a game
 /// or the launcher wrote is far smaller.
@@ -78,7 +144,7 @@ pub const PICTURE: &str = "icon.png";
 pub const PICTURE_SIDE: u32 = 128;
 
 /// Any image file's `bytes` as a picture: PNG, scaled down to fit [`PICTURE_SIDE`].
-pub fn picture(bytes: Vec<u8>) -> Result<Vec<u8>, String> {
+pub fn picture(bytes: Vec<u8>) -> Result<Vec<u8>, ProfileError> {
     crate::browser::images::fit_png(bytes, PICTURE_SIDE, 8192, 256 << 20).ok_or_else(|| {
         crate::i18n::tr("That file isn't a picture the launcher can read (PNG, JPEG, GIF, WebP).")
             .into()
@@ -86,16 +152,17 @@ pub fn picture(bytes: Vec<u8>) -> Result<Vec<u8>, String> {
 }
 
 /// Keeps `png` (made by [`picture`]) as the picture of the instance playing in `home`, or, with
-/// None, gives its picture to `to_trash`.
-pub fn set_picture(
+/// None, gives its picture to `to_trash`. `to_trash` may fail with any message type, so the
+/// desktop's own Trash helper, which fails with a `String`, can be passed as it is.
+pub fn set_picture<E: Into<ProfileError>>(
     home: &Path,
     png: Option<&[u8]>,
-    to_trash: &dyn Fn(&Path) -> Result<(), String>,
-) -> Result<(), String> {
+    to_trash: &dyn Fn(&Path) -> Result<(), E>,
+) -> Result<(), ProfileError> {
     let target = home.join(PICTURE);
     let Some(png) = png else {
         return if target.is_file() {
-            to_trash(&target)
+            to_trash(&target).map_err(Into::into)
         } else {
             Ok(())
         };
@@ -103,7 +170,7 @@ pub fn set_picture(
     fs::create_dir_all(home).map_err(|e| format!("{}: {e}", home.display()))?;
     let part = home.join("icon.png.part");
     fs::write(&part, png).map_err(|e| format!("{}: {e}", part.display()))?;
-    fs::rename(&part, &target).map_err(|e| format!("{}: {e}", target.display()))
+    fs::rename(&part, &target).map_err(|e| format!("{}: {e}", target.display()).into())
 }
 
 /// Makes the icon at `url` (a modpack's, from the source it was installed from) the picture of the
@@ -119,7 +186,7 @@ pub fn adopt_icon(home: &Path, url: &str) {
         .and_then(|f| fs::read(f).ok())
         .and_then(|b| picture(b).ok());
     if let Some(png) = png {
-        let _ = set_picture(home, Some(&png), &|_| Ok(()));
+        let _ = set_picture(home, Some(&png), &|_| Ok::<(), ProfileError>(()));
     }
 }
 
@@ -209,6 +276,28 @@ impl Instance {
 struct Store {
     #[serde(default)]
     instances: BTreeMap<String, Meta>,
+    /// The groups in the order the player put them in the sidebar. A group not listed (never
+    /// moved) comes after the listed ones, by name. Unreadable: no order.
+    #[serde(
+        default,
+        deserialize_with = "groups::tolerant",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    group_order: Vec<String>,
+    /// The groups folded in the sidebar, their profiles hidden under the heading.
+    #[serde(
+        default,
+        deserialize_with = "groups::tolerant",
+        skip_serializing_if = "BTreeSet::is_empty"
+    )]
+    collapsed_groups: BTreeSet<String>,
+    /// The whole profile list folded under its "Profiles" heading. Unreadable: not folded.
+    #[serde(
+        default,
+        deserialize_with = "groups::tolerant",
+        skip_serializing_if = "std::ops::Not::not"
+    )]
+    profiles_folded: bool,
     #[serde(flatten)]
     other: BTreeMap<String, serde_json::Value>,
 }
@@ -218,9 +307,9 @@ impl Store {
         Self::read(data).unwrap_or_default()
     }
 
-    fn read(data: &Path) -> Result<Store, String> {
+    fn read(data: &Path) -> Result<Store, ProfileError> {
         let path = data.join(FILE);
-        let error = |e: std::io::Error| format!("{FILE}: {e}");
+        let error = |e: std::io::Error| ProfileError(format!("{FILE}: {e}"));
         match fs::symlink_metadata(&path) {
             Ok(meta) if meta.is_file() && !crate::native_cache::linked(&meta) => (),
             Ok(_) => return Err(error(std::io::ErrorKind::InvalidInput.into())),
@@ -228,19 +317,21 @@ impl Store {
             Err(e) => return Err(error(e)),
         }
         let bytes = fs::read(path).map_err(error)?;
-        serde_json::from_slice(&bytes).map_err(|e| format!("{FILE}: {e}"))
+        serde_json::from_slice(&bytes).map_err(|e| ProfileError(format!("{FILE}: {e}")))
     }
 
-    fn save(&self, data: &Path) -> Result<(), String> {
+    fn save(&self, data: &Path) -> Result<(), ProfileError> {
         let bytes = serde_json::to_vec_pretty(self).map_err(|e| format!("{FILE}: {e}"))?;
         crate::profile_txn::durable::replace(data, &data.join(FILE), &bytes)
-            .map_err(|e| format!("{FILE}: {e}"))
+            .map_err(|e| ProfileError(format!("{FILE}: {e}")))
     }
 
-    fn mutate<T>(
+    /// Changes the saved choices under the lock and saves them. `change` fails with its own
+    /// error type (a [`ProfileError`] or a plain message), which the store's errors turn into.
+    fn mutate<T, E: From<ProfileError>>(
         data: &Path,
-        change: impl FnOnce(&mut Self) -> Result<T, String>,
-    ) -> Result<T, String> {
+        change: impl FnOnce(&mut Self) -> Result<T, E>,
+    ) -> Result<T, E> {
         Self::locked(data, |store| {
             let result = change(store)?;
             store.save(data)?;
@@ -248,17 +339,20 @@ impl Store {
         })
     }
 
-    fn locked<T>(
+    /// Runs `run` on the saved choices under the lock, without saving them.
+    fn locked<T, E: From<ProfileError>>(
         data: &Path,
-        run: impl FnOnce(&mut Self) -> Result<T, String>,
-    ) -> Result<T, String> {
+        run: impl FnOnce(&mut Self) -> Result<T, E>,
+    ) -> Result<T, E> {
         Self::under_lock(data, || {
-            Self::read(data).and_then(|mut store| run(&mut store))
+            Self::read(data)
+                .map_err(E::from)
+                .and_then(|mut store| run(&mut store))
         })?
     }
 
-    fn under_lock<T>(data: &Path, run: impl FnOnce() -> T) -> Result<T, String> {
-        let lock_error = |e: std::io::Error| format!("{FILE}: {e}");
+    fn under_lock<T>(data: &Path, run: impl FnOnce() -> T) -> Result<T, ProfileError> {
+        let lock_error = |e: std::io::Error| ProfileError(format!("{FILE}: {e}"));
         fs::create_dir_all(data).map_err(lock_error)?;
         let gate = data.join(".instances.lock");
         match fs::symlink_metadata(&gate) {
@@ -289,7 +383,7 @@ pub struct Incarnation {
 }
 
 impl Incarnation {
-    pub(crate) fn of(work: &Path, home: &Path) -> Result<Self, String> {
+    pub(crate) fn of(work: &Path, home: &Path) -> Result<Self, ProfileError> {
         let id = Identity::of(work)?;
         Ok(Self {
             work: id,
@@ -301,7 +395,7 @@ impl Incarnation {
         })
     }
 
-    fn at_detachment(self, instance: &Instance, detached: &Path) -> Result<(), String> {
+    fn at_detachment(self, instance: &Instance, detached: &Path) -> Result<(), ProfileError> {
         let inner = instance
             .home
             .strip_prefix(&instance.work)
@@ -312,16 +406,16 @@ impl Incarnation {
             detached.join(inner)
         };
         if Self::of(detached, &home).ok() != Some(self) {
-            return Err(lifecycle::changed());
+            return Err(lifecycle::changed().into());
         }
         Ok(())
     }
 
-    pub(crate) fn check(self, instance: &Instance, actual: Identity) -> Result<(), String> {
+    pub(crate) fn check(self, instance: &Instance, actual: Identity) -> Result<(), ProfileError> {
         if actual != self.home
             || (instance.work != instance.home && Identity::of(&instance.work)? != self.work)
         {
-            return Err(lifecycle::changed());
+            return Err(lifecycle::changed().into());
         }
         Ok(())
     }
@@ -329,11 +423,11 @@ impl Incarnation {
 
 /// Write the first profile choice before settings can be saved. An older launcher could have
 /// used the implicit Sunrise profile without ever writing `instances.json`.
-pub fn initialize_default() -> Result<(), String> {
+pub fn initialize_default() -> Result<(), ProfileError> {
     initialize_default_in(&backend::game_home(), &backend::data_dir())
 }
 
-fn initialize_default_in(game_home: &Path, data: &Path) -> Result<(), String> {
+pub(crate) fn initialize_default_in(game_home: &Path, data: &Path) -> Result<(), ProfileError> {
     use std::io::ErrorKind::NotFound;
     let missing = |p: &Path| fs::symlink_metadata(p).is_err_and(|e| e.kind() == NotFound);
     let empty = |p: &Path| match fs::read_dir(p) {
@@ -348,7 +442,7 @@ fn initialize_default_in(game_home: &Path, data: &Path) -> Result<(), String> {
     {
         return Ok(());
     }
-    Store::under_lock(data, || {
+    Store::under_lock(data, || -> Result<(), ProfileError> {
         use std::io::Write as _;
 
         let store = Store {
@@ -373,7 +467,7 @@ fn initialize_default_in(game_home: &Path, data: &Path) -> Result<(), String> {
             }
             Ok(())
         };
-        write().map_err(|e| format!("{FILE}: {e}"))
+        write().map_err(|e| ProfileError(format!("{FILE}: {e}")))
     })?
 }
 
@@ -406,7 +500,7 @@ pub struct Instance {
 impl Instance {
     /// Admit this exact profile before a mod-browser operation queues: the folder exists and
     /// its filesystem identity still matches the one listed with the instance.
-    pub(crate) fn admit(&self) -> Result<Identity, String> {
+    pub(crate) fn admit(&self) -> Result<Identity, ProfileError> {
         if self.kind == Kind::Default && self.incarnation.is_none() {
             fs::create_dir_all(&self.home).map_err(|e| format!("{}: {e}", self.home.display()))?;
         }
@@ -414,7 +508,7 @@ impl Instance {
         match self.incarnation {
             Some(expected) => expected.check(self, identity)?,
             None if self.kind == Kind::Default => (),
-            None => return Err(lifecycle::changed()),
+            None => return Err(lifecycle::changed().into()),
         }
         Ok(identity)
     }
@@ -430,15 +524,25 @@ impl Instance {
 
     /// The installed version this instance plays: an explicit request or pin wins, then the
     /// newest installed build on its channel, with an offline fallback.
-    pub fn resolve_version(&self, requested: Option<&str>) -> Result<String, String> {
+    /// The build this profile plays now: its active build once it was played (the one Play
+    /// starts, which a chosen build waiting for Install or Switch doesn't change), otherwise
+    /// the build it names, as [`Self::resolve_version`] finds it.
+    pub fn playing_version(&self) -> Result<String, ProfileError> {
+        match crate::managed_play::display_active(&self.home) {
+            Ok(Some(active)) => Ok(active.executable().to_owned()),
+            _ => self.resolve_version(None),
+        }
+    }
+
+    pub fn resolve_version(&self, requested: Option<&str>) -> Result<String, ProfileError> {
         match (requested, &self.version) {
             (None, Some(pinned)) => backend::resolve_version(Some(pinned)).map_err(|_| {
-                crate::i18n::trf(
+                ProfileError(crate::i18n::trf(
                     "{profile} uses {build}, which is not installed. Install it, or use Switch to choose another build.",
                     &[("profile", &self.name), ("build", pinned)],
-                )
+                ))
             }),
-            (Some(tag), _) => backend::resolve_version(Some(tag)),
+            (Some(tag), _) => backend::resolve_version(Some(tag)).map_err(ProfileError::from),
             (None, None) => {
                 let selected = backend::Settings::load().selected;
                 let (installed, nightly) = backend::play_installations(selected.as_deref());
@@ -451,7 +555,7 @@ impl Instance {
                         selected.as_ref().or(installed.first()),
                     )
                     .cloned()
-                    .ok_or_else(backend::no_version_installed)
+                    .ok_or_else(|| ProfileError(backend::no_version_installed()))
             }
         }
     }

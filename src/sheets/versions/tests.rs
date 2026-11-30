@@ -111,6 +111,9 @@ fn the_benchmark_scrolls_the_populated_build_picker_once_its_rows_arrive() {
         launcher.read_with(cx, |l, _| l.ui.sheet),
         Some(Sheet::Versions)
     );
+    // Home drew its loading placeholders, which breathe, until the picker covered them: the frame
+    // they had already asked for runs once, then only the wheel asks.
+    frame(cx);
     for _ in 0..5 {
         assert_eq!(frame(cx), 1, "the wheel looks after every frame");
         let (scrolling, timed, samples, offset) = read(cx);

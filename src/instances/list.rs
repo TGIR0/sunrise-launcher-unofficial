@@ -1,8 +1,8 @@
 //! Listing the instances, finding one by name or id, and the Play selection.
 use super::*;
 
-/// The instances, by the default game home and the launcher's data folder: Sunrise first, then
-/// by group and name.
+/// The instances, by the default game home and the launcher's data folder: by group and the
+/// player's order, then name. Sunrise is first until it is moved.
 pub fn list() -> Vec<Instance> {
     let out = list_in(&backend::game_home(), &backend::data_dir());
     register_profile_names(&out);
@@ -236,11 +236,12 @@ pub(super) fn list_snapshot_until(
             crate::elog!("Sunrise: instances.json is not saved: {error}");
         }
     }
-    let mut out: Vec<Instance> = found
+    let mut out: Vec<(Option<u32>, Instance)> = found
         .into_iter()
         .map(|(id, name, kind, work, home)| {
             let meta = store.instances.get(&id).cloned().unwrap_or_default();
-            Instance {
+            let order = meta.order;
+            let instance = Instance {
                 name: meta.name.unwrap_or(name),
                 icon: meta.icon,
                 group: meta.group,
@@ -261,11 +262,34 @@ pub(super) fn list_snapshot_until(
                     .flatten(),
                 work,
                 home,
-            }
+            };
+            (order, instance)
         })
         .collect();
-    out[1..].sort_by_key(|i| (i.group.clone(), i.name.to_lowercase()));
-    Some(out)
+    // By group, then the player's own order (the ones never moved come after, by name). The
+    // groups sit in the order the player gave them, ungrouped profiles first and a group never
+    // moved after those, by name. The default profile is placed like the rest, but until it is
+    // first moved or put in a group it stays first, as it always was.
+    let group_order = store.group_order.clone();
+    out.sort_by_key(|(order, i)| {
+        (
+            !(i.kind == Kind::Default && order.is_none() && i.group.is_none()),
+            groups::group_rank(&group_order, i.group.as_deref()),
+            i.group.clone(),
+            order.is_none(),
+            order.unwrap_or(0),
+            i.name.to_lowercase(),
+        )
+    });
+    Some(out.into_iter().map(|(_, i)| i).collect())
+}
+
+/// The default profile of `all`, which is no longer always the first of them.
+fn default_of(all: &[Instance]) -> Instance {
+    all.iter()
+        .find(|i| i.kind == Kind::Default)
+        .unwrap_or(&all[0])
+        .clone()
 }
 
 /// The instance an id, a name (any case) or a pack's folder name names.
@@ -309,7 +333,7 @@ pub fn selected() -> Instance {
     backend::Settings::load()
         .instance
         .and_then(|id| all.iter().find(|i| i.id == id).cloned())
-        .unwrap_or_else(|| all[0].clone())
+        .unwrap_or_else(|| default_of(&all))
 }
 
 /// The saved selection when it names an instance that isn't listed any more: a pack an earlier
@@ -354,7 +378,7 @@ pub(super) fn selection_in(all: &[Instance], saved: Option<&str>) -> Result<Inst
     }
     Ok(saved
         .and_then(|id| all.iter().find(|i| i.id == id).cloned())
-        .unwrap_or_else(|| all[0].clone()))
+        .unwrap_or_else(|| default_of(all)))
 }
 
 pub fn select(query: &str) -> Result<Instance, String> {

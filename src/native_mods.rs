@@ -17,7 +17,9 @@ mod bundle;
 mod live_log;
 use build_log::log_warning;
 pub(crate) use build_log::root;
-pub use build_log::{clear_log, compiling as compiling_mod, failure, log_path, Refusal, CANCELLED};
+pub use build_log::{
+    clear_log, compiling as compiling_mod, failure, log_path, previous_log_path, Refusal, CANCELLED,
+};
 
 /// Appends scrubbed `message` (with a newline) to the native build log.
 pub fn append_log(message: &str) -> Result<(), String> {
@@ -289,6 +291,7 @@ fn logged_then<T, E: std::fmt::Display + From<String>>(
     // failure only stops cache stamping for explicit builds. Automatic selection requires a held
     // cache for its catalog and can refuse instead of accessing an unsafe tree.
     let cache = build_lease(cancellation, waiting)?.map_err(cache_error);
+    build_log::rotate_log()?;
     clear_log()?;
     if let Err(warning) = &cache {
         log_warning(warning);
@@ -331,15 +334,11 @@ fn blamed_text(failed: tool::Failure) -> String {
                 &[("error", &failed.error)],
             );
         }
-        // A build script refused by a tool made before mods could run them: map to the typed
-        // refusal so the UI still identifies the affected mod without rejecting scripts in newer tools.
+        // A build script refused by a tool made before mods could run them: blame the mod's
+        // compile step so the UI still identifies it without carrying a retired Refusal variant.
         Some(tool::Blame {
             mod_id,
-            kind: tool::BlameKind::BuildScript,
-        }) => Refusal::BuildScript { mod_id }.to_string(),
-        Some(tool::Blame {
-            mod_id,
-            kind: tool::BlameKind::Compile,
+            kind: tool::BlameKind::Compile | tool::BlameKind::BuildScript,
         }) => failure(&compiling_mod(&mod_id), tr("see the build log"), &[], &[]),
         Some(tool::Blame {
             mod_id,
@@ -404,17 +403,14 @@ fn lock_missing_manifests(
 /// that held something before and fails with a plain tool failure or outputs that don't verify,
 /// once the compiler tree is proved gone, is emptied and built cold one more time
 /// (`retry_cold` allows it once).
-fn run_compile_attempt(
+fn run_compile_attempt<T>(
     attempt: &CompileAttempt<'_, '_>,
     workspace: &mut workspace::Workspace,
     mut before_build: impl FnMut(&Path) -> Result<(), Failed>,
     on_mod: &dyn Fn(&str, usize, usize),
     blame: impl Fn(tool::Failure) -> Failed,
-    mut verify: impl FnMut(
-        &workspace::Workspace,
-        &tool::Built,
-    ) -> Result<Vec<workspace::Library>, String>,
-) -> Result<(tool::Built, Vec<workspace::Library>), Failed> {
+    mut verify: impl FnMut(&workspace::Workspace, &tool::Built) -> Result<T, String>,
+) -> Result<(tool::Built, T), Failed> {
     lock_missing_manifests(attempt, workspace)?;
     loop {
         let work = workspace.work();
@@ -530,10 +526,17 @@ pub fn cache_error(error: crate::storage::Error) -> String {
 /// off in `sunrise-mods.txt` like any mod.
 pub const INSTALLED: &str = sunrise_launcher_smod::mod_list::NATIVE_DIR;
 
-/// The native mods turned on in the game folder `home`, unpacked into a folder [`build`] takes.
-/// Each flat `.smod` passes the registry's shared package boundary; no code is run.
-pub fn installed_mods(home: &Path) -> Result<PathBuf, Failed> {
-    stage_allowed(home, &root().join("installed.incoming"))
+/// Stages the native mods turned on in `home` into a per-build temporary directory under
+/// [`root`], returning the directory guard alongside the staged `mods` folder. Callers must hold
+/// the build lease so concurrent builds never overwrite each other's inputs.
+fn stage_build_input(home: &Path) -> Result<(tempfile::TempDir, PathBuf), Failed> {
+    fs::create_dir_all(root()).map_err(|e| e.to_string())?;
+    let input = tempfile::Builder::new()
+        .prefix(".native-input-")
+        .tempdir_in(root())
+        .map_err(|e| e.to_string())?;
+    let folder = stage_allowed(home, &input.path().join("mods"))?;
+    Ok((input, folder))
 }
 
 /// A native package turned on in a game folder whose file neither came verified from the
@@ -583,9 +586,9 @@ fn no_mods_to_build() -> &'static str {
     tr("There are no mods to build. Add a mod to this profile's mods folder first.")
 }
 
-/// [`installed_mods`] into `out`, which it empties first. With `allowed`, a package whose
-/// file's SHA-256 isn't in it stops the staging with [`Failed::Unreviewed`], naming every such
-/// package; planning reads packages without it, since it runs none of their code.
+/// Unpacks the native mods turned on in `home` into `out`, which it empties first. With `allowed`,
+/// a package whose file's SHA-256 isn't in it stops the staging with [`Failed::Unreviewed`],
+/// naming every such package; planning reads packages without it, since it runs none of their code.
 pub(crate) fn stage_installed(
     home: &Path,
     out: PathBuf,
@@ -1192,13 +1195,10 @@ pub fn compile_failed_mod<'a>(error: &str, ids: &'a [String]) -> Option<&'a Stri
 /// holds that refusal word for word (the build log keeps it).
 pub fn refused_mod<'a>(error: &str, ids: &'a [String]) -> Option<(&'a String, Refusal)> {
     ids.iter().find_map(|id| {
-        [
-            Refusal::BuildScript { mod_id: id.clone() },
-            Refusal::Features { mod_id: id.clone() },
-        ]
-        .into_iter()
-        .find(|refusal| error.contains(&refusal.to_string()))
-        .map(|refusal| (id, refusal))
+        let refusal = Refusal::Features { mod_id: id.clone() };
+        error
+            .contains(&refusal.to_string())
+            .then_some((id, refusal))
     })
 }
 
@@ -1601,10 +1601,9 @@ fn resolve_build_dependencies(
     side: sunrise_launcher_smod::manifest::Side,
     overrides: &dependencies::Overrides,
 ) -> Result<(Vec<String>, dependencies::Resolution), String> {
-    let settings = sunrise_launcher_smod::mod_list::ModList::load(instance);
+    let settings = sunrise_launcher_smod::mod_list::ModList::load(instance).active_enabled();
     let content: Vec<_> =
-        sunrise_launcher_smod::selection::content_packages(instance, &settings.enabled, &[])
-            .collect();
+        sunrise_launcher_smod::selection::content_packages(instance, &settings, &[]).collect();
     let applicable: Vec<_> = mods
         .iter()
         .map(|bundle| &bundle.manifest)
@@ -1740,6 +1739,22 @@ fn timed(step: &str, since: std::time::Instant) -> Result<(), Failed> {
     Ok(())
 }
 
+/// Ends the launcher log's `step` with `result`: done with `detail` of the value, cancelled when
+/// the player stopped the build, else failed with the error's category.
+fn ended<T, E: std::fmt::Display>(
+    step: crate::launcher_log::Step,
+    cancellation: &Cancellation,
+    result: Result<T, E>,
+    detail: impl FnOnce(&T) -> String,
+) -> Result<T, E> {
+    match &result {
+        Ok(value) => step.done(detail(value)),
+        Err(_) if cancellation.is_stopped() => step.cancelled(),
+        Err(error) => step.failed(error.to_string()),
+    }
+    result
+}
+
 /// [`build_stages`] as one step of the launcher log, so a build that hangs shows in the Logs panel.
 fn pipeline(
     lease: &crate::native_cache::Cache,
@@ -1783,6 +1798,9 @@ fn build_stages(
     let cancellation = &options.cancellation;
     cancellation.check()?;
     let started = std::time::Instant::now();
+    // Each stage is a timed step of the launcher log (`launcher_log::step`), beside the build
+    // log's own lines: a stage that fails says so, and one cut short by an error says it ended.
+    let planning = crate::launcher_log::step("Native build: planning");
     let built_on = checked_about(base)?;
     backend::need_prepared(base)?;
     let platform = platform_for_game(base)?;
@@ -2127,7 +2145,9 @@ fn build_stages(
         stage.retain_target(&version)?;
     }
     timed(tr("Planning the build"), started)?;
+    planning.done(if exists { "reused" } else { "build needed" });
     let fetching = std::time::Instant::now();
+    let sdk_step = (!exists).then(|| crate::launcher_log::step("Native build: SDK and slices"));
     let prebuilt = if exists {
         None
     } else {
@@ -2215,6 +2235,9 @@ fn build_stages(
     if prebuilt.is_some() {
         timed(tr("Checking the prebuilt game"), fetching)?;
     }
+    if let Some(step) = sdk_step {
+        step.done("");
+    }
     cancellation.check()?;
     let plan = if exists {
         Plan::UpToDate
@@ -2274,15 +2297,22 @@ fn build_stages(
     };
     if let Some((game, program, expected_route, signed_sdk)) = &prebuilt {
         let checking = std::time::Instant::now();
-        linker()?;
-        let rust = rust_toolchain::install_cancellable(|f| progress(Step::Rust(f)), cancellation)
-            .map_err(|error| {
-            if cancellation.is_stopped() {
-                Failed::Other(CANCELLED.into())
-            } else {
-                Failed::Tools(error)
-            }
-        })?;
+        let toolchain = crate::launcher_log::step("Native build: toolchain check");
+        let rust = ended(
+            toolchain,
+            cancellation,
+            linker().map_err(Failed::from).and_then(|()| {
+                rust_toolchain::install_cancellable(|f| progress(Step::Rust(f)), cancellation)
+                    .map_err(|error| {
+                        if cancellation.is_stopped() {
+                            Failed::Other(CANCELLED.into())
+                        } else {
+                            Failed::Tools(error)
+                        }
+                    })
+            }),
+            |_| rust_toolchain::VERSION.to_owned(),
+        )?;
         timed(tr("Checking the Rust toolchain"), checking)?;
         progress(Step::PrebuiltMods);
         let compiling = std::time::Instant::now();
@@ -2353,13 +2383,20 @@ fn build_stages(
             cancellation,
             staging: options.staging,
         };
-        let (built, libraries) = run_compile_attempt(
+        let compile = crate::launcher_log::step("Native build: compile and link");
+        let attempt_result = run_compile_attempt(
             &attempt,
             &mut workspace,
             |work| {
                 let seeding = std::time::Instant::now();
                 if let Some(plan) = &kept_plan {
+                    let copying = crate::launcher_log::step("Native build: copying kept libraries");
                     let reused = kept_store.seed(work, &plan.mods, &plan.keys);
+                    copying.done(format!(
+                        "{} reused, {} to compile",
+                        reused.len(),
+                        mod_ids.len().saturating_sub(reused.len())
+                    ));
                     if !reused.is_empty() {
                         timed(
                             &trf(
@@ -2382,7 +2419,7 @@ fn build_stages(
             },
             blame,
             |workspace, built| {
-                workspace
+                let libraries = workspace
                     .verify_outputs(
                         built,
                         &game,
@@ -2391,9 +2428,16 @@ fn build_stages(
                         &revision,
                         mods.iter().map(|bundle| &bundle.manifest),
                     )
-                    .map_err(|error| error.to_string())
+                    .map_err(|error| error.to_string())?;
+                let packages = workspace
+                    .verify_packages(built, &game)
+                    .map_err(|error| error.to_string())?;
+                Ok((libraries, packages))
             },
-        )?;
+        );
+        let (built, (libraries, packages)) = ended(compile, cancellation, attempt_result, |_| {
+            format!("{} mods", mod_ids.len())
+        })?;
         let work = workspace.work();
         append_log(&trf(
             "Native mods route: {route}.",
@@ -2413,16 +2457,19 @@ fn build_stages(
         progress(Step::Install);
         let installing = std::time::Instant::now();
         let verified_binary = crate::backend::plain(built.binary.clone());
-        install(
+        let publish = crate::launcher_log::step("Native build: install");
+        let installed = install(
             base,
             &version,
             target,
             &verified_binary,
             &libraries,
+            &packages,
             &about(built.route.name(), &built.internals, &built.records),
             &ordered,
             cancellation,
-        )?;
+        );
+        ended(publish, cancellation, installed, |_| version.clone())?;
         timed(tr("Installing the build"), installing)?;
         record();
         // Kept only once the build they verified is installed, and only while the attempt
@@ -2632,6 +2679,17 @@ fn select_build_profile(
 /// The profile a build with none chosen uses ([`select_build_profile`]).
 const AUTOMATIC: Profile = Profile::Optimized;
 
+/// Inputs for [`run_profile_build`]: either an explicit mod source folder or the instance's own
+/// installed native mods (staged per build inside the build lease).
+struct ProfileBuild<'a> {
+    base: &'a str,
+    folder: Option<&'a Path>,
+    instance: &'a Instance,
+    profile: Option<Profile>,
+    leave_out: bool,
+    cancellation: &'a Cancellation,
+}
+
 /// Builds `folder`'s mods on the Sunrise revision they pin (else `base`'s, the installed version
 /// whose game files the build reuses: a native build's own revision when it is one, [`base_for`])
 /// and points `instance` at the build, the default one included. Returns the build's version; a
@@ -2650,6 +2708,59 @@ pub fn build(
     progress: impl Fn(Step),
     catalogue: impl FnOnce() -> Option<Vec<backend::Release>>,
 ) -> Result<ClientBuild, Failed> {
+    run_profile_build(
+        ProfileBuild {
+            base,
+            folder: Some(folder),
+            instance,
+            profile,
+            leave_out,
+            cancellation,
+        },
+        progress,
+        catalogue,
+    )
+}
+
+/// [`build`] for the native mods installed and turned on in `instance`. Staging happens inside the
+/// build lease into a per-build temporary directory so concurrent profile builds never overwrite
+/// each other's inputs and always evaluate reuse against their own enabled mod set.
+pub fn build_installed(
+    base: &str,
+    instance: &Instance,
+    profile: Option<Profile>,
+    leave_out: bool,
+    cancellation: &Cancellation,
+    progress: impl Fn(Step),
+    catalogue: impl FnOnce() -> Option<Vec<backend::Release>>,
+) -> Result<ClientBuild, Failed> {
+    run_profile_build(
+        ProfileBuild {
+            base,
+            folder: None,
+            instance,
+            profile,
+            leave_out,
+            cancellation,
+        },
+        progress,
+        catalogue,
+    )
+}
+
+fn run_profile_build(
+    request: ProfileBuild<'_>,
+    progress: impl Fn(Step),
+    catalogue: impl FnOnce() -> Option<Vec<backend::Release>>,
+) -> Result<ClientBuild, Failed> {
+    let ProfileBuild {
+        base,
+        folder,
+        instance,
+        profile,
+        leave_out,
+        cancellation,
+    } = request;
     cancellation.check()?;
     crate::browser::installed::recover_game_install(&instance.home)
         .map_err(|problem| Failed::Other(problem.details()))?;
@@ -2658,9 +2769,17 @@ pub fn build(
     }
     logged(cancellation, &|| progress(Step::Waiting), |cache| {
         let lease = cache.map_err(|error| Failed::Other(error.into()))?;
+        cancellation.check()?;
+        let staged;
+        let folder = match folder {
+            Some(folder) => folder,
+            None => {
+                staged = stage_build_input(&instance.home)?;
+                staged.1.as_path()
+            }
+        };
         // A set installed from these same inputs is used before the mods are checked to choose
         // the profile: that check runs the SDK tool on every mod (`reuse`).
-        cancellation.check()?;
         let early = BuildOptions {
             cancellation: cancellation.clone(),
             worlds: Some(&instance.home),
@@ -2727,12 +2846,7 @@ pub(crate) fn build_exact_client(
                 return Err(Failed::Other(error));
             }
             let cache = cache.map_err(|error| Failed::Other(error.into()))?;
-            fs::create_dir_all(root()).map_err(|e| e.to_string())?;
-            let input = tempfile::Builder::new()
-                .prefix(".native-input-")
-                .tempdir_in(root())
-                .map_err(|e| e.to_string())?;
-            let folder = stage_allowed(home, &input.path().join("mods"))?;
+            let (_input, folder) = stage_build_input(home)?;
             let built = pipeline(
                 cache,
                 base,
@@ -2865,7 +2979,7 @@ fn plain_pin(
 
 /// The release or Nightly `instance` plays now (the one a native build of it started from).
 fn playing(instance: &Instance) -> String {
-    let Ok(version) = instance.resolve_version(None) else {
+    let Ok(version) = instance.playing_version() else {
         return String::new();
     };
     about(&version).map_or(version, |about| about.base)
@@ -3100,6 +3214,53 @@ fn carried_over(name: &std::ffi::OsStr, target: Target) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Each build stage is a timed step of the launcher log: done with its detail, failed with
+    /// the error's category, or cancelled when the player stopped the build.
+    #[test]
+    fn build_stages_log_timed_steps_that_say_how_they_ended() {
+        let (since, _) = crate::launcher_log::since(0);
+        let running = Cancellation::default();
+        let ok: Result<u32, String> = Ok(3);
+        let value = ended(
+            crate::launcher_log::step("Native build: stage-test-ok"),
+            &running,
+            ok,
+            |n| format!("{n} mods"),
+        );
+        assert_eq!(value, Ok(3));
+        let bad: Result<u32, String> = Err("compile error".into());
+        assert!(ended(
+            crate::launcher_log::step("Native build: stage-test-failed"),
+            &running,
+            bad,
+            |_| String::new()
+        )
+        .is_err());
+        let stopped = Cancellation::default();
+        stopped.stop();
+        let cut: Result<u32, String> = Err("stopped".into());
+        assert!(ended(
+            crate::launcher_log::step("Native build: stage-test-stopped"),
+            &stopped,
+            cut,
+            |_| String::new()
+        )
+        .is_err());
+        let (_, lines) = crate::launcher_log::since(since);
+        let has = |name: &str, word: &str| {
+            lines
+                .iter()
+                .any(|line| line.contains(name) && line.contains(word))
+        };
+        assert!(has("stage-test-ok", "started"), "{lines:?}");
+        assert!(
+            has("stage-test-ok", "done in") && has("stage-test-ok", "3 mods"),
+            "{lines:?}"
+        );
+        assert!(has("stage-test-failed", "failed after"), "{lines:?}");
+        assert!(has("stage-test-stopped", "cancelled after"), "{lines:?}");
+    }
     use std::io::Write;
     use std::process::{Command, Stdio};
 
@@ -3159,6 +3320,62 @@ mod tests {
             "fn hook() {}"
         );
         assert!(!out.join("aaa").exists());
+    }
+
+    #[test]
+    fn switched_off_native_mods_are_never_staged_or_counted_for_build() {
+        use std::io::Write;
+        let home = tempfile::tempdir().unwrap();
+        let native = home.path().join(INSTALLED);
+        fs::create_dir_all(&native).unwrap();
+        let write_native = |id: &str| {
+            let mut zip =
+                zip::ZipWriter::new(fs::File::create(native.join(format!("{id}.smod"))).unwrap());
+            let manifest = format!(
+                "id='{id}'\nname='{id}'\nversion='0.1.0'\napi='0.2'\ncapabilities=['registries']\n[native]\ngame='{}'\nsunrise='{}'\nmixins='{}'\n",
+                crate::backend::PINNED_GAME,
+                "a".repeat(40),
+                "b".repeat(40)
+            );
+            let cargo = format!("[package]\nname='{id}'\nversion='0.1.0'\n");
+            for (name, text) in [
+                ("Cargo.toml", cargo.as_str()),
+                ("src/lib.rs", "fn hook() {}"),
+                ("sunrise-mod.toml", manifest.as_str()),
+            ] {
+                zip.start_file(name, zip::write::SimpleFileOptions::default())
+                    .unwrap();
+                zip.write_all(text.as_bytes()).unwrap();
+            }
+            zip.finish().unwrap();
+        };
+        write_native("enabled_mod");
+        write_native("disabled_mod");
+        write_native("toggled_off_mod");
+        fs::write(
+            home.path().join(sunrise_launcher_smod::mod_list::FILE),
+            "mod.enabled_mod:true\nmod.disabled_mod:false\nmod.toggled_off_mod:true\nmod.toggled_off_mod:false\n",
+        )
+        .unwrap();
+
+        let enabled: Vec<String> = crate::native_status::enabled(home.path())
+            .into_iter()
+            .map(|(id, ..)| id)
+            .collect();
+        assert_eq!(enabled, ["enabled_mod"]);
+
+        let out = home.path().join("out");
+        let staged = stage_installed(home.path(), out.clone(), None).unwrap();
+        assert_eq!(staged, Some(out.clone()));
+        assert!(out.join("enabled_mod/src/lib.rs").exists());
+        assert!(!out.join("disabled_mod").exists());
+        assert!(!out.join("toggled_off_mod").exists());
+
+        // Turning off the last native mod leaves nothing to build.
+        crate::browser::mod_list::set_enabled(home.path(), "enabled_mod", false).unwrap();
+        assert!(crate::native_status::enabled(home.path()).is_empty());
+        let error = stage_installed(home.path(), out, None).unwrap_err();
+        assert_eq!(error.to_string(), no_mods_to_build());
     }
 
     #[test]
@@ -3511,6 +3728,7 @@ mod tests {
             native,
             Target::Client,
             &binary,
+            &[],
             &[],
             &serde_json::json!({"base": base, "sunrise": "0".repeat(40), "target": "client"}),
             &[],
@@ -4226,7 +4444,7 @@ mod tests {
     }
 
     /// The tool of a game build made before mods could run build scripts still blames one: its
-    /// failure maps to `Refusal::BuildScript` so the UI identifies the affected mod.
+    /// failure identifies the affected mod through its compile step and preserves the tool error.
     #[test]
     fn an_older_tools_build_script_blame_reads_as_its_error() {
         let error = "E_NATIVE_BUILD_SCRIPT: scripted has a build script".to_string();
@@ -4235,12 +4453,9 @@ mod tests {
             error: error.clone(),
             blame: Some(blame),
         });
-        let expected = Refusal::BuildScript {
-            mod_id: "scripted".into(),
-        };
-        assert_eq!(text, format!("{expected}\n\n{error}"));
+        assert!(text.ends_with(&error), "{text}");
         let ids = vec!["scripted".to_string()];
-        assert_eq!(refused_mod(&text, &ids), Some((&ids[0], expected)));
+        assert_eq!(compile_failed_mod(&text, &ids), Some(&ids[0]));
     }
 
     #[test]
@@ -4866,6 +5081,7 @@ mod tests {
             version,
             Target::Server,
             &binary,
+            &[],
             &[],
             &serde_json::json!({"target":"server"}),
             &[bundle],
@@ -5516,9 +5732,7 @@ printf ']}}\n'
             matches!(refused_mod(&refused, &ids), Some((id, Refusal::Features { .. })) if id == "maps")
         );
         let script = blamed_text(blamed(tool::BlameKind::BuildScript));
-        assert!(
-            matches!(refused_mod(&script, &ids), Some((id, Refusal::BuildScript { .. })) if id == "maps")
-        );
+        assert_eq!(compile_failed_mod(&script, &ids), Some(&ids[1]));
         let none = blamed_text(tool::Failure::from("no mod named".to_string()));
         assert_eq!(
             (
@@ -5529,6 +5743,9 @@ printf ']}}\n'
         );
     }
 }
+
+#[cfg(test)]
+mod staging_tests;
 
 #[cfg(all(test, unix))]
 #[path = "native_mods/tests/runtime_leases.rs"]

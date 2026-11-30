@@ -9,15 +9,14 @@ use std::path::{Path, PathBuf};
 use crate::i18n::{tr, trf};
 
 /// Modrinth's file server: packs, and the original jars a Sunrise mod's `[[jar]]` asks for (`jars`).
-pub(crate) const MODRINTH_CDN: &str = "https://cdn.modrinth.com/";
+pub(crate) const MODRINTH_CDN: &str = crate::config::MODRINTH_CDN;
 /// Hosts a file may come from: Modrinth's file server, and the release assets
 /// of Sunrise's registry (and, see [`github_release_asset`], of the repository a registry entry
 /// names).
 const HOSTS: [&str; 3] = [
     MODRINTH_CDN,
     sunrise_launcher_smod::index::FILE_HOST,
-    // The registry's files at their address before the move to horizon-rust (GitHub redirects it).
-    "https://github.com/ludovic111/sunrise-mods/releases/download/",
+    crate::config::LEGACY_MOD_FILE_HOST,
 ];
 /// `https://github.com/<owner>/<repo>/releases/download/<tag>/<name>`: a release asset of a mod's
 /// own repository, which the registry's index lists once its release passed the registry's checks

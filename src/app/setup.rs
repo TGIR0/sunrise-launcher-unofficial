@@ -9,6 +9,7 @@ impl Launcher {
         startup_checks: bool,
     ) -> Self {
         crate::eta::preload_timings();
+        crate::selectable::clipboard::say_copies_with(crate::toast::say_copy);
         // A press on something that then leaves the page (a row that opens its page, a tab)
         // would leave the keyboard on nothing, and Tab dead until the next click.
         cx.on_focus_lost(window, |this, window, cx| {
@@ -107,6 +108,8 @@ impl Launcher {
             known_nightly,
             installing: None,
             install_stop: None,
+            prepare_stop: None,
+            update_stop: None,
             jobs: Default::default(),
             removing: Vec::new(),
             storage_builds: Default::default(),
@@ -166,7 +169,8 @@ impl Launcher {
             servers: servers_page::Servers::new(),
             internet: internet::Internet::new(),
             root_focus: cx.focus_handle(),
-            toast_seen: None,
+            toast_seen: Vec::new(),
+            toast_layer: None,
             accounts: Accounts::load(),
             auth_status: HashMap::new(),
             auth_progress: HashMap::new(),
@@ -176,7 +180,6 @@ impl Launcher {
             search: command_search::Search::default(),
             auth_checked: None,
             sign_in_screen: launcher_play::SignInScreen::default(),
-            sign_in_copies: owner_page::SignInCopies::default(),
             auth_busy: HashMap::new(),
             auth_next: 0,
             sign_in: None,
@@ -192,7 +195,6 @@ impl Launcher {
             starting_play: None,
             play_when_prepared: None,
             friend_code: line_edit::LineEdit::new(String::new(), 256, 32),
-            friend_focused: false,
             window_width: 0.,
             window_height: 0.,
             window_long_side: 0.,
@@ -248,19 +250,20 @@ impl Launcher {
                     Some(profile_delete::Action::Interrupted(interrupted));
             }
         }
-        if let Some(error) = sunrise_launcher::carry_over::startup_error() {
-            this.perf.keep_local_log(false);
-            this.open_notice(
-                trf(
-                    "Could not copy the earlier launcher's data: {error}\n\nFix the earlier launcher's data folder or reconnect its drive, then restart Sunrise to try again.",
-                    &[("error", &error)],
-                ),
-                None,
-            );
-        }
         this.reload_instances();
+        // SUNRISE_LAUNCHER_PAGE opens a page at start (tools and screenshots of a page).
+        // `new-profile` opens the New profile dialog over Home.
+        if let Ok(asked) = std::env::var("SUNRISE_LAUNCHER_PAGE") {
+            match asked.as_str() {
+                "new-profile" => this.new_profile(cx),
+                _ => this.open_named_page(&asked),
+            }
+        }
         if this.bench.is_some() {
             this.perf.keep_local_log(false);
+        }
+        if !this.location_unavailable && this.bench.is_none() {
+            this.check_horizon_import();
         }
         let tx = this.tx.clone();
         let keychain_tx = this.tx.clone();
@@ -294,44 +297,42 @@ impl Launcher {
         self.settings_save_error.is_none()
     }
 
+    /// The banner at the top of the window while the settings could not be written: the short
+    /// reason in its line, the whole error (with `~` for the home folder) behind Details.
     pub(crate) fn settings_save_notice(&self, cx: &mut Context<Self>) -> Option<Div> {
+        use crate::widgets::feedback::{
+            banner_button, banner_link, os_reason, tilde_in, Banner, Tone,
+        };
         let error = self.settings_save_error.as_ref()?;
-        let t = self.theme;
+        let mut strip = Banner::new(Tone::Danger, tr("Settings weren't saved"));
+        if let Some(reason) = os_reason(error) {
+            strip = strip.detail(reason);
+        }
+        let full = tilde_in(error);
+        let strip = strip
+            .action(
+                banner_link("settings-save-details", tr("Details")).on_click(cx.listener(
+                    move |this, _: &ClickEvent, _, cx| {
+                        let lead = tr("Your changes are still in this window. Retry to save them.");
+                        this.open_notice(format!("{lead}\n{full}"), None);
+                        cx.notify();
+                    },
+                )),
+            )
+            .action(
+                banner_button("settings-save-retry", tr("Retry")).on_click(cx.listener(
+                    |this, _: &ClickEvent, _, cx| {
+                        this.save_settings();
+                        cx.notify();
+                    },
+                )),
+            );
         Some(
             div()
                 .flex_none()
                 .px(px(theme::PAGE_GUTTER))
                 .py(px(12.))
-                .child(
-                    crate::plate::plate(&t.night)
-                        .flex()
-                        .items_center()
-                        .gap(px(16.))
-                        .p(px(16.))
-                        .child(
-                            div()
-                                .relative()
-                                .flex_1()
-                                .min_w_0()
-                                .child(
-                                    shell::text(theme::night::UI, t.danger)
-                                        .child(tr("Settings were not saved.")),
-                                )
-                                .child(
-                                    shell::text(theme::night::CAPTION, t.ink_soft).child(crate::selectable::selectable(trf(
-                                        "Your changes are still in this window. Retry to save them. {error}",
-                                        &[("error", error)],
-                                    ))),
-                                ),
-                        )
-                        .child(
-                            button("settings-save-retry", "Retry", Kind::Secondary, &t)
-                                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                    this.save_settings();
-                                    cx.notify();
-                                })),
-                        ),
-                ),
+                .child(strip.build()),
         )
     }
 

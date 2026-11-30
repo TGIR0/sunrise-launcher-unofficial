@@ -1,15 +1,16 @@
 //! Settings › Storage: game builds, downloads and where files are kept.
 use super::*;
+use crate::widgets::button::secondary;
 
 impl Launcher {
     pub(super) fn settings_storage(&mut self, cx: &mut Context<Self>) -> Div {
         let game = backend::game_home();
-        let files = row(
+        let files = row_with(
             tr("Game files and worlds"),
-            short(&game),
+            Some(path_line("alt-game-path", &game)),
             div().child({
                 let dir = game.clone();
-                button("alt-open-game", tr("Open folder"))
+                secondary("alt-open-game", tr("Open folder"))
                     .on_click(move |_, _, cx| toast::open(cx, &dir))
             }),
         );
@@ -30,7 +31,7 @@ impl Launcher {
         } else {
             tr("Counting…")
         };
-        let clear_all = button("alt-storage-clear-all", tr("Clear all…"));
+        let clear_all = secondary("alt-storage-clear-all", tr("Clear all…"));
         let size = total.map_or_else(|| uncounted.to_string(), storage::format_bytes);
         let detail = trf(
             "{size}. Files Sunrise can fetch or make again; your worlds, mods and settings are never part of it.",
@@ -95,21 +96,22 @@ impl Launcher {
                     .items_center()
                     .gap(px(16.))
                     .child(div().flex_1().min_w_0().child(question))
-                    .child(button("alt-storage-keep", tr("Keep")).on_click(cx.listener(
-                        |this, _: &ClickEvent, _, cx| {
-                            this.storage_confirm = None;
-                            cx.notify();
-                        },
-                    )))
                     .child(
-                        danger(button("alt-storage-clear-yes", tr("Clear"))).on_click(cx.listener(
+                        secondary("alt-storage-keep", tr("Keep")).on_click(cx.listener(
                             |this, _: &ClickEvent, _, cx| {
+                                this.storage_confirm = None;
+                                cx.notify();
+                            },
+                        )),
+                    )
+                    .child(
+                        crate::widgets::button::danger("alt-storage-clear-yes", tr("Clear"))
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                 if let Some(clear) = this.storage_confirm.take() {
                                     this.refresh_storage(clear, clear.is_none());
                                 }
                                 cx.notify();
-                            },
-                        )),
+                            })),
                     ),
             );
         }
@@ -121,7 +123,7 @@ impl Launcher {
             let size = found
                 .and_then(storage::Row::measured_bytes)
                 .map_or_else(|| uncounted.to_string(), storage::format_bytes);
-            let clear = button(ElementId::named_usize("alt-storage-clear", n), tr("Clear…"));
+            let clear = secondary(format!("alt-storage-clear-{}", n), tr("Clear…"));
             let mut line = row(
                 trf(
                     "{category} · {size}",
@@ -162,15 +164,73 @@ impl Launcher {
                 .then(|| hint(tr("A game is running. Files it may use are kept."))),
             busy.then(|| hint(tr("Counting, or clearing…"))),
         ];
+        let horizon_import = self.horizon_import_group(cx);
         div()
             .flex()
             .flex_col()
             .gap(px(14.))
             .child(group(vec![self.location_row(cx)]))
+            .children(horizon_import)
             .child(self.storage_build_rows(cx))
             .child(self.storage_build_options(cx))
             .child(group(vec![files]))
             .child(group(cache))
             .children(notes.into_iter().flatten())
+    }
+
+    fn horizon_import_group(&self, cx: &mut Context<Self>) -> Option<Div> {
+        if self.location_unavailable {
+            return None;
+        }
+        if let Some(running) = &self.ui.sheets.horizon_import.running {
+            let status = if running.cancelling {
+                tr("Cancelling…").to_string()
+            } else {
+                crate::sheets::horizon_import::progress_label(&running.progress)
+            };
+            let fraction = crate::sheets::horizon_import::progress_fraction(&running.progress);
+            let cancel_disabled = running.cancelling
+                || running.progress.step == sunrise_launcher::carry_over::Step::Finishing;
+            let cancel_btn = secondary("alt-horizon-import-cancel", tr("Cancel"));
+            let cancel_btn = if cancel_disabled {
+                off(cancel_btn)
+            } else {
+                cancel_btn.on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                    this.cancel_horizon_import();
+                    cx.notify();
+                }))
+            };
+            return Some(group(vec![div()
+                .flex()
+                .flex_col()
+                .gap(px(8.))
+                .child(row(
+                    tr("Importing from Horizon"),
+                    status,
+                    div().child(cancel_btn),
+                ))
+                .child(crate::widgets::feedback::progress_bar(
+                    fraction.map(|(f, _)| f),
+                ))]));
+        }
+        let preview = self.ui.sheets.horizon_import.available.as_ref()?;
+        let items = crate::sheets::horizon_import::preview_items(preview);
+        let size = storage::format_bytes(preview.total_bytes);
+        let detail = trf(
+            "Copy your {items} ({size}) from Horizon. Horizon's own files are never changed.",
+            &[("items", &items), ("size", &size)],
+        );
+        Some(group(vec![row(
+            tr("Import from Horizon"),
+            detail,
+            div().child(
+                secondary("alt-horizon-import", tr("Import from Horizon…")).on_click(cx.listener(
+                    |this, _: &ClickEvent, _, cx| {
+                        this.open_horizon_import();
+                        cx.notify();
+                    },
+                )),
+            ),
+        )]))
     }
 }
