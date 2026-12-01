@@ -148,7 +148,22 @@ pub(in crate::mods) fn discover(cards: &[V2Card], filters: &V2Filters) -> Vec<us
     scored.into_iter().map(|(i, _)| i).collect()
 }
 
-/// How many cards match the active text and category filters but do not fit the selected build.
+/// How many mods `matching` holds, and how many of those fit the selected build. A project
+/// counts once per in-game mod ID: two ports of one mod are one mod to the player, as the list
+/// groups them.
+pub(in crate::mods) fn distinct_mod_count(cards: &[V2Card], matching: &[usize]) -> (usize, usize) {
+    let mut fits: HashMap<&str, bool> = HashMap::new();
+    for &i in matching {
+        let card = &cards[i];
+        *fits.entry(card.mod_id_lc.as_str()).or_insert(false) |= card.fit.fits();
+    }
+    let total = fits.len();
+    let fitting = fits.values().filter(|fits| **fits).count();
+    (total, fitting)
+}
+
+/// How many mods match the active text and category filters but do not fit the selected build,
+/// each in-game mod ID once.
 pub(in crate::mods) fn hidden_other_build_count(cards: &[V2Card], filters: &V2Filters) -> usize {
     let words = query_words(&filters.text);
     cards
@@ -161,7 +176,9 @@ pub(in crate::mods) fn hidden_other_build_count(cards: &[V2Card], filters: &V2Fi
                 .is_none_or(|k| c.categories.contains(k))
         })
         .filter(|c| card_matches_query(c, &words))
-        .count()
+        .map(|c| c.mod_id_lc.as_str())
+        .collect::<HashSet<_>>()
+        .len()
 }
 
 /// How many cards each of `categories` holds under `filters`, its own category pick aside: what the
@@ -180,7 +197,12 @@ pub(in crate::mods) fn category_counts(
     categories
         .iter()
         .map(|k| {
-            let n = kept.iter().filter(|c| c.categories.contains(k)).count();
+            let n = kept
+                .iter()
+                .filter(|c| c.categories.contains(k))
+                .map(|c| c.mod_id_lc.as_str())
+                .collect::<HashSet<_>>()
+                .len();
             (k.clone(), n)
         })
         .collect()

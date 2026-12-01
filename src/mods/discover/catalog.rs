@@ -64,13 +64,9 @@ impl Launcher {
         };
         let f = self.mods_state.filters.clone();
         let matching = discover_v2::discover(&cards, &f);
-        // The count line counts every mod that matches, the ones a collection card holds too.
-        let matched = matching.len();
-        let fitting_shown = if f.show_all {
-            matching.iter().filter(|&&i| cards[i].fit.fits()).count()
-        } else {
-            matched
-        };
+        // The count line counts every mod that matches, the ones a collection card holds too, and
+        // each in-game mod ID once: two ports of one mod are one mod, as the list groups them.
+        let (matched, fitting_shown) = discover_v2::distinct_mod_count(&cards, &matching);
         let other_shown = matched.saturating_sub(fitting_shown);
         let mut shown = matching;
         discover_v2::fold_members(&mut shown, &collections, &f);
@@ -165,14 +161,14 @@ impl Launcher {
         if !wide {
             return page.child(body);
         }
-        let all = discover_v2::discover(
+        let all_matching = discover_v2::discover(
             &cards,
             &discover_v2::V2Filters {
                 category: None,
                 ..f.clone()
             },
-        )
-        .len();
+        );
+        let all = discover_v2::distinct_mod_count(&cards, &all_matching).0;
         let counts = discover_v2::category_counts(&cards, &categories, &f);
         page.child(
             div()
