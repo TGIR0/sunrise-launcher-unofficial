@@ -147,6 +147,7 @@ impl Launcher {
             corners_input: line_edit::LineEdit::new(settings.corner_radius().to_string(), 2, 3),
             corners_focused: false,
             corners_slider: crate::slider::Slider::default(),
+            background_slider: crate::slider::Slider::default(),
             corners_focus: cx.focus_handle().tab_index(0).tab_stop(true),
             proxy_focus: cx.focus_handle().tab_index(0).tab_stop(true),
             settings,

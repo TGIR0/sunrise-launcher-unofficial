@@ -24,7 +24,7 @@ A copy to start from is in [`themes/tidepool`](themes/tidepool/theme.toml).
 |---|---|
 | `version` | Required. The number `1`. |
 | `name` | Required. 1 to 64 characters of plain text on one line. |
-| `background` | Optional. The name of one PNG, JPEG or still WebP picture in the same folder, shown in the Home banner. Without it, the pages show Dawn's scene. |
+| `background` | Optional. The name of one PNG, JPEG or still WebP picture in the same folder. It shows in Home's banner, or behind the whole window when the player chooses that in Settings. Without it, the pages show Dawn's scene. |
 | `look` | Optional. `"dark"` (the default) or `"light"`: whether the scene and glass around your colours are Sunrise's night or its day. |
 | `[palette]` | Required, with at least one of the colours below. A colour you leave out is Dawn's. |
 | `palette.background` | The page behind the scenery. |
@@ -60,7 +60,9 @@ sunrise-launcher settings theme local:tidepool
 sunrise-launcher settings theme default          # Dawn
 sunrise-launcher settings accent '#8edbcb'       # or a name, or a hue in degrees
 sunrise-launcher settings accent theme           # back to the theme's own
-sunrise-launcher settings background ~/shore.png # your own picture in the Home banner
+sunrise-launcher settings background ~/shore.png # your own picture behind Home, or the window
+sunrise-launcher settings background-scope window # behind the whole window
+sunrise-launcher settings background-dim 35 # how much the page colour dims it
 sunrise-launcher settings background default     # back to the theme's
 sunrise-launcher settings scenery off
 sunrise-launcher settings reduced-graphics on    # keep the background, reduce effects and motion

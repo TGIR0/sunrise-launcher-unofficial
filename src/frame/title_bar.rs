@@ -54,6 +54,7 @@ impl Launcher {
         let over_page = self.settings.header_align
             == sunrise_launcher::backend::HeaderAlign::CenterPanel
             && right_edge + 8. <= CHIP_LEFT.get().unwrap_or(width);
+        let bar_colour: gpui::Hsla = rgb(p.chrome).into();
         div()
             .relative()
             .flex()
@@ -68,7 +69,11 @@ impl Launcher {
             // The native traffic lights sit in the bar's left end on macOS (`titlebar::options`).
             .when(cfg!(target_os = "macos"), |bar| bar.pl(px(78.)))
             .font_family(sunrise_launcher_theme::glass::FONT)
-            .bg(rgb(p.chrome))
+            .bg(if self.wallpaper() {
+                bar_colour.opacity(super::WINDOW_CHROME)
+            } else {
+                bar_colour
+            })
             // The search field sits in the bar's middle, whatever stands either side of it; with
             // the Home header centred on the page, in the page's middle over it instead.
             .child(

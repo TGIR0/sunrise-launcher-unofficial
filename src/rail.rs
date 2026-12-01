@@ -170,7 +170,11 @@ impl Launcher {
             // sidebar toggle, as each row sits under the one before it.
             .px(px(RAIL_PAD))
             .pb(px(RAIL_PAD))
-            .bg(rgb(p.chrome))
+            .bg(if self.wallpaper() {
+                gpui::Hsla::from(rgb(p.chrome)).opacity(crate::frame::WINDOW_CHROME)
+            } else {
+                gpui::Hsla::from(rgb(p.chrome))
+            })
             .text_color(rgb(p.chrome_text))
             .child(self.nav_section(open, cx))
             .child(divider(&p))

@@ -365,6 +365,8 @@ struct Launcher {
     corners_focused: bool,
     corners_focus: FocusHandle,
     corners_slider: slider::Slider,
+    /// How much the page colour dims a whole-window background while it is dragged.
+    background_slider: slider::Slider,
     /// Opt-in data collection: the player's answer and Settings' section (`collection`).
     collection: collection::Collection,
     /// How many play Sunrise now, while the server answers ("N playing now" on the Play page).

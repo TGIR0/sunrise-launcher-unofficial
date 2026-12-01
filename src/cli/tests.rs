@@ -142,6 +142,37 @@ fn settings_choose_the_look_as_appearance_does() {
     assert!(set_setting(&mut settings, "scenery", "maybe").is_err());
     set_setting(&mut settings, "scenery", "on").unwrap();
     assert!(settings.scenery());
+    // A background stands in Home's banner until the player moves it behind the window, and
+    // the page colour dims it by 30% until they set another amount.
+    assert_eq!(
+        settings.background_scope(),
+        backend::BackgroundScope::Banner
+    );
+    assert_eq!(settings.background_dim(), 0.30);
+    set_setting(&mut settings, "background-scope", "window").unwrap();
+    assert_eq!(
+        settings.background_scope(),
+        backend::BackgroundScope::Window
+    );
+    assert!(settings.window_background());
+    assert!(set_setting(&mut settings, "background-scope", "maybe").is_err());
+    set_setting(&mut settings, "scenery", "off").unwrap();
+    assert!(
+        !settings.window_background(),
+        "no background shows behind the window"
+    );
+    set_setting(&mut settings, "scenery", "on").unwrap();
+    set_setting(&mut settings, "background-dim", "55").unwrap();
+    assert_eq!(settings_json(&settings)["background_scope"], "window");
+    assert_eq!(settings_json(&settings)["background_dim"], 55);
+    assert!(set_setting(&mut settings, "background-dim", "91").is_err());
+    set_setting(&mut settings, "background-dim", "default").unwrap();
+    assert_eq!(settings.background_dim(), 0.30);
+    set_setting(&mut settings, "background-scope", "default").unwrap();
+    assert_eq!(
+        settings.background_scope(),
+        backend::BackgroundScope::Banner
+    );
     // What is shown says the theme painted and the one saved.
     let shown = settings_json(&settings);
     assert_eq!(

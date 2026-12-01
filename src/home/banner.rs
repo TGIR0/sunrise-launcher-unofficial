@@ -172,9 +172,15 @@ impl Launcher {
             HeaderAlign::Right => (pad, pad + controls_width + 16.),
             _ => (centre + controls_width / 2. + 16., pad),
         };
-        // The lane's middle: the strip's depth hardly changes along it.
+        // The lane's middle: the strip's depth hardly changes along it. A whole-window
+        // background has no painted ground under the banner, so the cat walks just above its
+        // bottom edge.
         let middle = (lane_left + banner_width - lane_right) / 2.;
-        let feet = ground_height(banner_width, middle);
+        let feet = if self.wallpaper() {
+            crate::cat::BELOW_FEET + 8.
+        } else {
+            ground_height(banner_width, middle)
+        };
         let ground = div()
             .absolute()
             .left(px(lane_left))
@@ -207,6 +213,11 @@ impl Launcher {
                     d.child(art)
                         .child(wash(panel, align, centre, banner_width, true))
                 }
+            })
+            // A whole-window picture runs under the banner too: the header keeps its own shade
+            // there, since no art is drawn in the banner itself.
+            .when(self.wallpaper(), |d| {
+                d.child(wash(panel, align, centre, banner_width, false))
             })
             .child(
                 div()

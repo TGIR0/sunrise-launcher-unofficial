@@ -211,9 +211,12 @@ enum Cmd {
     /// (a built-in theme, or one of yours from the themes folder; "default" is Dawn; a wrong id
     /// lists them all), accent
     /// violet|blue|teal|green|amber|red|pink|#rrggbb|DEGREES (a named accent, any colour, or any
-    /// hue; "theme" goes back to the theme's own), background PATH (your picture in the Home banner;
-    /// "default" goes back to the theme's), scenery on|off (whether the Home banner shows its
-    /// scene or picture), reduced-graphics on|off (a still scene and no decorative motion),
+    /// hue; "theme" goes back to the theme's own), background PATH (your picture behind Home, or
+    /// behind the whole window; "default" goes back to the theme's), background-scope
+    /// banner|window|default (Home's banner, or the whole window), background-dim 0..90|default
+    /// (how much the page colour dims a whole-window background), scenery on|off (whether the
+    /// background shows its scene or picture), reduced-graphics on|off (a still scene and no
+    /// decorative motion),
     /// header-align left|right|center-panel|center-window (where the Home header stands in its
     /// banner), panel-opacity PERCENT|default (accepted; the redesign's panels are solid)
     #[command(after_help = tr("worlds rows|tiles: how Home lists the worlds under Continue playing."))]

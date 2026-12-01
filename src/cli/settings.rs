@@ -2,7 +2,7 @@
 use super::*;
 
 /// The keys `settings` sets.
-pub(super) const SETTING_KEYS: [&str; 19] = [
+pub(super) const SETTING_KEYS: [&str; 21] = [
     "selected-version",
     "minecraft-dir",
     "server-dir",
@@ -19,6 +19,8 @@ pub(super) const SETTING_KEYS: [&str; 19] = [
     "theme",
     "accent",
     "background",
+    "background-scope",
+    "background-dim",
     "scenery",
     "reduced-graphics",
     "header-align",
@@ -90,6 +92,34 @@ pub(super) fn set_setting(s: &mut backend::Settings, key: &str, value: &str) -> 
                 std::path::Path::new(file),
             )?,
         },
+        "background-scope" => {
+            s.background_scope = match value.trim() {
+                "default" => None,
+                scope => Some(backend::BackgroundScope::parse(scope).ok_or_else(|| {
+                    tr("Say banner or window for the background's size.").to_string()
+                })?),
+            }
+        }
+        "background-dim" => {
+            s.background_dim_pct = match value.trim() {
+                "default" => None,
+                percent => Some(
+                    percent
+                        .parse::<u8>()
+                        .ok()
+                        .filter(|p| *p <= backend::MAX_BACKGROUND_DIM)
+                        .ok_or_else(|| {
+                            trf(
+                                "{value}: say a percentage from 0 to {most}, or default",
+                                &[
+                                    ("value", percent),
+                                    ("most", &backend::MAX_BACKGROUND_DIM.to_string()),
+                                ],
+                            )
+                        })?,
+                ),
+            }
+        }
         "scenery" => s.scenery_on = Some(on_off(value)?),
         // The redesign's panels are solid, so there is no opacity to set; any value is accepted
         // and ignored, so a script written for the glass look doesn't start failing.

@@ -42,6 +42,8 @@ fn settings_json_with_paths(
         "theme_choice": s.theme,
         "accent": sunrise_launcher::appearance::accent(s).name(),
         "scenery": s.scenery(),
+        "background_scope": s.background_scope().name(),
+        "background_dim": (s.background_dim() * 100.).round() as u8,
         "reduced_graphics": s.reduced_graphics(),
         "header_align": s.header_align.name(),
         "themes_dir": themes.display().to_string(),

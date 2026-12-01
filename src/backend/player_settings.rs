@@ -99,6 +99,35 @@ pub enum WhilePlaying {
     Hide,
 }
 
+/// Where the player's picture or their theme's scene stands: in Home's banner, or behind the
+/// whole window with the sidebar, top bar and pages floating over it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum BackgroundScope {
+    /// Home's banner only, as the redesign drew it.
+    #[default]
+    Banner,
+    /// The whole window, under the chrome and the pages.
+    Window,
+}
+
+impl BackgroundScope {
+    pub const ALL: [BackgroundScope; 2] = [Self::Banner, Self::Window];
+
+    /// Its name in `settings.json` and on the command line.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Banner => "banner",
+            Self::Window => "window",
+        }
+    }
+
+    pub fn parse(name: &str) -> Option<Self> {
+        let name = name.trim().to_ascii_lowercase();
+        Self::ALL.into_iter().find(|s| s.name() == name)
+    }
+}
+
 /// How Home lists the worlds under Continue playing, as the player picks it in Settings.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -161,6 +190,11 @@ impl WhilePlaying {
 /// A button's corner radius as the look draws it, and the roundest the player can set, in px.
 pub const DEFAULT_CORNER_RADIUS: u8 = 9;
 pub const MAX_CORNER_RADIUS: u8 = 30;
+
+/// How much the page colour dims a whole-window background by default, and the most it may,
+/// in percent. Beyond that a picture is only a tint.
+pub const DEFAULT_BACKGROUND_DIM: u8 = 30;
+pub const MAX_BACKGROUND_DIM: u8 = 90;
 
 /// Explicit permission to build one GitHub source mod. A rename within the same owner
 /// retains consent; a change of owner, repository ID or mod ID never does.
@@ -256,6 +290,18 @@ pub struct Settings {
     /// (`themes::keep_background`). Unset shows Sunrise's landscape.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub background: Option<String>,
+    /// Where that picture (or the theme's scene) stands: Home's banner (unset) or behind the
+    /// whole window.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub background_scope: Option<BackgroundScope>,
+    /// How much the page colour dims a whole-window background, in percent: 0 to
+    /// [`MAX_BACKGROUND_DIM`]. Unset is [`DEFAULT_BACKGROUND_DIM`].
+    #[serde(
+        default,
+        rename = "background_dim",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub background_dim_pct: Option<u8>,
     /// The launcher version the player reduced to a dot in the top bar.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dismissed_launcher_update: Option<String>,
@@ -318,6 +364,26 @@ impl Settings {
     /// Whether Home shows its scenery: on unless the player turned it off.
     pub fn scenery(&self) -> bool {
         self.scenery_on.unwrap_or(true)
+    }
+
+    /// Where the background stands: Home's banner unless the player chose the whole window.
+    pub fn background_scope(&self) -> BackgroundScope {
+        self.background_scope.unwrap_or_default()
+    }
+
+    /// Whether the background stands behind the whole window: the player chose that, and the
+    /// background is on at all.
+    pub fn window_background(&self) -> bool {
+        self.background_scope() == BackgroundScope::Window && self.scenery()
+    }
+
+    /// How much the page colour dims a whole-window background, 0 to 1.
+    pub fn background_dim(&self) -> f32 {
+        f32::from(
+            self.background_dim_pct
+                .unwrap_or(DEFAULT_BACKGROUND_DIM)
+                .min(MAX_BACKGROUND_DIM),
+        ) / 100.
     }
 }
 

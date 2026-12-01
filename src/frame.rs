@@ -12,7 +12,19 @@ pub(crate) use crate::widgets::focus::Reach;
 use crate::widgets::scrolls::scrolls_begin;
 pub(crate) use page::{Page, ProfileRows, State};
 
+/// How opaque the top bar and sidebar stand over a whole-window background.
+pub(crate) const WINDOW_CHROME: f32 = 0.78;
+/// How opaque the page's panel stands over a whole-window background: enough for bare
+/// headings to read, little enough that the picture still shows through.
+const WINDOW_PANE: f32 = 0.20;
+
 impl Launcher {
+    /// Whether the background picture (or the theme's scene) stands behind the whole window
+    /// instead of in Home's banner.
+    pub(crate) fn wallpaper(&self) -> bool {
+        self.settings.window_background()
+    }
+
     /// Shows `page`, remembering the one left so Back returns to it.
     pub(super) fn navigate(&mut self, page: Page) {
         if page != self.ui.page {
@@ -98,7 +110,20 @@ impl Launcher {
         // Tint the frame from the very same decoded picture that will be drawn behind the page.
         // The picture is behind every page, not Home's alone, so leaving Home keeps it.
         let photo = self.home_photo(window, cx);
+        let wallpaper = self.wallpaper();
         crate::paint::begin(&self.theme);
+        let wallpaper_layer = wallpaper.then(|| {
+            let page: gpui::Hsla = rgb(palette().background).into();
+            self.ui
+                .backdrop
+                .render(&self.settings, &self.theme, photo.clone(), window)
+                .child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .bg(page.opacity(self.settings.background_dim())),
+                )
+        });
         scrolls_begin();
         // Records start-up and UI frame times, and lets a benchmark window begin once the
         // window has drawn. Nothing on screen is read here: a benchmark reads where the build
@@ -115,48 +140,49 @@ impl Launcher {
         }
         // The scenery (or the player's picture) stands in the profile banner, not behind the
         // window: the window is the flat chrome and the page one solid panel.
-        self.ui.home.art = (page == Page::Home && self.settings.scenery()).then(|| {
-            // Sunrise's day draws its painted banner (mountains and pines that fade into the
-            // light panel themselves); a picture or another theme stands its scene.
-            let sunrise = photo.is_none()
-                && matches!(
-                    sunrise_launcher::themes::resolve(self.settings.theme.as_deref()),
-                    sunrise_launcher::themes::Resolved::Builtin(t) if t.is_sunrise()
-                );
-            if sunrise && !self.theme.dark {
-                crate::home::Art::Fading(
-                    div().absolute().inset_0().child(
-                        gpui::img("banner-light.svg")
-                            .size_full()
-                            .object_fit(gpui::ObjectFit::Cover),
-                    ),
-                )
-            } else {
-                // A built-in theme with a banner design (Sunrise's night among them, whichever
-                // of its two themes is picked) draws it in place of its scene (a sky shows only
-                // stars in a banner's height); a picture or any other theme stands its scene.
-                let design = photo.is_none().then(|| {
-                    match sunrise_launcher::themes::resolve(self.settings.theme.as_deref()) {
-                        sunrise_launcher::themes::Resolved::Builtin(t) if t.is_sunrise() => {
-                            crate::home::banner_art(sunrise_launcher::themes::DAWN_THEME.id)
+        self.ui.home.art =
+            (page == Page::Home && self.settings.scenery() && !wallpaper).then(|| {
+                // Sunrise's day draws its painted banner (mountains and pines that fade into the
+                // light panel themselves); a picture or another theme stands its scene.
+                let sunrise = photo.is_none()
+                    && matches!(
+                        sunrise_launcher::themes::resolve(self.settings.theme.as_deref()),
+                        sunrise_launcher::themes::Resolved::Builtin(t) if t.is_sunrise()
+                    );
+                if sunrise && !self.theme.dark {
+                    crate::home::Art::Fading(
+                        div().absolute().inset_0().child(
+                            gpui::img("banner-light.svg")
+                                .size_full()
+                                .object_fit(gpui::ObjectFit::Cover),
+                        ),
+                    )
+                } else {
+                    // A built-in theme with a banner design (Sunrise's night among them, whichever
+                    // of its two themes is picked) draws it in place of its scene (a sky shows only
+                    // stars in a banner's height); a picture or any other theme stands its scene.
+                    let design = photo.is_none().then(|| {
+                        match sunrise_launcher::themes::resolve(self.settings.theme.as_deref()) {
+                            sunrise_launcher::themes::Resolved::Builtin(t) if t.is_sunrise() => {
+                                crate::home::banner_art(sunrise_launcher::themes::DAWN_THEME.id)
+                            }
+                            sunrise_launcher::themes::Resolved::Builtin(t) => {
+                                crate::home::banner_art(t.id)
+                            }
+                            _ => None,
                         }
-                        sunrise_launcher::themes::Resolved::Builtin(t) => {
-                            crate::home::banner_art(t.id)
-                        }
-                        _ => None,
+                    });
+                    match design.flatten() {
+                        Some(art) => crate::home::Art::Fading(art),
+                        None => crate::home::Art::Scene(self.ui.backdrop.render(
+                            &self.settings,
+                            &self.theme,
+                            photo.clone(),
+                            window,
+                        )),
                     }
-                });
-                match design.flatten() {
-                    Some(art) => crate::home::Art::Fading(art),
-                    None => crate::home::Art::Scene(self.ui.backdrop.render(
-                        &self.settings,
-                        &self.theme,
-                        photo.clone(),
-                        window,
-                    )),
                 }
-            }
-        });
+            });
         crate::selectable::begin();
         crate::tokens::set_roundness(self.corner_roundness());
         // The plates drawn with `glass::backdrop` (the title bar, dialogs' backdrops) take the
@@ -304,6 +330,7 @@ impl Launcher {
                     )
                 })
         };
+        let pane_page: gpui::Hsla = rgb(palette().background).into();
         let pane = div()
             .relative()
             .flex_1()
@@ -312,7 +339,11 @@ impl Launcher {
             .flex()
             .flex_col()
             .rounded(crate::tokens::r(crate::tokens::R_PANEL))
-            .bg(rgb(palette().background))
+            .bg(if wallpaper {
+                pane_page.opacity(WINDOW_PANE)
+            } else {
+                pane_page
+            })
             .border_1()
             .border_color(rgb(palette().divider))
             .overflow_hidden()
@@ -423,7 +454,8 @@ impl Launcher {
         div()
             .relative()
             .size_full()
-            .bg(rgb(palette().chrome))
+            .when(!wallpaper, |root| root.bg(rgb(palette().chrome)))
+            .children(wallpaper_layer)
             .child(frame)
             .children(titlebar::resize_handles(window))
     }

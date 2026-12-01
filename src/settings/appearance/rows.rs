@@ -23,6 +23,10 @@ impl Launcher {
         let mut rows: Vec<Div> = self.unusable_themes().into_iter().collect();
         rows.push(self.folder_row(cx));
         rows.push(self.background_row(cx));
+        rows.push(self.background_scope_row(cx));
+        if self.settings.background_scope() == backend::BackgroundScope::Window {
+            rows.push(self.background_dim_row(cx));
+        }
         rows.push(self.scenery_row(cx));
         rows.push(self.reduced_graphics_row(cx));
         rows.push(self.header_row(cx));
@@ -98,7 +102,7 @@ impl Launcher {
         let reduced = self.settings.reduced_graphics();
         row(
             tr("Reduced graphics"),
-            tr("Keeps the Home banner's scene and the cat still. Also reduces motion in the launcher."),
+            tr("Keeps the background's scene and the cat still. Also reduces motion in the launcher."),
             div().child(
                 switch("alt-reduced-graphics", reduced)
                     .seen()
@@ -257,9 +261,9 @@ impl Launcher {
         };
         let lost = appearance::background_lost(&self.settings, &data);
         let source = match &behind {
-            Behind::Plain => tr("Off: the Home banner is plain."),
-            Behind::Personal(_) => tr("Your picture, in the Home banner."),
-            Behind::Theme(_) => tr("The theme's picture, in the Home banner."),
+            Behind::Plain => tr("Off: the background is plain."),
+            Behind::Personal(_) => tr("Your picture."),
+            Behind::Theme(_) => tr("The theme's picture."),
             Behind::Scene => tr("The theme's scene."),
         };
         let about = if unshown {
@@ -337,6 +341,92 @@ impl Launcher {
         )
     }
 
+    /// Where the picture (or the theme's scene) stands: Home's banner, or behind the whole
+    /// window with the chrome and pages floating over it.
+    fn background_scope_row(&mut self, cx: &mut Context<Self>) -> Div {
+        let scope = self.settings.background_scope();
+        let options: Vec<(backend::BackgroundScope, SharedString)> = backend::BackgroundScope::ALL
+            .into_iter()
+            .map(|scope| {
+                let label = match scope {
+                    backend::BackgroundScope::Banner => tr("Home banner"),
+                    backend::BackgroundScope::Window => tr("Whole window"),
+                };
+                (scope, label.into())
+            })
+            .collect();
+        let about = hint_of(
+            vec![
+                tr("The background stays in Home's banner.").into(),
+                tr("The background sits behind the whole window, under the sidebar and pages.")
+                    .into(),
+            ],
+            match scope {
+                backend::BackgroundScope::Banner => 0,
+                backend::BackgroundScope::Window => 1,
+            },
+        );
+        let this = cx.entity();
+        row_with(
+            tr("Where the background stands"),
+            Some(about),
+            div().child(crate::widgets::choice::choices(
+                "alt-background-scope",
+                &options,
+                scope,
+                move |scope, window, app| {
+                    this.update(app, |this, cx| {
+                        this.appearance_change(
+                            |s| {
+                                s.background_scope = Some(scope);
+                                Ok(())
+                            },
+                            window,
+                        );
+                        cx.notify();
+                    });
+                },
+            )),
+        )
+    }
+
+    /// How much the page colour dims a whole-window background while it is dragged.
+    fn background_dim_row(&mut self, cx: &mut Context<Self>) -> Div {
+        let dim = self.settings.background_dim();
+        let preview = self.background_slider.preview().unwrap_or(dim);
+        let shown = format!("{}%", (preview * 100.).round() as u8);
+        let slider = self.background_slider.render(
+            "alt-background-dim",
+            dim,
+            1. / f32::from(backend::MAX_BACKGROUND_DIM),
+            |this, value, cx| {
+                let percent = (value * 100.).round() as u8;
+                this.settings.background_dim_pct = Some(percent.min(backend::MAX_BACKGROUND_DIM));
+                this.save_settings();
+                cx.notify();
+            },
+            cx,
+        );
+        row(
+            tr("Dimming"),
+            tr("How much the page colour dims the background behind the sidebar and pages."),
+            div()
+                .flex()
+                .min_w_0()
+                .items_center()
+                .justify_end()
+                .gap(px(10.))
+                .child(slider.flex_1().min_w(px(80.)).max_w(px(200.)))
+                .child(
+                    div()
+                        .flex_none()
+                        .text_size(px(tokens::LABEL))
+                        .text_color(rgb(palette().muted))
+                        .child(shown),
+                ),
+        )
+    }
+
     /// Whether Home shows its background at all: a row of its own, its switch on the right like
     /// every other switch on the page.
     fn scenery_row(&mut self, cx: &mut Context<Self>) -> Div {
@@ -353,6 +443,6 @@ impl Launcher {
                 cx.notify();
             },
         ));
-        row(tr("Show the Home banner scene"), "", div().child(show))
+        row(tr("Show the background"), "", div().child(show))
     }
 }
