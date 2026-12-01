@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 /// never inside a version folder, so installing, updating or removing a version keeps the saves.
 pub fn game_home() -> PathBuf {
     if let Some(home) = std::env::var_os("SUNRISE_HOME").filter(|h| !h.is_empty()) {
-        return PathBuf::from(home);
+        return super::location::resolved_root(PathBuf::from(home));
     }
     if cfg!(test) {
         return crate::data_location::test_home().join("game");
@@ -18,7 +18,9 @@ pub fn game_home() -> PathBuf {
     if let Ok(Some(roots)) = crate::data_location::configured_roots() {
         return roots.game;
     }
-    crate::identity::game_folder_in(&dirs::data_dir().unwrap_or_else(std::env::temp_dir))
+    super::location::resolved_root(crate::identity::game_folder_in(
+        &dirs::data_dir().unwrap_or_else(std::env::temp_dir),
+    ))
 }
 
 /// Whether No AI is on: every AI feature hidden and off (`no_ai`, kept in the

@@ -8,7 +8,10 @@ use std::path::{Path, PathBuf};
 fn the_launcher_home_override_is_resolved_when_given() {
     let home = tempfile::tempdir().expect("a scratch home");
     let override_home = Some(home.path().as_os_str().to_owned());
-    assert_eq!(resolve_data_dir_from(override_home), home.path());
+    assert_eq!(
+        resolve_data_dir_from(override_home),
+        plain(home.path().canonicalize().expect("canonical scratch home"))
+    );
 }
 
 #[test]

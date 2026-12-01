@@ -22,20 +22,26 @@ fn resolve_data_dir() -> PathBuf {
     resolve_data_dir_from(std::env::var_os("SUNRISE_LAUNCHER_HOME"))
 }
 
+pub(super) fn resolved_root(path: PathBuf) -> PathBuf {
+    crate::data_location::canonical_data_path(&path).unwrap_or(path)
+}
+
 /// The data folder for `home`, the process's `SUNRISE_LAUNCHER_HOME` (empty means unset): the
 /// override, else the configured location, else the system's launcher folder. Taking the override
 /// as a value lets a test pass one without changing the process-wide variable other tests read in
 /// parallel.
 fn resolve_data_dir_from(home: Option<std::ffi::OsString>) -> PathBuf {
     if let Some(home) = home.filter(|h| !h.is_empty()) {
-        return PathBuf::from(home);
+        return resolved_root(PathBuf::from(home));
     }
     // A location that does not open stands in as the default folders, as
     // `data_location::startup` makes it for the window: never a panic here.
     if let Ok(Some(roots)) = crate::data_location::configured_roots() {
         return roots.launcher;
     }
-    crate::identity::launcher_folder_in(&dirs::data_dir().unwrap_or_else(std::env::temp_dir))
+    resolved_root(crate::identity::launcher_folder_in(
+        &dirs::data_dir().unwrap_or_else(std::env::temp_dir),
+    ))
 }
 
 /// A canonical path without Windows' verbatim prefix: `canonicalize` gives `\\?\C:\...` there,
