@@ -347,10 +347,9 @@ impl Launcher {
                 p.results = found;
                 p.status = Status::Done;
             }
-            Err(e) => {
-                p.results.clear();
-                p.status = Status::Failed(e);
-            }
+            // The source being down doesn't take away the packs already found: the page says
+            // why above them, so the rest of the list stays usable.
+            Err(e) => p.status = Status::Failed(e),
         }
     }
 
@@ -587,37 +586,65 @@ impl Launcher {
     }
 
     /// What the list shows for the search's state: placeholders, why it failed, nothing found,
-    /// or the tiles.
+    /// or the tiles. A failed search keeps its reason above the packs it already found, so one
+    /// source being unreachable never hides everything else.
     fn pack_body(&mut self, shared: Option<&str>, cx: &mut Context<Self>) -> AnyElement {
         let cols = tile_columns(self.discover_list_width());
-        match &self.mods_state.packs.status {
-            Status::Searching | Status::Idle => crate::widgets::feedback::skeleton_tiles(cols, 4),
-            Status::Failed(e) => card()
-                .p(px(20.))
+        if matches!(
+            self.mods_state.packs.status,
+            Status::Searching | Status::Idle
+        ) {
+            return crate::widgets::feedback::skeleton_tiles(cols, 4);
+        }
+        let failure = match &self.mods_state.packs.status {
+            Status::Failed(error) => Some(error.clone()),
+            _ => None,
+        };
+        if self.mods_state.packs.results.is_empty() {
+            return match failure {
+                Some(error) => self.pack_failure(&error, false, cx).into_any_element(),
+                None => muted(tr("Nothing found. Try another search.")).into_any_element(),
+            };
+        }
+        let grid = self.pack_grid(cols, shared, cx);
+        match failure {
+            Some(error) => div()
                 .flex()
                 .flex_col()
-                .items_start()
-                .gap(px(10.))
-                .child(
-                    div()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .child(tr("Modrinth can't be reached")),
-                )
-                .child(muted(e.clone()))
-                .child(
-                    secondary("alt-pack-retry", tr("Try again")).on_click(cx.listener(
-                        |this, _: &ClickEvent, _, cx| {
-                            this.pack_search();
-                            cx.notify();
-                        },
-                    )),
-                )
+                .gap(px(14.))
+                .child(self.pack_failure(&error, true, cx))
+                .child(grid)
                 .into_any_element(),
-            Status::Done if self.mods_state.packs.results.is_empty() => {
-                muted(tr("Nothing found. Try another search.")).into_any_element()
-            }
-            Status::Done => self.pack_grid(cols, shared, cx),
+            None => grid,
         }
+    }
+
+    /// Why a pack search failed, with Try again. `kept` says the list under it still shows the
+    /// last packs it found.
+    fn pack_failure(&self, error: &str, kept: bool, cx: &mut Context<Self>) -> Div {
+        card()
+            .p(px(20.))
+            .flex()
+            .flex_col()
+            .items_start()
+            .gap(px(10.))
+            .child(
+                div()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(tr("Modrinth can't be reached")),
+            )
+            .child(muted(error.to_owned()))
+            .when(kept, |card| {
+                card.child(muted(tr("Showing the last results.")))
+            })
+            .child(
+                secondary("alt-pack-retry", tr("Try again")).on_click(cx.listener(
+                    |this, _: &ClickEvent, _, cx| {
+                        this.pack_search();
+                        cx.notify();
+                    },
+                )),
+            )
     }
 
     /// The tiles, `cols` to a row, culled so a long list draws only the rows near the view.

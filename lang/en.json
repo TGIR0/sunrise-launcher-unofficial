@@ -3283,5 +3283,6 @@
   "Installing {mods}": "Installing {mods}",
   "Updating {mods}": "Updating {mods}",
   "Play queued": "Play queued",
-  "Play after install": "Play after install"
+  "Play after install": "Play after install",
+  "Showing the last results.": "Showing the last results."
 }

@@ -190,3 +190,32 @@ fn shader_scope_searches_shader_packs() {
         Kind::Shader
     );
 }
+
+#[test]
+fn a_failed_search_keeps_the_packs_it_already_found() {
+    use crate::mods::home_tests::in_scratch_launcher;
+    in_scratch_launcher(
+        "mods::pack_discover::tests::a_failed_search_keeps_the_packs_it_already_found",
+        |launcher| {
+            let found = project("dp", SourceId::Modrinth, Kind::DataPack);
+            launcher.mods_state.packs.seq = 7;
+            launcher.mods_state.packs.results = vec![found.clone()];
+            launcher.mods_state.packs.status = Status::Done;
+
+            // A source that is unreachable says why, but keeps the packs already found.
+            launcher.pack_answer(7, Err("No connection to Modrinth".into()));
+            assert_eq!(launcher.mods_state.packs.results, vec![found]);
+            assert!(matches!(
+                launcher.mods_state.packs.status,
+                Status::Failed(_)
+            ));
+
+            // A later answer clears the failure, and only the latest search's answer is taken.
+            launcher.pack_answer(6, Ok(Vec::new()));
+            assert_eq!(launcher.mods_state.packs.results.len(), 1);
+            launcher.pack_answer(7, Ok(Vec::new()));
+            assert!(launcher.mods_state.packs.results.is_empty());
+            assert!(matches!(launcher.mods_state.packs.status, Status::Done));
+        },
+    );
+}
