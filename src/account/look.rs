@@ -219,9 +219,7 @@ pub fn save(request: &Request, tools: &Tools) -> Outcome {
             out.arms = tools
                 .library
                 .clone()
-                .and_then(|dir| {
-                    skin_library::set_slim(&dir, &saved, sent.slim).map_err(String::from)
-                })
+                .and_then(|dir| skin_library::set_slim(&dir, &saved, sent.slim))
                 .err();
         }
         out.skin = Some(change);
@@ -288,9 +286,11 @@ fn upload_skin(
                 *kept = Kept::Failed(why.clone());
                 return Err(why);
             };
-            match tools.library.clone().and_then(|dir| {
-                skin_library::add(&dir, &png, "", Some(model == "slim")).map_err(String::from)
-            }) {
+            match tools
+                .library
+                .clone()
+                .and_then(|dir| skin_library::add(&dir, &png, "", Some(model == "slim")))
+            {
                 Ok(saved) => {
                     *kept = Kept::Kept {
                         url: url.clone(),

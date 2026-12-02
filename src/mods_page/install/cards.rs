@@ -1,7 +1,6 @@
 //! What a registry card shows: its control, label, note, outcome, stage and ETA.
 use super::*;
-use crate::eta::stage_label;
-use crate::widgets::button::secondary;
+use crate::eta::{stage_fraction, stage_label};
 
 impl Launcher {
     pub(crate) fn registry_card(&self, id: &str) -> Option<Card<'_>> {
@@ -14,8 +13,17 @@ impl Launcher {
         button: impl FnOnce(String) -> AnyElement,
     ) -> Option<AnyElement> {
         match self.registry_card(id)? {
-            // Keep the status on the card; the job strip draws the progress bar.
-            Card::Progress(stage) => Some(button(stage_label(stage))),
+            Card::Progress(stage) => Some(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.))
+                    .child(button(stage_label(stage)))
+                    .children(stage_fraction(stage).map(|fraction| {
+                        crate::widgets::progress_bar(Some((fraction, fraction)), &self.theme)
+                    }))
+                    .into_any_element(),
+            ),
             Card::Waiting => Some(button(tr("Waiting to install…").into())),
             Card::Done(_) => None,
         }
@@ -89,12 +97,12 @@ impl Launcher {
                 .gap(px(8.))
                 .child(label)
                 .child(
-                    secondary("install-outcome-detail", tr("Show why")).on_click(cx.listener(
-                        move |this, _, _, cx| {
+                    crate::frame::button("install-outcome-detail", tr("Show why")).on_click(
+                        cx.listener(move |this, _, _, cx| {
                             this.open_notice(detail.clone(), None);
                             cx.notify();
-                        },
-                    )),
+                        }),
+                    ),
                 )
         });
         Some(

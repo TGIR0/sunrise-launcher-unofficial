@@ -16,38 +16,6 @@ use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use sunrise_launcher_smod::install_lock::{lock_home, HomeLockGuard};
 
-/// Why a profile's first Play couldn't be bound, downloaded or prepared: the message as the
-/// player reads it. Converting from and into a `String` keeps `?` working and the text unchanged.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct FirstPlayError(String);
-
-impl std::fmt::Display for FirstPlayError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
-    }
-}
-
-impl std::error::Error for FirstPlayError {}
-
-impl From<String> for FirstPlayError {
-    fn from(detail: String) -> Self {
-        Self(detail)
-    }
-}
-
-impl From<FirstPlayError> for String {
-    fn from(error: FirstPlayError) -> Self {
-        error.0
-    }
-}
-
-impl From<FirstPlayError> for super::StartError {
-    /// The same `Other` a `String` becomes, so Play reports a first Play's failure as before.
-    fn from(error: FirstPlayError) -> Self {
-        Self::from(error.0)
-    }
-}
-
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "kebab-case", deny_unknown_fields)]
 enum Selection {
@@ -269,7 +237,7 @@ impl Profile {
             None => return Err(changed().into()),
         };
         Self::open_using(game, cache, &instance.home, None, |actual| {
-            expected.check(instance, actual).map_err(String::from)
+            expected.check(instance, actual)
         })
     }
 
@@ -447,13 +415,11 @@ impl Profile {
             let epoch = inputs(&home)?;
             super::inputs::check_browser_rows(&home, &scan_packages(&home)?)?;
             if old.inputs == epoch && replacement.is_none() {
-                // No new generation will be recorded. Verify its binaries once at
-                // handoff, after any pre-launch hook has finished.
+                // No new generation: the binaries are hashed once at handoff, after any pre-launch hook.
                 super::verify_included(old.base(), old.executable(), &home)?;
                 return Ok(Some((old, false)));
             }
-            // A refresh must verify the old binaries before recording a new digest.
-            // Hash the prepared files here if the refresh will compile, or at handoff.
+            // A refresh hashes the old binaries before recording a new digest.
             old.verify_binaries()?;
             let verified_resources = if replacement.is_none()
                 && needs_native_build(old.base(), old.executable(), &home)
@@ -592,34 +558,7 @@ impl Profile {
         &mut self,
         choose: impl FnOnce() -> Result<FirstBuild, String>,
         progress: impl Fn(f32),
-    ) -> Result<FirstAttempt<'_>, FirstPlayError> {
-        self.begin_first_cancellable(choose, progress, None)
-    }
-
-    /// [`Self::begin_first`], whose download stops once `stop` is asked.
-    pub fn begin_first_cancellable(
-        &mut self,
-        choose: impl FnOnce() -> Result<FirstBuild, String>,
-        progress: impl Fn(f32),
-        stop: Option<&native_mods::Cancellation>,
-    ) -> Result<FirstAttempt<'_>, FirstPlayError> {
-        self.begin_first_with_phases(
-            choose,
-            |phase| {
-                if let backend::InstallPhase::Downloading(fraction) = phase {
-                    progress(fraction);
-                }
-            },
-            stop,
-        )
-    }
-
-    fn begin_first_with_phases(
-        &mut self,
-        choose: impl FnOnce() -> Result<FirstBuild, String>,
-        progress: impl Fn(backend::InstallPhase),
-        stop: Option<&native_mods::Cancellation>,
-    ) -> Result<FirstAttempt<'_>, FirstPlayError> {
+    ) -> Result<FirstAttempt<'_>, String> {
         let home = self.home().to_path_buf();
         let mut admitted = None;
         let initial = {
@@ -651,23 +590,22 @@ impl Profile {
                 },
             )?;
             if initial.inputs != epoch {
-                return Err(unsettled!().into());
+                return Err(unsettled!());
             }
             initial
         };
         let mut bound = admitted.map_or_else(|| Bound::from_record(initial), Ok)?;
         if let Selection::Download { archive } = &bound.selection {
             if bound.proof.is_none() {
-                let proof = archive.prove_cancellable(&bound.base, stop)?;
+                let proof = archive.prove(&bound.base)?;
                 let _references = ReferencePublication::begin(&home)?;
                 self.0
                     .prove_bootstrap(|_| serde_json::to_value(&proof).map_err(|e| e.to_string()))?;
                 bound.proof = Some(proof);
             }
-            archive.install_cancellable(
+            archive.install(
                 &bound.base,
                 bound.proof.as_ref().expect("saved download proof"),
-                stop,
                 progress,
             )?;
         }
@@ -675,7 +613,7 @@ impl Profile {
             let _manifest = game_lock(&home)?;
             let _references = ReferencePublication::begin(&home)?;
             if inputs(&home)? != bound.inputs {
-                return Err(unsettled!().into());
+                return Err(unsettled!());
             }
             bound.verify_image()?;
             self.0.resume_bootstrap()?
@@ -755,28 +693,16 @@ impl FirstAttempt<'_> {
         Ok(())
     }
 
-    pub fn prepare(&self, log: &dyn Fn(String)) -> Result<(), FirstPlayError> {
-        self.prepare_cancellable(log, None)
-    }
-
-    /// [`Self::prepare`], whose preparer is stopped once `stop` is asked.
-    pub fn prepare_cancellable(
-        &self,
-        log: &dyn Fn(String),
-        stop: Option<&native_mods::Cancellation>,
-    ) -> Result<(), FirstPlayError> {
-        Resources::for_play(self.base(), self.handoff(), log, stop)
-            .map(drop)
-            .map_err(FirstPlayError)
+    pub fn prepare(&self, log: &dyn Fn(String)) -> Result<(), String> {
+        Resources::for_play(self.base(), self.handoff(), log).map(drop)
     }
 
     pub(super) fn prepare_with(
         &self,
         log: &dyn Fn(String),
         diagnostics: &dyn Fn(String),
-        stop: Option<&native_mods::Cancellation>,
     ) -> Result<PreparedResources, String> {
-        Resources::for_play_with(self.base(), self.handoff(), log, diagnostics, stop)
+        Resources::for_play_with(self.base(), self.handoff(), log, diagnostics)
     }
 
     pub fn exact_image(

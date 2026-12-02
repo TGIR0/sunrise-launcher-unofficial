@@ -10,11 +10,7 @@ impl Launcher {
                 self.finish_nightly_receipt_retry(&warning, result);
             }
             Msg::NativeProgress(step) => {
-                let shown = step.shown();
-                if self.native_step.as_deref() != Some(shown.as_str()) {
-                    let _ = native_mods::append_log(&shown);
-                }
-                self.native_step = Some(shown);
+                self.native_step = Some(step.shown());
                 self.native_progress = Some(step.progress());
                 if let Some(run) = &mut self.mods_state.build {
                     run.step(&step);
@@ -116,7 +112,6 @@ impl Launcher {
         let instance = instances::selected();
         self.native_for = Some(instance.id.clone());
         let plays = self.version_of(&instance).cloned();
-        let newer = base.is_some();
         let base = base.or_else(|| native_mods::base_for(plays.as_deref(), &self.installed, false));
         let Some(base) = base else {
             let error = tr("Install Sunrise first.").to_string();
@@ -148,7 +143,6 @@ impl Launcher {
             .play_after_build
             .as_ref()
             .is_some_and(|play| play.instance == instance.id);
-        log_started(&base, for_play, newer, leave_out);
         let mut run = crate::mods::build_run::Run::start(
             instance.id.clone(),
             instance.name.clone(),
@@ -161,65 +155,29 @@ impl Launcher {
         if for_play || std::mem::take(&mut self.mods_state.build_wanted) {
             self.open_sheet(crate::sheets::Sheet::ModBuild);
         }
+        let tx = self.tx.clone();
         // The release list the window already has: the build reads it and asks GitHub for none.
         let catalogue = match &self.releases {
             Load::Ready(releases) => Some(releases.clone()),
             _ => None,
         };
-        spawn_build(
-            self.tx.clone(),
-            base,
-            instance,
-            leave_out,
-            cancellation,
-            catalogue,
-        );
+        std::thread::spawn(move || {
+            let result = native_mods::build_installed(
+                &base,
+                &instance,
+                None,
+                leave_out,
+                &cancellation,
+                |step| {
+                    let _ = tx.send(Msg::NativeProgress(step));
+                },
+                move || catalogue,
+            );
+            let _ = tx.send(Msg::Native(
+                result.map(native_mods::ClientBuild::into_version),
+            ));
+        });
     }
-}
-
-/// Says in the launcher log what asked for a build on `base`, so a log read later says why one
-/// ran: Play, Build, or a choice of a newer build; and whether mods saved in worlds were left out.
-fn log_started(base: &str, for_play: bool, newer: bool, leave_out: bool) {
-    sunrise_launcher::launcher_log::line(format!(
-        "Native build started by {} on {base}{}",
-        match (for_play, newer) {
-            (true, _) => "Play",
-            (false, true) => "a choice of a newer build",
-            (false, false) => "Build",
-        },
-        if leave_out {
-            ", leaving out mods worlds were saved with"
-        } else {
-            ""
-        }
-    ));
-}
-
-/// Builds `instance`'s native mods on `base` off the UI thread, sending its steps and result.
-fn spawn_build(
-    tx: Sender<Msg>,
-    base: String,
-    instance: instances::Instance,
-    leave_out: bool,
-    cancellation: native_mods::Cancellation,
-    catalogue: Option<Vec<Release>>,
-) {
-    std::thread::spawn(move || {
-        let result = native_mods::build_installed(
-            &base,
-            &instance,
-            None,
-            leave_out,
-            &cancellation,
-            |step| {
-                let _ = tx.send(Msg::NativeProgress(step));
-            },
-            move || catalogue,
-        );
-        let _ = tx.send(Msg::Native(
-            result.map(native_mods::ClientBuild::into_version),
-        ));
-    });
 }
 
 /// What a failed build says, and the mods that stopped it: a mod's own compile failure, or the

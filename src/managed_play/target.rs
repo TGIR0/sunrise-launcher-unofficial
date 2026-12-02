@@ -33,12 +33,6 @@ impl From<String> for TargetError {
     }
 }
 
-impl From<crate::instances::ProfileError> for TargetError {
-    fn from(error: crate::instances::ProfileError) -> Self {
-        Self(error.into())
-    }
-}
-
 impl From<TargetError> for String {
     fn from(error: TargetError) -> Self {
         error.0

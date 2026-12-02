@@ -28,21 +28,12 @@ pub(crate) struct Facts {
     pub mutating: bool,
     pub registry: Option<InstallProgress>,
     pub registry_accepts_play: bool,
-    /// What the download, preparation and start under way can be stopped by.
-    pub install_stoppable: bool,
-    pub prepare_stoppable: bool,
-    pub start_stoppable: bool,
-    /// A stop was asked and the work is winding down.
-    pub stopping: bool,
     /// The game runs.
     pub running: bool,
     /// An account is selected, or the developer's offline Play is on.
     pub signed_in: bool,
     /// The selected profile has an installed build to play.
     pub installed: bool,
-    /// The profile's saved build choice differs from the build it plays: Play becomes the
-    /// action that runs the switch. True when the chosen build still has to be downloaded.
-    pub switch_build: Option<bool>,
     /// The configured data folder could be opened, regardless of any move notice.
     pub located: bool,
     pub client_error: Option<String>,
@@ -62,10 +53,6 @@ pub(crate) struct Facts {
     /// How many mods the game was made without.
     pub mods_off: usize,
     pub pending_mods: bool,
-    /// Play was pressed while the list of builds loaded: it goes on when the list arrives.
-    pub waiting_for_builds: bool,
-    /// The list of builds is here and none suits the selected profile.
-    pub no_build_match: bool,
 }
 
 /// Play itself: what it says, in the order the states win.
@@ -83,10 +70,6 @@ pub(crate) enum Main {
     Stop,
     SignIn,
     Install,
-    /// The chosen build is not the one the profile plays, and has to be downloaded first.
-    InstallBuild,
-    /// The chosen build is on disk: only the switch is left.
-    SwitchBuild,
     Play,
     BuildAndPlay,
 }
@@ -108,34 +91,6 @@ pub(crate) enum Act {
     Resolve,
     /// "Update game".
     Update,
-    /// "Sign in": a start refused for want of a signed-in account opens the sign-in.
-    SignIn,
-    /// "Choose build": no build suits the profile, so the chooser opens.
-    ChooseBuild,
-}
-
-/// Work Play waits for that Stop ends: a game download, a preparation, or the start of the
-/// game (its download, preparation and mod build).
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) enum Halt {
-    Install,
-    Prepare,
-    Start,
-}
-
-/// How long after Play is pressed a second press on the same button is ignored: Play turns into
-/// Stop under the cursor, and a double click must not cancel the launch it just started.
-pub(crate) const PLAY_DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(600);
-
-/// Whether a press at `now` lands inside the debounce window of the Play pressed at `pressed`.
-pub(crate) fn debounced(pressed: Option<std::time::Instant>, now: std::time::Instant) -> bool {
-    pressed.is_some_and(|at| now.saturating_duration_since(at) < PLAY_DEBOUNCE)
-}
-
-/// Whether Stop asks first: only a game that is running holds anything unsaved. Stopping a start
-/// that has not opened the game yet loses nothing.
-pub(crate) fn stop_asks(main: Main) -> bool {
-    main == Main::Stop
 }
 
 /// What the strip's one button does, off Home.
@@ -146,8 +101,6 @@ pub(crate) enum StripAct {
     StopGame,
     /// Stop an active registry install or native build-tools download.
     StopInstall,
-    /// Stop the game download, preparation or start Play waits for.
-    Stop(Halt),
     /// Nothing can be done from here: Home has Play and the whole story.
     Home,
 }
@@ -168,12 +121,6 @@ pub(crate) struct View {
     /// That sentence is a problem.
     pub failed: bool,
     pub act: Option<Act>,
-    /// Why Play can't be pressed, when it can't: its tooltip.
-    pub blocked: Option<&'static str>,
-    /// What stops the work under way, when it can be stopped.
-    pub halt: Option<Halt>,
-    /// The work was asked to stop and is winding down.
-    pub stopping: bool,
     /// "2 mods not on this build": said only when nothing else is.
     pub mods_off: Option<usize>,
 }
@@ -288,21 +235,6 @@ impl Facts {
         self.mutating || self.preparing || self.building || self.starting
     }
 
-    /// Why a press on Play, or on a world or server's Play, would do nothing now.
-    pub(crate) fn blocked(&self) -> Option<&'static str> {
-        if !self.located {
-            Some(tr(
-                "The data folder isn't available. Fix it in Settings first.",
-            ))
-        } else if self.running || self.starting {
-            Some(tr("The game is already running."))
-        } else if self.busy() {
-            Some(tr("Wait for the current work to finish."))
-        } else {
-            None
-        }
-    }
-
     pub(crate) fn view(&self) -> View {
         let busy = self.busy();
         let main = if let Some(progress) = self.installing {
@@ -319,17 +251,6 @@ impl Facts {
             Main::ChangingMods
         } else if self.running {
             Main::Stop
-        } else if self.switch_build.is_some() && !self.signed_in {
-            // Installing or switching a build prepares it, and preparing may download Minecraft
-            // from Mojang for the account that owns it: a player with no ready account (none, or
-            // its sign-in expired) signs in first, never halfway through.
-            Main::SignIn
-        } else if let Some(download) = self.switch_build {
-            if download {
-                Main::InstallBuild
-            } else {
-                Main::SwitchBuild
-            }
         } else if !self.signed_in {
             Main::SignIn
         } else if !self.installed {
@@ -350,15 +271,7 @@ impl Facts {
             .or_else(|| step(Step::Crash, &self.crash));
         // A problem is said in one plain sentence; whatever else there is opens as a sheet,
         // word for word.
-        let brief = problem
-            .as_ref()
-            .map(|(step, raw)| plain(*step, raw))
-            .or_else(|| {
-                self.no_build_match.then(|| {
-                    tr("No downloadable build matches this profile. Choose a game build.")
-                        .to_string()
-                })
-            });
+        let brief = problem.as_ref().map(|(step, raw)| plain(*step, raw));
         // The way out belongs to the step whose problem is said, never to another's left over.
         let failed_at = problem.as_ref().map(|(step, _)| *step);
         let problem = problem.map(|(_, raw)| raw);
@@ -386,13 +299,6 @@ impl Facts {
             .map(|_| tr("A mod install couldn't be finished.").into())
             .or(brief)
             .filter(|_| !self.building)
-            // Not a problem: Play is only waiting, and goes on by itself.
-            .or_else(|| {
-                self.waiting_for_builds.then(|| {
-                    tr("Checking available builds. Play will continue when the list is ready.")
-                        .to_string()
-                })
-            })
             .or_else(|| hold.clone())
             .or_else(|| update.map(|build| trf("{build} is available", &[("build", build)])));
         let way_out = match failed_at {
@@ -408,10 +314,6 @@ impl Facts {
                 text: detail.clone(),
                 way_out: Some(WayOut::ProfileFolder(home.clone())),
             })
-        } else if failed_at == Some(Step::Start) && !self.signed_in {
-            Some(Act::SignIn)
-        } else if self.no_build_match && failed_at.is_none() {
-            Some(Act::ChooseBuild)
         } else if failed_at == Some(Step::Build) && self.build_result.is_some() {
             Some(Act::BuildResult)
         } else if let Some(text) = problem.filter(|_| way_out.is_some() || more) {
@@ -425,22 +327,12 @@ impl Facts {
         // Mods the game was made without are no problem to raise: one quiet line, at most.
         let mods_off =
             (said.is_none() && !self.building && self.mods_off > 0).then_some(self.mods_off);
-        let halt = match main {
-            Main::Installing(_) if self.install_stoppable => Some(Halt::Install),
-            Main::Preparing if self.prepare_stoppable => Some(Halt::Prepare),
-            Main::Starting | Main::Step(_) if self.start_stoppable => Some(Halt::Start),
-            _ => None,
-        };
-        let enabled = location_allows_action(
-            self.located,
-            busy && !matches!(main, Main::RegistryInstall(_, true)),
-        );
         View {
             main,
-            blocked: self.blocked().filter(|_| !enabled),
-            halt,
-            stopping: halt.is_some() && self.stopping,
-            enabled,
+            enabled: location_allows_action(
+                self.located,
+                busy && !matches!(main, Main::RegistryInstall(_, true)),
+            ),
             said,
             play_detail,
             offer,
@@ -467,12 +359,10 @@ impl Main {
             Main::ChangingMods => tr("Changing mods…").into(),
             Main::RegistryInstall(stage, _) => crate::mods_page::install::stage_label(stage).into(),
             Main::Stop => tr("Stop game").into(),
-            // Signed out, Play says so before it is pressed; pressing it opens the sign-in,
-            // and the game still waits for a press once it is done.
-            Main::SignIn => tr("Sign in to play").into(),
+            // Signed out, Play keeps its name: the account chip is the one "Sign in with
+            // Microsoft". Pressing it signs in first and then plays (`play_game`).
+            Main::SignIn => tr("Play").into(),
             Main::Install => tr("Install and play").into(),
-            Main::InstallBuild => tr("Install build").into(),
-            Main::SwitchBuild => tr("Switch build").into(),
             Main::Play => tr("Play").into(),
             Main::BuildAndPlay => tr("Build mods and play").into(),
         }
@@ -482,6 +372,7 @@ impl Main {
     /// added to the page.
     pub(crate) fn tooltip(self) -> Option<SharedString> {
         match self {
+            Main::SignIn => Some(tr("Sign in to play").into()),
             Main::RegistryInstall(_, true) => Some(tr("Play when the install is ready").into()),
             _ => None,
         }
@@ -512,8 +403,6 @@ impl Act {
             | Act::Resolve => tr("Fix…"),
             Act::BuildResult | Act::Notice { way_out: None, .. } => tr("Details…"),
             Act::Update => tr("Update game"),
-            Act::SignIn => tr("Sign in"),
-            Act::ChooseBuild => tr("Choose build"),
         }
     }
 }
@@ -531,7 +420,7 @@ impl StripAct {
     pub(crate) fn label(&self) -> &'static str {
         match self {
             StripAct::Act(act) => act.label(),
-            StripAct::StopGame | StripAct::StopInstall | StripAct::Stop(_) => tr("Stop"),
+            StripAct::StopGame | StripAct::StopInstall => tr("Stop"),
             StripAct::Home => tr("Go to Home"),
         }
     }
@@ -553,7 +442,7 @@ impl View {
                 {
                     StripAct::StopInstall
                 }
-                _ => self.halt.map_or(StripAct::Home, StripAct::Stop),
+                _ => StripAct::Home,
             };
             return Some((
                 self.play_detail
@@ -564,10 +453,9 @@ impl View {
             ));
         }
         match (&self.said, &self.act) {
-            (
-                Some(said),
-                Some(act @ (Act::BuildResult | Act::Notice { .. } | Act::ChooseBuild)),
-            ) if self.failed => Some((said.clone().into(), StripAct::Act(act.clone()))),
+            (Some(said), Some(act @ (Act::BuildResult | Act::Notice { .. }))) if self.failed => {
+                Some((said.clone().into(), StripAct::Act(act.clone())))
+            }
             (Some(said), _) if self.failed => Some((said.clone().into(), StripAct::Home)),
             (Some(said), Some(Act::Resolve)) => {
                 Some((said.clone().into(), StripAct::Act(Act::Resolve)))
@@ -619,63 +507,11 @@ impl Launcher {
             starting: self.starting_client.is_some() || self.play_admission.is_some(),
             step: self.play_step,
             play_detail,
-            // A switch flipped on a Home card takes a moment and shows itself on its card: Play
-            // and the profile list don't turn to "Changing mods…" and back for it (the flash a
-            // flip used to make). Play still waits for it (`play_game`).
-            mutating: (self.mutating() && !self.ui.home.tabs.quiet) || self.switch_busy(),
+            mutating: self.mutating() || self.switch_busy(),
             registry: self.registry_stage(),
             registry_accepts_play: self.registry_accepts_play(),
             running: self.client.is_some(),
-            install_stoppable: self.install_stop.is_some(),
-            prepare_stoppable: self.prepare_stop.is_some(),
-            // Only the admitted worker (not a pack's legacy start) holds a stop.
-            start_stoppable: self.starting_client.is_some() && self.native_cancellation.is_some(),
-            stopping: self.halting(),
             ..Facts::default()
-        }
-    }
-
-    /// Why a world's or server's Play button should be disabled now, or None when a press
-    /// starts the game. Mirrors the refusal at the top of `play_game`.
-    pub(crate) fn play_blocked_reason(&self) -> Option<&'static str> {
-        let facts = Facts {
-            located: !self.location_unavailable,
-            ..self.launch_activity()
-        };
-        let refused = self.client.is_some()
-            || (self.launch_busy() && !self.registry_accepts_play())
-            || self.location_unavailable;
-        facts.blocked().filter(|_| refused)
-    }
-
-    /// A stop was asked of the game download, preparation or start under way.
-    pub(crate) fn halting(&self) -> bool {
-        [
-            &self.install_stop,
-            &self.prepare_stop,
-            &self.native_cancellation,
-        ]
-        .into_iter()
-        .flatten()
-        .any(|stop| stop.is_stopped())
-    }
-
-    /// Stops what Play waits for. Nothing asks first: what was downloaded stays for next time.
-    pub(crate) fn halt(&mut self, halt: Halt) {
-        match halt {
-            Halt::Install => {
-                if let Some(stop) = &self.install_stop {
-                    stop.stop();
-                }
-            }
-            Halt::Prepare => {
-                if let Some(stop) = &self.prepare_stop {
-                    stop.stop();
-                }
-            }
-            // The start's worker holds the same stop as a native build: its download, its
-            // preparer and its build all check it, and the game never opens after it.
-            Halt::Start => self.stop_build(),
         }
     }
 
@@ -683,11 +519,10 @@ impl Launcher {
         let active = self.selected_instance();
         let launch = self.ui.home.mods.launch();
         let held = self.held_update();
-        let pending = active.and_then(|i| self.pending_build(i));
         Facts {
-            signed_in: self.account_ready(),
+            signed_in: self.accounts.selected().is_some()
+                || sunrise_launcher::developer_offline::selected(),
             installed: active.and_then(|i| self.version_of(i)).is_some(),
-            switch_build: pending.as_ref().map(|tag| !self.installed.contains(tag)),
             located: !self.location_unavailable,
             client_error: self.client_error.clone(),
             install_recovery: self
@@ -707,65 +542,30 @@ impl Launcher {
             crash: self.crash.as_ref().map(|c| c.summary.clone()),
             build_gone: self.build_gone(),
             held: held.map(|h| h.to),
-            // A chosen build waits to be installed: an update would be a second answer.
             update: self
                 .game_update()
-                .filter(|_| pending.is_none())
                 .map(|r| crate::sheets::build_name(&r.tag)),
             mods_off: launch.map_or(0, |summary| summary.mods_off),
             pending_mods: launch.is_some_and(|summary| summary.pending_mods),
-            waiting_for_builds: self.ui.after_list.is_some(),
-            no_build_match: self.ui.no_build_match,
             ..self.launch_activity()
         }
     }
 
-    /// Stop on the banner while Play waits: ignored for a moment after Play, so the double click
-    /// that started the launch doesn't also stop it.
-    pub(crate) fn halt_pressed(&mut self, halt: Halt) {
-        if debounced(self.ui.play_pressed, std::time::Instant::now()) {
-            return;
-        }
-        self.halt(halt);
-    }
-
-    /// Play was pressed: it stops a running game (after asking), else starts the selected
-    /// profile.
+    /// Play was pressed: it stops a running game, else starts the selected profile.
     pub(crate) fn press_play(&mut self) {
-        let now = std::time::Instant::now();
-        if debounced(self.ui.play_pressed, now) {
-            return;
-        }
-        if self.client.is_some() {
-            if stop_asks(self.launch_facts().view().main) {
-                self.ask_to_stop_game();
-            } else if let Some(client) = &self.client {
-                client.kill();
-            }
-            return;
-        }
-        self.ui.play_pressed = Some(now);
-        if self
-            .selected_instance()
-            .is_some_and(|i| self.pending_build(i).is_some())
-        {
-            // Play is the install action while the chosen build isn't the one played.
-            self.switch_to_chosen_build();
+        if let Some(client) = &self.client {
+            client.kill();
         } else {
-            self.play_from_home();
+            self.play_game(crate::launcher_play::PlayDestination::Home);
         }
     }
 
     pub(crate) fn launch_act(&mut self, act: &Act) {
         match act {
             Act::StopBuild => self.stop_build(),
-            Act::BuildResult => self.show_build_logs(),
+            Act::BuildResult => self.open_sheet(Sheet::ModBuild),
             Act::Notice { text, way_out } => self.open_notice(text.clone(), way_out.clone()),
             Act::Resolve => self.open_sheet(Sheet::Resolve),
-            // A build waiting to be installed signs in to install it; else to play.
-            Act::SignIn if self.launch_facts().switch_build.is_some() => self.sign_in_to_install(),
-            Act::SignIn => self.sign_in_to_play(),
-            Act::ChooseBuild => self.open_sheet(Sheet::Build),
             // One press: download, prepare and switch to the channel's newest build, in the
             // switch dialog, as the channel rows do. A following profile keeps following; one
             // that stays on a build stays on the new one.
@@ -783,9 +583,12 @@ impl Launcher {
     pub(crate) fn strip_act(&mut self, act: &StripAct) {
         match act {
             StripAct::Act(act) => self.launch_act(act),
-            StripAct::StopGame => self.ask_to_stop_game(),
+            StripAct::StopGame => {
+                if let Some(client) = &self.client {
+                    client.kill();
+                }
+            }
             StripAct::StopInstall => self.stop_registry_install(),
-            StripAct::Stop(halt) => self.halt(*halt),
             StripAct::Home => self.navigate(crate::frame::Page::Home),
         }
     }
@@ -845,6 +648,7 @@ impl Launcher {
                     lines,
                     true,
                 ));
+                self.open_sheet(crate::sheets::Sheet::ModBuild);
             }
             Msg::ManagedBuildLog(output) => {
                 if let Some(run) = self.mods_state.build.as_mut().filter(|run| run.for_play) {
@@ -874,13 +678,6 @@ impl Launcher {
                                 run, error, cancelled,
                             );
                     }
-                }
-                if captured_build_error
-                    && !close_build_sheet
-                    && self.ui.sheet.is_none()
-                    && self.ui.page == crate::frame::Page::Home
-                {
-                    self.open_sheet(crate::sheets::Sheet::ModBuild);
                 }
                 if close_build_sheet && self.ui.sheet == Some(crate::sheets::Sheet::ModBuild) {
                     self.close_sheet();
@@ -973,7 +770,5 @@ impl Launcher {
     }
 }
 
-mod stop_game;
 #[cfg(test)]
 mod tests;
-pub(crate) mod waiting;

@@ -37,13 +37,6 @@ pub struct Cancellation {
     flag: Arc<AtomicBool>,
 }
 
-/// A stopped build attempt stops its jar downloads too, with the same reason.
-impl crate::jars::Stop for Cancellation {
-    fn stopped(&self) -> std::io::Result<()> {
-        self.check().map_err(std::io::Error::other)
-    }
-}
-
 /// Clears a tracked process PID when the watched child finishes or exits early.
 pub(crate) struct ProcessGuard {
     cancellation: Cancellation,
@@ -539,28 +532,12 @@ pub(super) fn command(rust: &Toolchain, program: &Path) -> std::process::Command
 /// The most of the tool's error output kept for the build log: its last lines.
 const MAX_ERRORS: usize = 16 << 10;
 
-/// Strips giant `PATH="..."` dumps from `$ cd ...` compiler command lines so build logs stay
-/// readable without losing flags or compiler diagnostics.
-fn trim_path_dump(line: String) -> String {
-    if !line.starts_with("$ ") {
-        return line;
-    }
-    let Some(start) = line.find("PATH=\"") else {
-        return line;
-    };
-    let rest = &line[start + 6..];
-    let Some(end) = rest.find('"') else {
-        return line;
-    };
-    format!("{}PATH=<trimmed>{}", &line[..start], &rest[end + 1..])
-}
-
 /// The last lines of `stream`, read lossily, at most [`MAX_ERRORS`] bytes of them.
 pub(super) fn tail(stream: impl std::io::Read) -> String {
     let mut kept = std::collections::VecDeque::new();
     let mut size = 0;
     for line in BufReader::new(stream).split(b'\n').map_while(Result::ok) {
-        let line = trim_path_dump(String::from_utf8_lossy(&line).trim_end().to_owned());
+        let line = String::from_utf8_lossy(&line).trim_end().to_owned();
         size += line.len() + 1;
         kept.push_back(line);
         while size > MAX_ERRORS {

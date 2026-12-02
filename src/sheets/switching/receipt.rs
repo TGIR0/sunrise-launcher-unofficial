@@ -1,6 +1,5 @@
 //! The Build changes report: reading a profile's receipt, its sheet and acknowledging it.
 use super::*;
-use crate::widgets::button::secondary;
 
 impl Launcher {
     pub(crate) fn check_build_changes(&mut self, home: &Path, cx: &mut Context<Self>) -> bool {
@@ -171,14 +170,14 @@ impl Launcher {
                     .justify_end()
                     .gap(px(8.))
                     .children(show.then(|| {
-                        crate::widgets::motion_bits::copy_button(
+                        crate::frame::copy_button(
                             "receipt-copy",
                             tr("Copy report"),
                             copy.as_ref().clone(),
                         )
                     }))
                     .children(show.then(|| {
-                        secondary("receipt-save", tr("Save report")).on_click(cx.listener(
+                        button("receipt-save", tr("Save report")).on_click(cx.listener(
                             move |this, _, _, cx| {
                                 use std::io::Write;
                                 let saved = (|| {
@@ -209,7 +208,7 @@ impl Launcher {
                         ))
                     }))
                     .child(
-                        secondary(
+                        button(
                             "receipt-why",
                             if show {
                                 tr("Hide details")
@@ -222,7 +221,7 @@ impl Launcher {
                             cx.notify();
                         })),
                     )
-                    .child(secondary("receipt-done", tr("Done")).on_click(cx.listener(
+                    .child(button("receipt-done", tr("Done")).on_click(cx.listener(
                         move |this, _, _, cx| {
                             if this.ui.sheets.switching.ack {
                                 return;

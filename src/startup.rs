@@ -81,11 +81,6 @@ fn run_launcher() {
     #[cfg(windows)]
     backend::remove_replaced_binaries();
     backend::cleanup_launcher_updates();
-    // The colour editor used to paint a hidden "my-colours" theme; it is a theme of the library
-    // now, called Custom.
-    sunrise_launcher::appearance::editor::migrate_working_copy_at_start();
-    // A theme made for the Edit dialog that a crash or a kill left unconfirmed is dropped.
-    sunrise_launcher::appearance::editor::drop_unsaved_at_start();
     // What the launcher downloads goes through the player's proxy, if they set one: the parts
     // that build their own agents (`sunrise-port-pack`) are told before anything starts.
     sunrise_launcher::proxy::announce(sunrise_launcher::backend::Settings::load().proxy);
@@ -114,7 +109,7 @@ fn run_launcher() {
     // The GPU's texture limit, which caps the pictures made from disk (`picture_cache`).
     sunrise_launcher::pictures::probe_gpu_limit();
     gpui_platform::application()
-        .with_assets(crate::assets::Assets)
+        .with_assets(blocks::Assets)
         // `move`: the closure owns `setup_window`; `run` wants it to outlive this frame.
         .run(move |cx: &mut App| {
             cx.text_system()
@@ -194,17 +189,8 @@ fn run_launcher() {
                     ..Default::default()
                 },
                 |window, cx| {
-                    let shell = cx.new(|cx| crate::window_root::Shell::new(window, cx));
-                    let root = shell.clone();
-                    window.on_window_should_close(cx, move |window, cx| {
-                        // An Edit theme dialog still open on a new copy is cancelled, which
-                        // deletes the copy, before the window goes.
-                        root.read(cx).launcher().update(cx, |launcher, cx| {
-                            launcher.cancel_theme_edit(window, cx);
-                        });
-                        !profile_delete::defer_shutdown(cx)
-                    });
-                    shell
+                    window.on_window_should_close(cx, |_, cx| !profile_delete::defer_shutdown(cx));
+                    cx.new(|cx| crate::window_root::Shell::new(window, cx))
                 },
             )
             .expect("window");

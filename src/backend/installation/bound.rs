@@ -249,6 +249,10 @@ impl GameDownload {
         Ok(())
     }
 
+    pub(crate) fn prove(&self, tag: &str) -> Result<GameProof, String> {
+        self.prove_cancellable(tag, None)
+    }
+
     pub(crate) fn prove_cancellable(
         &self,
         tag: &str,
@@ -287,21 +291,21 @@ impl GameDownload {
         )
     }
 
-    /// Installs the proved build `tag`, stopping at the next safe point once `stop` is asked:
-    /// nothing half unpacked is published, and what was downloaded stays resumable.
-    pub(crate) fn install_cancellable(
+    pub(crate) fn install(
         &self,
         tag: &str,
         proof: &GameProof,
-        stop: Option<&crate::native_mods::Cancellation>,
-        progress: impl Fn(InstallPhase),
+        progress: impl Fn(f32),
     ) -> Result<(), String> {
-        let outcome = self.publish_cancellable(
+        let outcome = self.publish(
             tag,
             proof,
             InstallIntent::Exact,
-            stop,
-            progress,
+            |phase| {
+                if let InstallPhase::Downloading(fraction) = phase {
+                    progress(fraction);
+                }
+            },
             crate::signed::asset_url,
         )?;
         if let Some(warning) = outcome.receipt_warning() {
@@ -349,7 +353,6 @@ impl GameDownload {
         })
     }
 
-    #[cfg(test)]
     fn publish(
         &self,
         tag: &str,

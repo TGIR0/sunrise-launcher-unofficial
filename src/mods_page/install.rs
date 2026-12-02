@@ -9,7 +9,7 @@ use sunrise_launcher::{
     browser::sunrise::{
         BuildNotice, ChangeImpact, InstallError, InstallHooks, InstallProgress, InstalledBatch,
         PreparedSource, ProviderChoiceNeeded, PublisherChangeQuestion, SourceDependency,
-        SourceError, SourceHooks, Target, V2Detail, V2Hooks, V2InstallOptions,
+        SourceError, SourceHooks, Target, V2Hooks, V2InstallOptions,
     },
     github_mods::{AddedFrom, Origin},
     managed_play::FirstBuild,
@@ -21,7 +21,6 @@ use sunrise_launcher::browser::sunrise::sources::{self, Source, SourceCommit};
 
 mod batch;
 mod cards;
-mod details;
 mod requests;
 mod source_queue;
 pub(crate) use crate::eta::{stage_fraction, stage_label};
@@ -59,7 +58,6 @@ impl SourcePicks {
 #[derive(Default)]
 pub(crate) struct Installs {
     running: Option<Running>,
-    last_details: Option<details::Details>,
     waiting: VecDeque<Request>,
     pub(crate) question: Option<(BuildNotice, Sender<bool>)>,
     pub(crate) world: Option<(WorldQuestion, Sender<bool>)>,
@@ -75,7 +73,6 @@ struct Running {
     target: Option<String>,
     requests: Vec<RequestView>,
     stage: InstallProgress,
-    details: details::Details,
     eta: crate::eta::StageEta,
     cancellation: Cancellation,
     github: Option<Arc<GithubInput>>,
@@ -219,7 +216,6 @@ pub(crate) struct SourceActivity<'a> {
     pub(crate) ids: &'a [String],
     pub(crate) names: &'a [String],
     pub(crate) progress: InstallProgress,
-    pub(crate) update: bool,
     pub(crate) stopping: bool,
 }
 
@@ -276,7 +272,6 @@ impl WorldQuestion {
 pub(crate) enum Worker {
     SourceRejected(String, SourceError),
     Progress(InstallProgress),
-    Detail(V2Detail),
     Source(SourceQuestion, Sender<Result<bool, String>>),
     Decide(BuildNotice, Sender<bool>),
     World(WorldQuestion, Sender<bool>),

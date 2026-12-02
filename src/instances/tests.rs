@@ -17,7 +17,7 @@ fn create_in(
     data: &Path,
     name: &str,
     from: Option<&Instance>,
-) -> Result<Instance, ProfileError> {
+) -> Result<Instance, String> {
     create_whole_in(game_home, data, name, from, None, |_| {})
 }
 

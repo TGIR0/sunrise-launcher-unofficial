@@ -44,18 +44,11 @@ pub(crate) struct CandidateImage {
 }
 
 impl Profile {
-    /// Begins an edit of the profile, the game build downloaded first when it has none; the
-    /// download stops once `stop` is asked. Nothing is published then, and what was downloaded
-    /// stays resumable.
-    pub(crate) fn begin_edit_cancellable(
+    pub(crate) fn begin_edit(
         &mut self,
         choose: impl FnOnce() -> Result<FirstBuild, String>,
-        download: impl Fn(backend::InstallPhase),
-        stop: Option<&native_mods::Cancellation>,
+        download: impl Fn(f32),
     ) -> Result<Edit<'_>, String> {
-        if let Some(stop) = stop {
-            stop.check()?;
-        }
         let home = self.home().to_owned();
         let manifest = game_lock(&home)?;
         let before = inputs(&home)?;
@@ -72,10 +65,47 @@ impl Profile {
                 let first = if self.0.has_bootstrap()? {
                     // An interrupted Play already accepted this build; honor it.
                     drop(manifest);
-                    self.begin_first_with_phases(choose, download, stop)?
+                    self.begin_first(choose, download)?
                 } else {
+                    // A cancelled Install must not bind later Play to its attempted build.
+                    // Reserve the images before transfer without creating a resumable Play selection.
                     let choice = choose()?;
-                    self.first_for_install(&home, manifest, before, choice, download, stop)?
+                    let proof = match &choice.selection {
+                        Selection::Download { archive } => Some(archive.prove(&choice.base)?),
+                        Selection::Cached { .. } => None,
+                    };
+                    let bound = Bound {
+                        base: choice.base,
+                        image: choice.image,
+                        profile: profile_identity()?,
+                        inputs: before,
+                        selection: choice.selection,
+                        proof,
+                    };
+                    let stage = {
+                        let _references = ReferencePublication::begin(&home)?;
+                        if matches!(bound.selection, Selection::Cached { .. }) {
+                            bound.verify_image()?;
+                        }
+                        let targets = [bound.base.clone(), bound.image.clone()]
+                            .into_iter()
+                            .collect();
+                        self.0.reserve(Intent::Install, targets)?
+                    };
+                    drop(manifest);
+                    if let Selection::Download { archive } = &bound.selection {
+                        archive.install(
+                            &bound.base,
+                            bound.proof.as_ref().expect("proved download"),
+                            download,
+                        )?;
+                    }
+                    bound.verify_image()?;
+                    FirstAttempt {
+                        home: home.clone(),
+                        bound,
+                        stage,
+                    }
                 };
                 if before != first.bound.inputs {
                     return Err(unsettled!());
@@ -87,58 +117,6 @@ impl Profile {
             basis,
             home,
             before,
-        })
-    }
-
-    /// The first build of a profile that has none, for an Install: `choice`'s images are
-    /// reserved before the transfer without creating a resumable Play selection, since a
-    /// cancelled Install must not bind a later Play to the build it attempted. `manifest` is
-    /// let go once they are reserved, before anything is downloaded.
-    fn first_for_install(
-        &mut self,
-        home: &Path,
-        manifest: HomeLockGuard,
-        before: [u8; 32],
-        choice: FirstBuild,
-        download: impl Fn(backend::InstallPhase),
-        stop: Option<&native_mods::Cancellation>,
-    ) -> Result<FirstAttempt<'_>, FirstPlayError> {
-        let proof = match &choice.selection {
-            Selection::Download { archive } => Some(archive.prove_cancellable(&choice.base, stop)?),
-            Selection::Cached { .. } => None,
-        };
-        let bound = Bound {
-            base: choice.base,
-            image: choice.image,
-            profile: profile_identity()?,
-            inputs: before,
-            selection: choice.selection,
-            proof,
-        };
-        let stage = {
-            let _references = ReferencePublication::begin(home)?;
-            if matches!(bound.selection, Selection::Cached { .. }) {
-                bound.verify_image()?;
-            }
-            let targets = [bound.base.clone(), bound.image.clone()]
-                .into_iter()
-                .collect();
-            self.0.reserve(Intent::Install, targets)?
-        };
-        drop(manifest);
-        if let Selection::Download { archive } = &bound.selection {
-            archive.install_cancellable(
-                &bound.base,
-                bound.proof.as_ref().expect("proved download"),
-                stop,
-                download,
-            )?;
-        }
-        bound.verify_image()?;
-        Ok(FirstAttempt {
-            home: home.to_owned(),
-            bound,
-            stage,
         })
     }
 
@@ -314,14 +292,9 @@ impl Edit<'_> {
         Ok(candidate)
     }
 
-    /// Prepares a first build's resources; the preparer is stopped once `stop` is asked.
-    pub(crate) fn prepare_first_cancellable(
-        &self,
-        log: &dyn Fn(String),
-        stop: Option<&native_mods::Cancellation>,
-    ) -> Result<(), String> {
+    pub(crate) fn prepare_first(&self, log: &dyn Fn(String)) -> Result<(), String> {
         if let Basis::First(first) = &self.basis {
-            first.prepare_cancellable(log, stop)?;
+            first.prepare(log)?;
         }
         Ok(())
     }

@@ -116,9 +116,7 @@ The opening, then Play ([clip](docs/opening.webm)):
   searched on Modrinth too; Sunrise's own shader packs are in its registry. Modrinth is searched
   for those packs only: Java mods and Java modpacks are not offered. `sunrise-launcher modpack list`
   still shows installed Sunrise modpacks; installing, updating, playing and removing them is paused
-  while their files stay unchanged. Installing a registry project asks GitHub for the registry's
-  install counter once, in the background, so it can count installs; the request carries nothing
-  about the player, and the same page shows the count.
+  while their files stay unchanged.
 - **Servers**: host a world for friends with buttons. **Create a server** asks for a name, a world
   (a new one, with an optional seed, or a copy of one of your single-player worlds), the game mode,
   difficulty, most players, who can join (friends only, the default, or anyone with the address)
@@ -203,7 +201,7 @@ The opening, then Play ([clip](docs/opening.webm)):
 - **Themes, accent and custom background**: Settings > Appearance picks a theme (Dawn, the warm
   orange one, unless another is chosen; ten more are built in, and any you make yourself are read
   from the `themes` folder), an accent under it (a name, any hue, or any colour typed as hex) and
-  what is in the Home banner (a picture of your own, your theme's, or the theme's scene). Every colour
+  what is behind every page (a picture of your own, your theme's, or the theme's scene). Every colour
   on screen comes from the theme. Play is a solid fill with a white label in every one: under a
   pale accent only Play's fill is darkened, until white reads on it at 4.5:1 (a test holds every
   theme and accent to it). `sunrise-launcher settings theme default|ID|local:SLUG`,
@@ -268,7 +266,7 @@ page `servers.json` (the list), `servers/<name>/` (the servers created there) an
 `server-runtime/` (the programs and game files they run).
 
 - **Settings**: install new Sunrise versions automatically (on unless you turn it off; the
-  selected version only moves to the new one if you were on the newest),
+  selected version only moves to the new one if you were on the newest), the opening animation,
   what the window does while you play (stays by default; Minimise, or Hide on macOS, puts it away
   when the game starts and brings it back to the front when the game closes; `settings
   while-playing stay|minimize|hide`), the game's extra command-line arguments, an HTTP proxy for

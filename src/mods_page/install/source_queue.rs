@@ -62,7 +62,6 @@ impl Launcher {
                 ids: &source.ids,
                 names: &source.names,
                 progress: run.stage,
-                update: source.update,
                 stopping: source.cancellation.is_stopped(),
             });
         }
@@ -71,7 +70,6 @@ impl Launcher {
             ids: &run.requests[0].ids,
             names: &local.names,
             progress: run.stage,
-            update: false,
             stopping: run.cancellation.is_stopped(),
         })
     }

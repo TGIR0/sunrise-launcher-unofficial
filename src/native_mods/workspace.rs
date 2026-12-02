@@ -538,14 +538,6 @@ impl Workspace {
             } else if let Some(target) = registry_target.as_ref().filter(|_| dependency) {
                 registry_library(&work, target, &cargo_home, &file)?
             } else {
-                // Which library, and from where: none of the places a built library may come
-                // from holds it.
-                let _ = super::append_log(&format!(
-                    "The build tool reported a library from an unexpected place: {name} in {}",
-                    file.parent()
-                        .map(|p| p.display().to_string())
-                        .unwrap_or_default()
-                ));
                 return Err(invalid());
             };
             let sha256 = sha256_file(&source).map_err(io::Error::other)?;

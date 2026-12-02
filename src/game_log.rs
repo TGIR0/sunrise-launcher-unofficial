@@ -175,7 +175,5 @@ pub fn unshare(api: &str, shared: &Shared) -> Result<(), String> {
     Ok(())
 }
 
-pub mod store;
-
 #[cfg(test)]
 mod tests;

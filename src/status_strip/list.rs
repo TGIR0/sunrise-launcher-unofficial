@@ -2,7 +2,6 @@
 //! first job is always shown; the others fold behind "2 more" and open under it.
 use super::jobs::{Job, JobAct};
 use super::*;
-use crate::widgets::button::secondary;
 
 impl Launcher {
     pub(super) fn jobs_strip(&self, jobs: &[Job], cx: &mut Context<Self>) -> Div {
@@ -13,7 +12,7 @@ impl Launcher {
             } else {
                 trf("{count} more", &[("count", &(jobs.len() - 1).to_string())])
             };
-            secondary("jobs-more", label).on_click(cx.listener(|this, _, _, cx| {
+            button("jobs-more", label).on_click(cx.listener(|this, _, _, cx| {
                 this.jobs.open ^= true;
                 cx.notify();
             }))
@@ -30,7 +29,7 @@ impl Launcher {
     }
 
     /// One job: what it does and its step, how far it is and the time left, over its bar; then
-    /// Details or Open, and Stop when it can be cancelled.
+    /// Open and Stop when it has them.
     fn job_row(
         &self,
         n: usize,
@@ -39,26 +38,19 @@ impl Launcher {
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let show = job.show.map(|act| {
-            let label = match act {
-                JobAct::ShowNativeBuild | JobAct::ShowModInstall | JobAct::ShowGameLogs => {
-                    tr("Details")
-                }
-                _ => tr("Open"),
-            };
-            secondary(format!("job-open-{n}"), label)
-                .debug_selector(move || format!("job-open-{n}-{label}"))
-                .on_click(cx.listener(move |this, _, _, cx| {
+            button(gpui::ElementId::named_usize("job-open", n), tr("Open")).on_click(cx.listener(
+                move |this, _, _, cx| {
                     this.job_act(act);
                     cx.notify();
-                }))
+                },
+            ))
         });
         let stop = job.stop.map(|act| {
             let label = match act {
                 JobAct::CancelSwitch(_) | JobAct::CancelHorizonImport => tr("Cancel"),
                 _ => tr("Stop"),
             };
-            let stop = secondary(format!("job-stop-{n}"), label)
-                .debug_selector(move || format!("job-stop-{n}"));
+            let stop = button(gpui::ElementId::named_usize("job-stop", n), label);
             if job.stopping {
                 crate::widgets::disabled(stop)
             } else {
@@ -123,6 +115,9 @@ impl Launcher {
                             .child(meta)
                     })),
             )
-            .child(crate::widgets::feedback::progress_bar(job.fraction))
+            .child(crate::widgets::progress_bar(
+                job.fraction.map(|f| (f, f)),
+                &self.theme,
+            ))
     }
 }

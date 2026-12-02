@@ -548,13 +548,6 @@ fn move_entry(from: &Path, to: &Path) -> Result<(), ImportError> {
     }
 }
 
-/// The folders of the earlier Horizon launcher on this computer, if there are any: where its
-/// profiles can be imported from one by one (`instances::import_launchers`).
-pub fn horizon_roots() -> Option<Roots> {
-    let (data, config) = default_search_roots()?;
-    find_earlier_roots(&data, &config).ok().flatten()
-}
-
 fn default_search_roots() -> Option<(PathBuf, PathBuf)> {
     if let Some(dir) = std::env::var_os(HORIZON_DATA_ENV).filter(|v| !v.is_empty()) {
         let dir = PathBuf::from(dir);

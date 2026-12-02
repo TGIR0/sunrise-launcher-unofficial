@@ -53,8 +53,6 @@ fn project(
             },
             dependencies: vec![],
         }],
-        downloads: None,
-        counter: None,
     }
 }
 

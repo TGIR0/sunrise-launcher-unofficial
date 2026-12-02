@@ -96,9 +96,8 @@ impl Resources {
         base: &str,
         profile: ProfileHandoff<'_>,
         log: &dyn Fn(String),
-        stop: Option<&crate::native_mods::Cancellation>,
     ) -> Result<PreparedResources, String> {
-        Self::for_play_with(base, profile, log, log, stop)
+        Self::for_play_with(base, profile, log, log)
     }
 
     /// [`Self::for_play`], routing raw preparer child output to `diagnostics` only so arbitrary
@@ -108,7 +107,6 @@ impl Resources {
         profile: ProfileHandoff<'_>,
         log: &dyn Fn(String),
         diagnostics: &dyn Fn(String),
-        stop: Option<&crate::native_mods::Cancellation>,
     ) -> Result<PreparedResources, String> {
         let preparation = backend::prepare_lock(base)?;
         // A prepared profile uses its receipt here, without sealing or hashing again.
@@ -116,10 +114,7 @@ impl Resources {
         if let Some(resources) = Self::current(&backend::version_dir(base))? {
             return Ok(PreparedResources::reused(resources));
         }
-        let handoff = match stop {
-            Some(stop) => preparation.handoff_cancellable(Some(profile), stop),
-            None => preparation.handoff(Some(profile)),
-        };
+        let handoff = preparation.handoff(Some(profile));
         if !backend::check_prepared(base) {
             backend::reuse_prepared(&backend::versions_dir(), base);
             if !backend::check_prepared(base) {
@@ -137,7 +132,7 @@ impl Resources {
                 }
             }
         }
-        Self::seal_prepared(base, &preparation, &handoff, stop, None, false)
+        Self::seal_prepared(base, &preparation, &handoff, None, None, false)
     }
 
     /// Finish the shared preparation under its existing lock, before a profile needs it.

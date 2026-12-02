@@ -6,8 +6,6 @@
 //! The blocks name themselves in reading order as they paint, so a selection knows which blocks
 //! lie between its ends; a drag follows the column it started in.
 
-pub(crate) mod clipboard;
-
 use std::cell::RefCell;
 use std::ops::Range;
 
@@ -408,10 +406,10 @@ impl Element for Selectable {
                         if let Some(text) = selected_text() {
                             let item = gpui::ClipboardItem::new_string(text);
                             if copy_preview {
-                                clipboard::copy_to_clipboard(cx, item);
+                                crate::widgets::copy_to_clipboard(cx, item);
                             } else {
-                                clipboard::copy_quietly(cx, item.clone());
-                                clipboard::say_copied(Some(&item.text().unwrap_or_default()));
+                                crate::widgets::copy_quietly(cx, item);
+                                crate::toast::say(crate::i18n::tr("Copied"));
                             }
                         }
                     }

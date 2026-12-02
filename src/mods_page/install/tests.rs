@@ -113,7 +113,6 @@ fn with_running(root: &Path) -> Installs {
             target: first.target,
             requests: vec![first.view],
             stage: InstallProgress::Checking,
-            details: details::Details::new("Fixture"),
             eta: crate::eta::StageEta::default(),
             cancellation: Cancellation::default(),
             github: None,

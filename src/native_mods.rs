@@ -17,9 +17,7 @@ mod bundle;
 mod live_log;
 use build_log::log_warning;
 pub(crate) use build_log::root;
-pub use build_log::{
-    clear_log, compiling as compiling_mod, failure, log_path, previous_log_path, Refusal, CANCELLED,
-};
+pub use build_log::{clear_log, compiling as compiling_mod, failure, log_path, Refusal, CANCELLED};
 
 /// Appends scrubbed `message` (with a newline) to the native build log.
 pub fn append_log(message: &str) -> Result<(), String> {
@@ -291,7 +289,6 @@ fn logged_then<T, E: std::fmt::Display + From<String>>(
     // failure only stops cache stamping for explicit builds. Automatic selection requires a held
     // cache for its catalog and can refuse instead of accessing an unsafe tree.
     let cache = build_lease(cancellation, waiting)?.map_err(cache_error);
-    build_log::rotate_log()?;
     clear_log()?;
     if let Err(warning) = &cache {
         log_warning(warning);
@@ -1739,22 +1736,6 @@ fn timed(step: &str, since: std::time::Instant) -> Result<(), Failed> {
     Ok(())
 }
 
-/// Ends the launcher log's `step` with `result`: done with `detail` of the value, cancelled when
-/// the player stopped the build, else failed with the error's category.
-fn ended<T, E: std::fmt::Display>(
-    step: crate::launcher_log::Step,
-    cancellation: &Cancellation,
-    result: Result<T, E>,
-    detail: impl FnOnce(&T) -> String,
-) -> Result<T, E> {
-    match &result {
-        Ok(value) => step.done(detail(value)),
-        Err(_) if cancellation.is_stopped() => step.cancelled(),
-        Err(error) => step.failed(error.to_string()),
-    }
-    result
-}
-
 /// [`build_stages`] as one step of the launcher log, so a build that hangs shows in the Logs panel.
 fn pipeline(
     lease: &crate::native_cache::Cache,
@@ -1798,9 +1779,6 @@ fn build_stages(
     let cancellation = &options.cancellation;
     cancellation.check()?;
     let started = std::time::Instant::now();
-    // Each stage is a timed step of the launcher log (`launcher_log::step`), beside the build
-    // log's own lines: a stage that fails says so, and one cut short by an error says it ended.
-    let planning = crate::launcher_log::step("Native build: planning");
     let built_on = checked_about(base)?;
     backend::need_prepared(base)?;
     let platform = platform_for_game(base)?;
@@ -2145,9 +2123,7 @@ fn build_stages(
         stage.retain_target(&version)?;
     }
     timed(tr("Planning the build"), started)?;
-    planning.done(if exists { "reused" } else { "build needed" });
     let fetching = std::time::Instant::now();
-    let sdk_step = (!exists).then(|| crate::launcher_log::step("Native build: SDK and slices"));
     let prebuilt = if exists {
         None
     } else {
@@ -2235,9 +2211,6 @@ fn build_stages(
     if prebuilt.is_some() {
         timed(tr("Checking the prebuilt game"), fetching)?;
     }
-    if let Some(step) = sdk_step {
-        step.done("");
-    }
     cancellation.check()?;
     let plan = if exists {
         Plan::UpToDate
@@ -2297,22 +2270,15 @@ fn build_stages(
     };
     if let Some((game, program, expected_route, signed_sdk)) = &prebuilt {
         let checking = std::time::Instant::now();
-        let toolchain = crate::launcher_log::step("Native build: toolchain check");
-        let rust = ended(
-            toolchain,
-            cancellation,
-            linker().map_err(Failed::from).and_then(|()| {
-                rust_toolchain::install_cancellable(|f| progress(Step::Rust(f)), cancellation)
-                    .map_err(|error| {
-                        if cancellation.is_stopped() {
-                            Failed::Other(CANCELLED.into())
-                        } else {
-                            Failed::Tools(error)
-                        }
-                    })
-            }),
-            |_| rust_toolchain::VERSION.to_owned(),
-        )?;
+        linker()?;
+        let rust = rust_toolchain::install_cancellable(|f| progress(Step::Rust(f)), cancellation)
+            .map_err(|error| {
+            if cancellation.is_stopped() {
+                Failed::Other(CANCELLED.into())
+            } else {
+                Failed::Tools(error)
+            }
+        })?;
         timed(tr("Checking the Rust toolchain"), checking)?;
         progress(Step::PrebuiltMods);
         let compiling = std::time::Instant::now();
@@ -2383,20 +2349,13 @@ fn build_stages(
             cancellation,
             staging: options.staging,
         };
-        let compile = crate::launcher_log::step("Native build: compile and link");
-        let attempt_result = run_compile_attempt(
+        let (built, (libraries, packages)) = run_compile_attempt(
             &attempt,
             &mut workspace,
             |work| {
                 let seeding = std::time::Instant::now();
                 if let Some(plan) = &kept_plan {
-                    let copying = crate::launcher_log::step("Native build: copying kept libraries");
                     let reused = kept_store.seed(work, &plan.mods, &plan.keys);
-                    copying.done(format!(
-                        "{} reused, {} to compile",
-                        reused.len(),
-                        mod_ids.len().saturating_sub(reused.len())
-                    ));
                     if !reused.is_empty() {
                         timed(
                             &trf(
@@ -2434,10 +2393,7 @@ fn build_stages(
                     .map_err(|error| error.to_string())?;
                 Ok((libraries, packages))
             },
-        );
-        let (built, (libraries, packages)) = ended(compile, cancellation, attempt_result, |_| {
-            format!("{} mods", mod_ids.len())
-        })?;
+        )?;
         let work = workspace.work();
         append_log(&trf(
             "Native mods route: {route}.",
@@ -2457,8 +2413,7 @@ fn build_stages(
         progress(Step::Install);
         let installing = std::time::Instant::now();
         let verified_binary = crate::backend::plain(built.binary.clone());
-        let publish = crate::launcher_log::step("Native build: install");
-        let installed = install(
+        install(
             base,
             &version,
             target,
@@ -2468,8 +2423,7 @@ fn build_stages(
             &about(built.route.name(), &built.internals, &built.records),
             &ordered,
             cancellation,
-        );
-        ended(publish, cancellation, installed, |_| version.clone())?;
+        )?;
         timed(tr("Installing the build"), installing)?;
         record();
         // Kept only once the build they verified is installed, and only while the attempt
@@ -2979,7 +2933,7 @@ fn plain_pin(
 
 /// The release or Nightly `instance` plays now (the one a native build of it started from).
 fn playing(instance: &Instance) -> String {
-    let Ok(version) = instance.playing_version() else {
+    let Ok(version) = instance.resolve_version(None) else {
         return String::new();
     };
     about(&version).map_or(version, |about| about.base)
@@ -3214,53 +3168,6 @@ fn carried_over(name: &std::ffi::OsStr, target: Target) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// Each build stage is a timed step of the launcher log: done with its detail, failed with
-    /// the error's category, or cancelled when the player stopped the build.
-    #[test]
-    fn build_stages_log_timed_steps_that_say_how_they_ended() {
-        let (since, _) = crate::launcher_log::since(0);
-        let running = Cancellation::default();
-        let ok: Result<u32, String> = Ok(3);
-        let value = ended(
-            crate::launcher_log::step("Native build: stage-test-ok"),
-            &running,
-            ok,
-            |n| format!("{n} mods"),
-        );
-        assert_eq!(value, Ok(3));
-        let bad: Result<u32, String> = Err("compile error".into());
-        assert!(ended(
-            crate::launcher_log::step("Native build: stage-test-failed"),
-            &running,
-            bad,
-            |_| String::new()
-        )
-        .is_err());
-        let stopped = Cancellation::default();
-        stopped.stop();
-        let cut: Result<u32, String> = Err("stopped".into());
-        assert!(ended(
-            crate::launcher_log::step("Native build: stage-test-stopped"),
-            &stopped,
-            cut,
-            |_| String::new()
-        )
-        .is_err());
-        let (_, lines) = crate::launcher_log::since(since);
-        let has = |name: &str, word: &str| {
-            lines
-                .iter()
-                .any(|line| line.contains(name) && line.contains(word))
-        };
-        assert!(has("stage-test-ok", "started"), "{lines:?}");
-        assert!(
-            has("stage-test-ok", "done in") && has("stage-test-ok", "3 mods"),
-            "{lines:?}"
-        );
-        assert!(has("stage-test-failed", "failed after"), "{lines:?}");
-        assert!(has("stage-test-stopped", "cancelled after"), "{lines:?}");
-    }
     use std::io::Write;
     use std::process::{Command, Stdio};
 

@@ -29,8 +29,6 @@ pub(crate) fn r(radius: f32) -> gpui::Pixels {
 
 /// Tags, counts and the rail's labels.
 pub(crate) const CAPTION: f32 = 11.;
-/// The gap between the rows of Home's lists, and the cards laid out like them.
-pub(crate) const LIST_GAP: f32 = 4.;
 /// A second line under a name; hints.
 pub(crate) const SMALL: f32 = 12.;
 /// Controls, and the muted sentence under a heading.
@@ -45,7 +43,7 @@ pub(crate) const HEADING: f32 = 18.;
 pub(crate) const TITLE: f32 = 24.;
 /// A page's title.
 pub(crate) const DISPLAY: f32 = 28.;
-/// The profile's name in its banner.
+/// The selected profile's name on Home.
 pub(crate) const HERO: f32 = 40.;
 
 // ---- corner radii
@@ -53,13 +51,13 @@ pub(crate) const HERO: f32 = 40.;
 /// Progress bars and other hairlines.
 pub(crate) const R_BAR: f32 = 2.;
 /// Checkboxes, tags and small tiles.
-pub(crate) const R_SMALL: f32 = 4.;
-/// Buttons, fields and chips (chips are not pills).
-pub(crate) const R_CONTROL: f32 = 6.;
+pub(crate) const R_SMALL: f32 = 5.;
+/// Buttons, fields and chips.
+pub(crate) const R_CONTROL: f32 = 9.;
 /// Cards and the rows' pictures.
-pub(crate) const R_CARD: f32 = 8.;
+pub(crate) const R_CARD: f32 = 12.;
 /// Sheets, and the page itself.
-pub(crate) const R_PANEL: f32 = 12.;
+pub(crate) const R_PANEL: f32 = 16.;
 
 // ---- shared sizes
 
@@ -74,6 +72,6 @@ pub(crate) const HEADER: f32 = 54.;
 /// The equal inset of the sidebar and content from the window edges.
 pub(crate) const FRAME_INSET: f32 = 12.;
 /// Play, and the build picker beside it.
-pub(crate) const PLAY: f32 = 46.;
+pub(crate) const PLAY: f32 = 50.;
 /// How far a new page rises as it arrives.
 pub(crate) const RISE: f32 = sunrise_launcher_theme::RISE;

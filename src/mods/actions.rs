@@ -4,7 +4,6 @@
 use super::model::{self, Row};
 use super::*;
 use crate::mods_page::install::Kind;
-use crate::widgets::button::secondary;
 use std::collections::BTreeMap;
 
 use sunrise_launcher::{
@@ -78,16 +77,6 @@ impl Launcher {
         }
     }
 
-    /// Home's cards act while Installed's read of the profile is being renewed (every change
-    /// starts one): the rows it kept from the last read are this profile's, and the workers check
-    /// the files under their locks. Home never opens the Installed page that would settle it.
-    fn settling_on_home(&self, snapshot: &Snapshot) -> bool {
-        self.ui.page == Page::Home
-            && snapshot.reading
-            && snapshot.error.is_none()
-            && snapshot.home == self.mods_home()
-    }
-
     /// The gate every change passes: not locked, nothing else running.
     pub(super) fn guard(&mut self) -> bool {
         let refusal = if let Some(why) = self.mods_locked() {
@@ -104,7 +93,7 @@ impl Launcher {
             .mods_state
             .snapshot
             .as_ref()
-            .is_some_and(|snapshot| !snapshot.ready() && !self.settling_on_home(snapshot))
+            .is_some_and(|snapshot| !snapshot.ready())
         {
             Some(
                 tr("Installed mods aren't settled yet. Wait or retry before changing them.").into(),
@@ -127,23 +116,9 @@ impl Launcher {
         self.submit_registry_change(Kind::InstallV2, &project_id, ids, BTreeMap::new());
     }
 
-    /// Install a collection's picked projects from the signed v2 index, planned together. Each
-    /// project counts its own install once installed (`install_registry_v2`); once the install
-    /// is queued, the collection's own counter hears of it once. A member installed on its own
-    /// never counts the collection.
+    /// Install a collection's picked projects from the signed v2 index, planned together.
     pub(super) fn add_v2_collection(&mut self, collection: &str, project_ids: Vec<String>) {
-        if !self.submit_registry_change(Kind::InstallV2, collection, project_ids, BTreeMap::new()) {
-            return;
-        }
-        let V2Catalog::Ready { collections, .. } = &self.mods_state.v2_catalog else {
-            return;
-        };
-        if let Some(found) = collections.iter().find(|c| c.id == collection) {
-            if let Some(counter) = found.counter.as_deref() {
-                use sunrise_launcher::browser::sunrise::install_counter::{count, Counted};
-                count(Counted::Collection, &found.id, counter);
-            }
-        }
+        self.submit_registry_change(Kind::InstallV2, collection, project_ids, BTreeMap::new());
     }
 
     /// A direct switch has no world-loss question. Enabling still requires the dependencies;
@@ -350,14 +325,30 @@ impl Launcher {
         }));
     }
 
+    pub(super) fn bulk_off(&mut self) {
+        let rows = self.rows();
+        let chosen: Vec<String> = rows
+            .iter()
+            .filter(|r| r.selectable_archive() && r.on && self.mods_state.selection.contains(&r.id))
+            .map(|r| r.id.clone())
+            .collect();
+        if chosen.is_empty() {
+            self.mods_state.notice = Some(Err(
+                tr("None of the selected mods is turned on.").to_string()
+            ));
+            return;
+        }
+        self.turn_off(chosen);
+    }
+
     pub(super) fn remove_mod_button(
         &self,
         id: &str,
         busy: bool,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
-        let button =
-            secondary("alt-project-remove", tr("Remove")).text_color(ui::c(palette().danger));
+        let button = crate::frame::button("alt-project-remove", tr("Remove"))
+            .text_color(ui::c(palette().danger));
         if busy {
             ui::dim(button)
         } else {
@@ -423,7 +414,7 @@ impl Launcher {
         card: &str,
         ids: Vec<String>,
         displayed_names: BTreeMap<String, String>,
-    ) -> bool {
+    ) {
         self.mods_state.notice = None;
         self.mods.message = None;
         // Signed out, an install can't start: rather than only a line on the page, the sign-in
@@ -431,19 +422,15 @@ impl Launcher {
         let signs_in = kind == Kind::InstallV2
             && self.accounts.selected().is_none()
             && !sunrise_launcher::developer_offline::selected();
-        match self.queue_registry_change(kind, card.to_owned(), ids, displayed_names) {
-            Ok(queued) => queued,
-            Err(why) => {
-                self.mods_state.notice = Some(Err(why));
-                if signs_in {
-                    self.sign_in_to_install();
-                }
-                false
+        if let Err(why) = self.queue_registry_change(kind, card.to_owned(), ids, displayed_names) {
+            self.mods_state.notice = Some(Err(why));
+            if signs_in {
+                self.sign_in_to_play();
             }
         }
     }
 
-    pub(super) fn turn_off(&mut self, ids: Vec<String>) {
+    fn turn_off(&mut self, ids: Vec<String>) {
         if !self.guard() {
             return;
         }

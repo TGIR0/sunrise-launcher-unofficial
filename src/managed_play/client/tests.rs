@@ -1390,8 +1390,7 @@ fi
     fs::write(&program, client_bytes).unwrap();
     assert_eq!(intact(&mut profile), advanced);
 
-    // An unchanged profile checks its saved image evidence at handoff. A changed receipt or
-    // preparer refuses the child before hashing the prepared files.
+    // An unchanged profile checks its image evidence at handoff, refusing the child before hashing.
     let archive = build.join(super::super::Artifact::ARCHIVE_RECEIPT);
     let receipt = fs::read(&archive).unwrap();
     let mut wrong_receipt: serde_json::Value = serde_json::from_slice(&receipt).unwrap();

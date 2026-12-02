@@ -1,12 +1,14 @@
 //! Opt-in Horizon data import sheet: one-time post-window offer, live progress, and cancel.
 use super::*;
-use crate::widgets::button::{primary, secondary};
 use sunrise_launcher::carry_over::{self, Cancel, ImportError, Outcome, Preview, Progress, Step};
 
 use std::sync::mpsc::{Receiver, Sender};
 
 enum Event {
-    Checked(Option<Preview>),
+    Checked {
+        preview: Option<Preview>,
+        prompt: bool,
+    },
     Progress(Progress),
     Done(Result<Outcome, ImportError>),
 }
@@ -47,14 +49,13 @@ impl Launcher {
         tx
     }
 
-    /// Checks for Horizon data off the UI thread after the window opens, for Settings › Storage
-    /// to offer the import. Nothing opens by itself: a player brings Horizon's profiles over
-    /// one by one from New profile › Import (`instances::import_from`), or all of it here.
+    /// Checks for Horizon data off the UI thread after the window opens.
     pub(crate) fn check_horizon_import(&mut self) {
         let tx = self.horizon_import_tx();
+        let prompt = !self.settings.horizon_import_prompted;
         std::thread::spawn(move || {
             let preview = carry_over::detect_preview();
-            let _ = tx.send(Event::Checked(preview));
+            let _ = tx.send(Event::Checked { preview, prompt });
             crate::wake::wake();
         });
     }
@@ -69,7 +70,17 @@ impl Launcher {
         let changed = !events.is_empty();
         for event in events {
             match event {
-                Event::Checked(preview) => self.ui.sheets.horizon_import.available = preview,
+                Event::Checked { preview, prompt } => {
+                    let state = &mut self.ui.sheets.horizon_import;
+                    state.available = preview;
+                    if prompt
+                        && state.available.is_some()
+                        && state.running.is_none()
+                        && !self.layer_open()
+                    {
+                        self.open_sheet(Sheet::HorizonImport);
+                    }
+                }
                 Event::Progress(progress) => {
                     if let Some(running) = &mut self.ui.sheets.horizon_import.running {
                         running.progress = progress;
@@ -191,7 +202,7 @@ impl Launcher {
                 .child(title(tr("Import from Horizon").into()))
                 .child(muted(tr("No Horizon data found to import.")))
                 .child(div().flex().justify_end().child(
-                    secondary("horizon-import-close", tr("Close")).on_click(cx.listener(
+                    button("horizon-import-close", tr("Close")).on_click(cx.listener(
                         |this, _, _, cx| {
                             this.dismiss_horizon_import();
                             cx.notify();
@@ -220,7 +231,7 @@ impl Launcher {
                 &[("size", &size), ("items", &items)],
             )))
             .child(muted(tr(
-                "Horizon's own files are never changed.",
+                "Horizon's own files are never changed, and you can import later in Settings → Storage.",
             )))
             .child(
                 div()
@@ -228,7 +239,7 @@ impl Launcher {
                     .justify_end()
                     .gap(px(8.))
                     .child(
-                        secondary("horizon-import-not-now", tr("Cancel")).on_click(cx.listener(
+                        button("horizon-import-not-now", tr("Not now")).on_click(cx.listener(
                             |this, _, _, cx| {
                                 this.dismiss_horizon_import();
                                 cx.notify();
@@ -236,7 +247,7 @@ impl Launcher {
                         )),
                     )
                     .child(
-                        primary("horizon-import-accept", tr("Import")).on_click(
+                        crate::frame::primary("horizon-import-accept", tr("Import")).on_click(
                             cx.listener(|this, _, _, cx| {
                                 this.start_horizon_import();
                                 cx.notify();
@@ -254,7 +265,7 @@ impl Launcher {
         };
         let fraction = progress_fraction(&running.progress);
         let cancel_disabled = running.cancelling || running.progress.step == Step::Finishing;
-        let cancel_btn = secondary("horizon-import-cancel", tr("Cancel"));
+        let cancel_btn = button("horizon-import-cancel", tr("Cancel"));
         let cancel_btn = if cancel_disabled {
             crate::widgets::disabled(cancel_btn)
         } else {
@@ -268,9 +279,7 @@ impl Launcher {
             .flex_col()
             .child(title(tr("Importing from Horizon").into()))
             .child(muted(status))
-            .child(crate::widgets::feedback::progress_bar(
-                fraction.map(|(f, _)| f),
-            ))
+            .child(crate::widgets::progress_bar(fraction, &self.theme))
             .child(
                 div()
                     .flex()
@@ -278,12 +287,12 @@ impl Launcher {
                     .gap(px(8.))
                     .child(cancel_btn)
                     .child(
-                        primary("horizon-import-hide", tr("Hide")).on_click(cx.listener(
-                            |this, _, _, cx| {
+                        crate::frame::primary("horizon-import-hide", tr("Hide")).on_click(
+                            cx.listener(|this, _, _, cx| {
                                 this.ui.sheet = None;
                                 cx.notify();
-                            },
-                        )),
+                            }),
+                        ),
                     ),
             )
     }
@@ -315,11 +324,13 @@ impl Launcher {
             .child(title(heading.into()))
             .child(muted(detail))
             .child(div().flex().justify_end().child(
-                primary("horizon-import-done", label).on_click(cx.listener(|this, _, _, cx| {
-                    this.ui.sheets.horizon_import.notice = None;
-                    this.ui.sheet = None;
-                    cx.notify();
-                })),
+                crate::frame::primary("horizon-import-done", label).on_click(cx.listener(
+                    |this, _, _, cx| {
+                        this.ui.sheets.horizon_import.notice = None;
+                        this.ui.sheet = None;
+                        cx.notify();
+                    },
+                )),
             ))
     }
 }

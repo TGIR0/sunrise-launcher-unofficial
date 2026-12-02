@@ -73,24 +73,16 @@ impl Launcher {
     }
 
     pub(super) fn start_server(&mut self) {
-        if let Some(dir) = self.servers.open.clone() {
-            self.start_server_in(dir);
-        }
-    }
-
-    /// Starts the server in `dir`, open or not: its card on the list shows how it goes.
-    pub(super) fn start_server_in(&mut self, dir: PathBuf) {
-        if self.servers.busy.is_some() {
+        let Some(dir) = self.servers.open.clone() else {
             return;
-        }
+        };
         recover(&STARTED_HERE).push(dir.clone());
         if let Some(outcome) = self.servers.settings_outcomes.get_mut(&dir) {
             outcome.restart.clear();
         }
         let tx = self.tx.clone();
-        let job = dir.clone();
         self.servers.start_job("Starting", move |log| {
-            if let Some(api) = servers::Api::open(&job) {
+            if let Some(api) = servers::Api::open(&dir) {
                 if let Ok(status) = api.call("GET", "/api/v1/status", None) {
                     if status["phase"] == "stopped"
                         && api.call("POST", "/api/v1/start", None).is_ok()
@@ -100,34 +92,24 @@ impl Launcher {
                 }
             }
             log(tr("A new world takes a minute the first time").into());
-            run_managed_server(&tx, &job, &["start"], log).map(|_| String::new())
+            run_managed_server(&tx, &dir, &["start"], log).map(|_| String::new())
         });
-        self.servers.job_dir = Some(dir);
     }
 
     pub(super) fn stop_server(&mut self) {
-        if let Some(dir) = self.servers.open.clone() {
-            self.stop_server_in(dir);
-        }
-    }
-
-    /// Stops the server in `dir`, open or not.
-    pub(super) fn stop_server_in(&mut self, dir: PathBuf) {
-        if self.servers.busy.is_some() {
+        let Some(dir) = self.servers.open.clone() else {
             return;
-        }
-        let job = dir.clone();
+        };
         self.servers.start_job("Stopping", move |log| {
             // The running server's API first; when it can't be reached or refuses, the CLI,
             // whose error is the job's.
-            let via_api = servers::Api::open(&job)
+            let via_api = servers::Api::open(&dir)
                 .is_some_and(|api| api.call("POST", "/api/v1/stop", None).is_ok());
             if via_api {
                 return Ok(String::new());
             }
-            servers::run_streamed(&job, &["stop"], log).map(|_| String::new())
+            servers::run_streamed(&dir, &["stop"], log).map(|_| String::new())
         });
-        self.servers.job_dir = Some(dir);
     }
 
     pub(super) fn restart_server(&mut self) {
@@ -208,7 +190,7 @@ impl Launcher {
     pub(super) fn open_create(&mut self, cx: &mut Context<Self>) {
         self.focus_handle(Field::Name, cx);
         self.servers.focus_soon = Some(Field::Name);
-        let worlds = self.create_worlds();
+        let worlds = servers::player_worlds(&backend::game_home());
         let name = if self.servers.list.is_empty() {
             "My server".to_string()
         } else {
@@ -235,9 +217,9 @@ impl Launcher {
         self.servers.problem = servers::create_blocked(self.selected().map(String::as_str));
         self.servers.create_scroll = Scrollbar::default();
         self.servers.create = Some(Create {
-            world: WorldChoice::New,
+            new_world: true,
+            copy: worlds.first().map(|w| w.1.clone()),
             worlds,
-            menu: None,
             mode: "survival",
             difficulty: "normal",
             max_players: 10,
@@ -247,69 +229,6 @@ impl Launcher {
             eula_missing: false,
             friends,
         });
-    }
-
-    /// The worlds of every profile the dialog can copy from, the last played first. A profile's
-    /// world is told by its name and the profile's.
-    fn create_worlds(&self) -> Vec<CreateWorld> {
-        let mut homes: Vec<(String, PathBuf)> = self
-            .instances
-            .list
-            .iter()
-            .map(|i| (i.name.clone(), i.home.clone()))
-            .collect();
-        if homes.is_empty() {
-            homes.push((String::new(), backend::game_home()));
-        }
-        let mut seen: Vec<PathBuf> = Vec::new();
-        let mut found = Vec::new();
-        for (profile, home) in homes {
-            if seen.contains(&home) {
-                continue;
-            }
-            seen.push(home.clone());
-            for w in servers::player_world_list(&home) {
-                let hint = format!(
-                    "{} · {}",
-                    tr(w.mode),
-                    crate::worlds_page::ago(w.last_played)
-                );
-                found.push((
-                    w.last_played,
-                    CreateWorld {
-                        name: w.name,
-                        profile: profile.clone(),
-                        path: w.path,
-                        hint,
-                    },
-                ));
-            }
-        }
-        found.sort_by_key(|(played, _)| std::cmp::Reverse(*played));
-        found.into_iter().map(|(_, world)| world).collect()
-    }
-
-    /// Asks for a world file or folder, and makes it the new server's world.
-    pub(super) fn pick_create_world(&mut self, cx: &mut Context<Self>) {
-        let pick = cx.prompt_for_paths(PathPromptOptions {
-            files: true,
-            directories: true,
-            multiple: false,
-            prompt: Some(tr("Add world").into()),
-        });
-        cx.spawn(async move |this, cx| {
-            if let Ok(Ok(Some(paths))) = pick.await {
-                if let Some(path) = paths.into_iter().next() {
-                    let _ = this.update(cx, |this, cx| {
-                        if let Some(c) = this.servers.create.as_mut() {
-                            c.world = WorldChoice::Import(path);
-                        }
-                        cx.notify();
-                    });
-                }
-            }
-        })
-        .detach();
     }
 
     pub(super) fn create_server(&mut self) {
@@ -323,8 +242,8 @@ impl Launcher {
             c.eula_missing = true;
             // The box is the form's last line, under the fold in a small window: bring it up
             // to where the footer's message points.
-            // (The form's own scroll, `hosting/create.rs`.)
-            if let Some(body) = crate::widgets::scrolls::drawn_scroll("host-create-body") {
+            // (`Scrollbar::page("host-create")` gives the form its handle.)
+            if let Some(body) = crate::frame::drawn_scroll("host-create") {
                 body.scroll_to_bottom();
             }
             return;
@@ -332,10 +251,9 @@ impl Launcher {
         let Some(c) = self.servers.create.as_ref() else {
             return;
         };
-        let world = match &c.world {
-            WorldChoice::Copy(dir) => World::Copy(dir.clone()),
-            WorldChoice::Import(path) => World::Import(path.clone()),
-            WorldChoice::New => World::New {
+        let world = match (&c.copy, c.new_world) {
+            (Some(dir), false) => World::Copy(dir.clone()),
+            _ => World::New {
                 seed: self.servers.value(Field::Seed).to_string(),
             },
         };

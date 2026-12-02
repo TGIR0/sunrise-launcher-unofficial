@@ -87,7 +87,8 @@ impl Launcher {
     }
 
     pub(crate) fn drain(&mut self, window: gpui::AnyWindowHandle, cx: &mut Context<Self>) {
-        let mut changed = self.pull_switch_log();
+        let mut changed = self.pull_logs();
+        changed |= self.pull_switch_log();
         self.perf.tick();
         if self.bench.as_ref().is_some_and(perf::Bench::ready_for_idle) {
             // Finish one-time fallback font loading before the benchmark starts its idle sample.
@@ -161,7 +162,6 @@ impl Launcher {
                 | Msg::LookRecorded(_, _, _)
                 | Msg::SkinRemoved(_, _, _, _)
                 | Msg::SkinFile(_, _, _)
-                | Msg::DefaultSkins(_, _)
                 | Msg::SkinKept(_, _, _, _)
                 | Msg::AccountProgress(_, _, _)
                 | Msg::AccountStatus(_, _, _)
@@ -219,7 +219,7 @@ impl Launcher {
         changed |= self.mods_tick();
         changed |= self.mods_drain();
         changed |= self.github_tick();
-        self.toast_tick(cx);
+        changed |= self.toast_tick();
         changed |= self.artwork_tick();
         if let Some(sign_in) = &self.sign_in {
             if let Some(state) = sign_in_change(&mut self.sign_in_state, sign_in.state()) {
@@ -236,6 +236,15 @@ impl Launcher {
                     if !self.settings.owner_notice_seen {
                         self.settings.owner_notice_seen = true;
                         self.save_settings();
+                    }
+                    if let Some(mut intent) = self.ui.after_sign_in.take().filter(|asked| {
+                        account_chip::plays_after_sign_in(
+                            Some(asked.instance.clone()),
+                            self.selected_instance().map(|i| i.id.as_str()),
+                        )
+                    }) {
+                        intent.account = Some(account.uuid.clone());
+                        self.resume_play(intent);
                     }
                 }
                 changed = true;

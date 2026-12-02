@@ -10,28 +10,17 @@
 //! goes back to the chip. The sign-in that "Add another account" starts opens over the menu and
 //! comes back to it, however it ends.
 use super::*;
-use crate::frame::Page;
+use crate::frame::{Page, Reach as _};
 use crate::paint::palette;
+use crate::settings::Section;
 use crate::sheets::Sheet;
-use crate::widgets::focus::Reach as _;
-use gpui::{rgb, Pixels};
-use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use gpui::{rgb, MouseButton, MouseDownEvent, Pixels};
+use std::cell::Cell;
 use std::rc::Rc;
 
-mod menu;
-mod sign_out;
-pub(crate) use menu::{card as entry_card, entry_item};
-
-/// The side of a face on the chip, the same height as the search field's icon row.
-const CHIP_FACE: f32 = 22.;
-/// The side of a face in the menu.
+/// The side of a face on the chip and in the menu.
 const FACE: f32 = 28.;
-/// The chip is as tall as the search field and the signed-out chip beside it.
-const CHIP_HEIGHT: f32 = 34.;
 const MENU_WIDTH: f32 = 254.;
-/// A menu's action row: an icon and a label, one line.
-const MENU_ROW: f32 = 32.;
 /// The gap between the chip and its menu, and the least the menu keeps from the window's edge.
 const GAP: f32 = 6.;
 const EDGE: f32 = 8.;
@@ -40,19 +29,6 @@ const EDGE: f32 = 8.;
 #[derive(Default)]
 pub(crate) struct Menu {
     chip: Rc<Cell<Option<Bounds<Pixels>>>>,
-    /// Where each account's row was last painted: its submenu opens level with it.
-    rows: Rc<RefCell<HashMap<String, Bounds<Pixels>>>>,
-    /// The account whose submenu is open.
-    pub(crate) sub: Option<String>,
-    /// The account row currently under the pointer, if any.
-    row_hovered: Option<String>,
-    /// The account submenu currently under the pointer, if any.
-    sub_hovered: Option<String>,
-    /// Counts the pointer's comings and goings, so a close timer started by a leave does nothing
-    /// when the pointer has come back since.
-    leaves: u64,
-    /// The account the "Sign out?" dialog is about.
-    pub(crate) signing_out: Option<String>,
 }
 
 /// One account under "Play as".
@@ -92,100 +68,6 @@ pub(crate) enum Action {
     Add,
     Manage,
     Settings,
-    /// Signs this account in again, on the sign-in screen.
-    SignInAgain(String),
-    /// Puts the account's UUID on the clipboard (the row has already done that: this closes the
-    /// menu and says so).
-    CopyUuid(String),
-    /// Makes the account the one that plays and opens the Skins page.
-    ManageSkin(String),
-    /// Signs the account out of this launcher.
-    Remove(String),
-    /// Moves the account one place up or down the list.
-    MoveUp(String),
-    MoveDown(String),
-}
-
-/// One action of an account's own menu, as both menus that offer it draw it.
-pub(crate) struct Entry {
-    pub id: &'static str,
-    pub icon: &'static str,
-    pub label: &'static str,
-    /// Drawn in the danger colour.
-    pub danger: bool,
-    /// A divider goes above it.
-    pub rule_before: bool,
-    pub action: Action,
-}
-
-/// What an account's menu offers, in order: the chip's submenu and Settings › Account's ⋮ menu
-/// both draw exactly this list, so they can't differ. `at` is the account's place among `total`.
-pub(crate) fn account_entries(row: &Row, at: usize, total: usize) -> Vec<Entry> {
-    let entry = |id, icon, label, action| Entry {
-        id,
-        icon,
-        label,
-        danger: false,
-        rule_before: false,
-        action,
-    };
-    let uuid = || row.uuid.clone();
-    let mut list = Vec::new();
-    if row.signed_out {
-        list.push(entry(
-            "account-sub-sign-in",
-            "refresh",
-            tr("Sign in again"),
-            Action::SignInAgain(uuid()),
-        ));
-    }
-    if !row.plays && !row.signed_out {
-        list.push(entry(
-            "account-sub-play",
-            "play",
-            tr("Play as this account"),
-            Action::PlayAs(uuid()),
-        ));
-    }
-    if at > 0 {
-        list.push(entry(
-            "account-sub-up",
-            "arrow-up-01",
-            tr("Move up"),
-            Action::MoveUp(uuid()),
-        ));
-    }
-    if at + 1 < total {
-        list.push(entry(
-            "account-sub-down",
-            "arrow-down-01",
-            tr("Move down"),
-            Action::MoveDown(uuid()),
-        ));
-    }
-    list.push(entry(
-        "account-sub-copy",
-        "copy-01",
-        tr("Copy UUID"),
-        Action::CopyUuid(uuid()),
-    ));
-    list.push(entry(
-        "account-sub-skin",
-        "t-shirt",
-        tr("Manage skin…"),
-        Action::ManageSkin(uuid()),
-    ));
-    list.push(Entry {
-        danger: true,
-        rule_before: true,
-        ..entry(
-            "account-sub-remove",
-            "delete-02",
-            tr("Sign out"),
-            Action::Remove(uuid()),
-        )
-    });
-    list
 }
 
 /// The sheet left open by `action`. Adding an account keeps the menu: the sign-in opens over it
@@ -200,30 +82,21 @@ pub(crate) fn shows(sheet: Option<Sheet>, signing_in: bool) -> bool {
     sheet == Some(Sheet::AccountMenu) && !signing_in
 }
 
-/// The sign-in screen's title. With accounts already here, a sign-in that renews none of them
-/// adds one; otherwise it says what the sign-in is for (`install`: a mod, a pack or a build).
-pub(crate) fn sign_in_title(again: bool, signed_in: usize, install: bool) -> &'static str {
-    crate::i18n::tr_key(if signed_in > 0 && !again {
+/// Whether a sign-in that ended well goes on to start the game: only one that a Play asked for
+/// (`asked`, the setup it was pressed on), and only while that setup is still the selected one.
+/// A sign-in the menu started asked for nothing.
+pub(crate) fn plays_after_sign_in(asked: Option<String>, selected: Option<&str>) -> bool {
+    asked.is_some_and(|id| selected == Some(id.as_str()))
+}
+
+/// The sign-in screen's title. With accounts already here, a sign-in that no Play asked for and
+/// that renews none of them adds one.
+pub(crate) fn sign_in_title(for_play: bool, again: bool, signed_in: usize) -> &'static str {
+    crate::i18n::tr_key(if signed_in > 0 && !for_play && !again {
         "Add a Microsoft account"
-    } else if install {
-        "Sign in to install"
     } else {
         "Sign in to play"
     })
-}
-
-impl Launcher {
-    /// [`full_width`], for the title bar to lay itself out by.
-    pub(crate) fn chip_full_width(&self, name: &str) -> f32 {
-        full_width(name)
-    }
-}
-
-/// How wide the chip is drawn with `name` and its name showing, about: border, padding, face, gap,
-/// the name (capped at its 160 px box) and the chevron.
-pub(crate) fn full_width(name: &str) -> f32 {
-    let name = (name.chars().count() as f32 * 7.5).min(160.);
-    2. + 6. + CHIP_FACE + 8. + name + 8. + 12. + 8.
 }
 
 /// Where the menu goes: its top, and how far its right edge is from the window's. Under the
@@ -239,14 +112,14 @@ fn place(chip: Option<Bounds<Pixels>>, window_width: f32) -> (f32, f32) {
 }
 
 impl Launcher {
-    fn face(&self, uuid: &str, size: f32) -> Div {
+    fn face(&self, uuid: &str) -> Div {
         div()
             .flex_none()
             .rounded(crate::tokens::r(crate::tokens::R_SMALL))
             .overflow_hidden()
             .child(
                 self.profile_heads
-                    .draw(Some(uuid), size, self.scale, &self.theme),
+                    .draw(Some(uuid), FACE, self.scale, &self.theme),
             )
     }
 
@@ -256,31 +129,32 @@ impl Launcher {
         if self.accounts.accounts.is_empty() {
             let p = palette();
             let label = tr("Sign in with Microsoft");
-            // By the window's width alone, so the sidebar being open or folded doesn't change
-            // the chip: at one window width it always looks the same.
-            let icon_only = compact && self.window_width < 750.;
-            // Figma: a small raised chip, the Microsoft mark and "Sign in".
-            return div()
+            let icon_only = compact && self.bar_width() < 750.;
+            return crate::frame::input(false)
                 .id("account-sign-in")
-                .flex()
-                .flex_none()
-                .items_center()
-                // As tall as the search field beside it.
-                .h(px(34.))
+                .min_w_0()
+                .h(px(tokens::FIELD))
                 .px(px(12.))
                 .gap(px(8.))
-                .rounded(crate::tokens::r(crate::tokens::R_CONTROL))
-                .bg(rgb(p.chrome_raised))
                 .text_size(px(tokens::LABEL))
-                .font_weight(FontWeight::MEDIUM)
+                .font_weight(FontWeight::SEMIBOLD)
                 .text_color(rgb(p.chrome_text))
                 .whitespace_nowrap()
                 .cursor_pointer()
-                .hover(move |s| s.bg(rgb(p.hover)))
-                .reach()
-                .tooltip(crate::widgets::tooltip::tip(label))
-                .child(crate::microsoft::logo(16.))
-                .when(!icon_only, |chip| chip.child(tr("Sign in")))
+                .hover(move |s| s.bg(rgb(p.chrome_raised)))
+                .reach_edge()
+                .tooltip(crate::glass_ui::tip(label))
+                .child(crate::microsoft::logo(18.))
+                .when(icon_only, |chip| {
+                    chip.w(px(tokens::FIELD)).px_0().justify_center()
+                })
+                .when(!icon_only, |chip| {
+                    chip.child(div().min_w_0().truncate().child(if compact {
+                        tr("Sign in")
+                    } else {
+                        label
+                    }))
+                })
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.account_action(Action::Add);
                     cx.notify();
@@ -288,43 +162,25 @@ impl Launcher {
         }
         let open = self.ui.sheet == Some(Sheet::AccountMenu);
         let who = self.accounts.selected();
-        let signed_out = who.is_some_and(|a| {
-            self.auth_status
-                .get(&a.uuid)
-                .is_some_and(|s| s.state == account::session::State::SignInRequired)
-        });
         let name = who.map_or_else(|| tr("Choose who plays").to_string(), |a| a.name.clone());
-        let tip_text = if signed_out {
-            format!("{name} · {}", tr("Sign in again"))
-        } else {
-            name.clone()
-        };
         let face = match who {
-            Some(account) => self.face(&account.uuid, CHIP_FACE),
+            Some(account) => self.face(&account.uuid),
             // Accounts are here, but the one that played signed out: none is picked yet.
-            None => self
-                .profile_heads
-                .draw(None, CHIP_FACE, self.scale, &self.theme),
+            None => self.profile_heads.draw(None, FACE, self.scale, &self.theme),
         };
         let seen = self.account_menu.chip.clone();
-        let chip = div()
+        div()
             .id("account-chip")
             .min_w_0()
             .flex()
             .items_center()
-            .gap(px(if compact { 6. } else { 8. }))
-            .h(px(CHIP_HEIGHT))
-            // The compact chip is its face and chevron with the same 5 px all round (34 less
-            // the border, less the 22 px face, over two).
-            .when(compact, |d| d.px(px(5.)))
-            .when(!compact, |d| d.pl(px(6.)).pr(px(8.)))
+            .gap(px(10.))
+            .h(px(tokens::FIELD))
+            .pl(px(8.))
+            .pr(px(10.))
             .rounded(crate::tokens::r(crate::tokens::R_CONTROL))
             .border_1()
-            .border_color(if signed_out {
-                rgb(palette().warning).into()
-            } else {
-                palette().input_edge()
-            })
+            .border_color(palette().input_edge())
             .bg(palette().input_fill())
             .when(open, |d| d.bg(rgb(palette().chrome_raised)))
             .hover(|s| s.bg(rgb(palette().chrome_raised)))
@@ -336,8 +192,8 @@ impl Launcher {
                     .inset_0(),
             )
             .child(face)
-            .when(compact || signed_out, |chip| {
-                chip.tooltip(crate::widgets::tooltip::tip_unless(open, tip_text))
+            .when(compact, |chip| {
+                chip.tooltip(crate::glass_ui::tip(name.clone()))
             })
             .when(!compact, |chip| {
                 chip.child(
@@ -345,57 +201,32 @@ impl Launcher {
                         div()
                             .truncate()
                             .text_size(px(tokens::BODY))
-                            .font_weight(FontWeight::MEDIUM)
+                            .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgb(palette().chrome_text))
                             .child(name),
                     ),
                 )
             })
-            .when(signed_out, |chip| {
-                chip.child(
-                    div()
-                        .flex_none()
-                        .size(px(7.))
-                        .rounded_full()
-                        .bg(rgb(palette().warning)),
-                )
-            })
-            .child(crate::widgets::motion_bits::chevron(
-                "account-chip-chevron",
+            .child(crate::glass_ui::fold_chevron(
+                "account-chip",
                 open,
-                12.,
+                14.,
                 rgb(palette().chrome_muted).into(),
             ))
             .on_click(cx.listener(|this, _, _, cx| {
-                let was_open = this.ui.sheet == Some(Sheet::AccountMenu);
-                this.close_menus();
-                if !was_open {
+                if this.ui.sheet == Some(Sheet::AccountMenu) {
+                    this.close_sheet();
+                } else {
                     this.open_sheet(Sheet::AccountMenu);
                 }
                 cx.notify();
-            }));
-        // Pressed, it sits a pixel lower, as the dropdown's and the buttons' faces do.
-        crate::widgets::press(chip, &SharedString::from("account-chip"), |d| d.top(px(1.)))
-    }
-
-    /// Does what a row of an account's menu says; the UUID goes on the clipboard first.
-    pub(crate) fn account_entry(&mut self, action: Action, cx: &mut Context<Self>) {
-        if let Action::CopyUuid(uuid) = &action {
-            cx.write_to_clipboard(gpui::ClipboardItem::new_string(uuid.clone()));
-        }
-        self.account_action(action);
+            }))
     }
 
     /// Does what a row of the menu says.
     pub(crate) fn account_action(&mut self, action: Action) {
         // Who plays is settled while a game starts: the menu stays, and says so.
-        let locked_by = match &action {
-            Action::PlayAs(_) | Action::Add => true,
-            // Making it the player is what switches; the account that plays already is no switch.
-            Action::ManageSkin(uuid) => self.accounts.selected.as_deref() != Some(uuid.as_str()),
-            _ => false,
-        };
-        if locked_by && self.account_locked() {
+        if matches!(action, Action::PlayAs(_) | Action::Add) && self.account_locked() {
             self.say_account_locked();
             return;
         }
@@ -403,28 +234,315 @@ impl Launcher {
         match action {
             Action::PlayAs(uuid) => self.play_as(&uuid),
             Action::Add => {
+                // A sign-in a Play left behind would start the game when this one ends.
                 self.cancel_sign_in();
                 self.sign_in_to_play();
             }
             Action::Manage => {
-                self.open_account_settings();
+                self.settings_open(Section::Account);
                 self.navigate(Page::Settings);
             }
             Action::Settings => self.navigate(Page::Settings),
-            Action::SignInAgain(uuid) => self.re_sign_in(&uuid),
-            Action::CopyUuid(uuid) => crate::toast::copied(&uuid),
-            Action::ManageSkin(uuid) => {
-                if self.accounts.selected.as_deref() != Some(uuid.as_str()) {
-                    self.play_as(&uuid);
-                }
-                self.navigate(Page::Skins);
-            }
-            Action::Remove(uuid) => self.ask_to_sign_out(&uuid),
-            Action::MoveUp(uuid) => self.move_account(&uuid, -1),
-            Action::MoveDown(uuid) => self.move_account(&uuid, 1),
         }
+    }
+
+    /// The menu, as the layer the frame draws over the page; none while it is closed or the
+    /// sign-in it started is in front.
+    pub(crate) fn account_menu(&mut self, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
+        if !shows(self.ui.sheet, self.sign_in_screen.open) {
+            return None;
+        }
+        let rows = rows(&self.accounts, &self.auth_status);
+        let mut list = div()
+            .id("account-menu-list")
+            .flex()
+            .flex_col()
+            .min_h_0()
+            .overflow_y_scroll()
+            .track_scroll(&crate::frame::scrolls("account-menu"));
+        for (n, row) in rows.into_iter().enumerate() {
+            let uuid = row.uuid.clone();
+            list = list.child(
+                div()
+                    .id(ElementId::named_usize("account-menu-play-as", n))
+                    .reach()
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .gap(px(10.))
+                    .min_h(px(tokens::ACTION))
+                    .py(px(4.))
+                    .px(px(8.))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(rgb(palette().hover)))
+                    .child(self.face(&row.uuid))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .child(
+                                div()
+                                    .truncate()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child(row.name),
+                            )
+                            .when(row.signed_out, |d| {
+                                d.child(
+                                    div()
+                                        .truncate()
+                                        .text_size(px(tokens::SMALL))
+                                        .text_color(rgb(palette().warning))
+                                        .child(tr("Signed out")),
+                                )
+                            }),
+                    )
+                    .children(row.plays.then(|| {
+                        crate::glass_ui::icon("tick-02", 16., rgb(palette().accent_ink).into())
+                    }))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.account_action(Action::PlayAs(uuid.clone()));
+                        cx.notify();
+                    })),
+            );
+        }
+        let act = |id: &'static str, icon: &'static str, label: &str, action: Action| {
+            div()
+                .id(id)
+                .reach()
+                .flex_none()
+                .flex()
+                .items_center()
+                .gap(px(10.))
+                .h(px(tokens::FIELD))
+                .px(px(8.))
+                .cursor_pointer()
+                .text_size(px(tokens::LABEL))
+                .hover(|s| s.bg(rgb(palette().hover)))
+                .child(div().flex_none().w(px(FACE)).flex().justify_center().child(
+                    crate::glass_ui::icon(icon, 16., rgb(palette().muted).into()),
+                ))
+                .child(label.to_string())
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.account_action(action.clone());
+                    cx.notify();
+                }))
+        };
+        let (top, right) = place(self.account_menu.chip.get(), self.window_width);
+        let card = div()
+            .absolute()
+            .top(px(top))
+            .right(px(right))
+            .w(px(MENU_WIDTH))
+            .max_w(px((self.window_width - 2. * EDGE).max(0.)))
+            .max_h(px((self.window_height - top - EDGE).max(0.)))
+            .flex()
+            .flex_col()
+            .p(px(8.))
+            .rounded(crate::tokens::r(crate::tokens::R_CARD))
+            .border_1()
+            .border_color(palette().input_edge())
+            .bg(rgb(palette().raised))
+            .text_color(rgb(palette().text))
+            .shadow_lg()
+            .on_mouse_down(MouseButton::Left, |_: &MouseDownEvent, _, cx| {
+                cx.stop_propagation()
+            })
+            .child(
+                div()
+                    .flex_none()
+                    .px(px(8.))
+                    .pt(px(4.))
+                    .pb(px(6.))
+                    .text_size(px(tokens::SMALL))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(palette().muted))
+                    .child(tr("Play as")),
+            )
+            .child(list)
+            .child(
+                div()
+                    .flex_none()
+                    .mx(px(8.))
+                    .my(px(6.))
+                    .h(px(1.))
+                    .bg(rgb(palette().divider)),
+            )
+            .child(act(
+                "account-menu-add",
+                "plus-sign",
+                tr("Add another account"),
+                Action::Add,
+            ))
+            .child(act(
+                "account-menu-manage",
+                "user",
+                tr("Manage accounts"),
+                Action::Manage,
+            ))
+            .child(act(
+                "account-menu-settings",
+                "sliders-horizontal",
+                tr("Settings"),
+                Action::Settings,
+            ));
+        Some(
+            div()
+                .id("account-menu")
+                .absolute()
+                .inset_0()
+                .occlude()
+                .on_scroll(|_, _, cx| cx.stop_propagation())
+                // On the layer, which has the keyboard until a row does.
+                .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+                    let back = match ev.keystroke.key.as_str() {
+                        "down" => false,
+                        "up" => true,
+                        _ => return,
+                    };
+                    this.step_in_layer(back, window, cx);
+                    cx.stop_propagation();
+                }))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _: &MouseDownEvent, _, cx| {
+                        this.close_sheet();
+                        cx.notify();
+                    }),
+                )
+                .child(card),
+        )
     }
 }
 
 #[cfg(test)]
-mod tests;
+mod tests {
+    use super::*;
+
+    fn account(uuid: &str, name: &str) -> account::Account {
+        account::Account {
+            uuid: uuid.into(),
+            name: name.into(),
+            skin: None,
+            cape: None,
+        }
+    }
+
+    fn three(selected: Option<&str>) -> Accounts {
+        Accounts {
+            accounts: vec![
+                account("a1", "Juniper"),
+                account("b2", "Mossbyte"),
+                account("c3", "Cinder"),
+            ],
+            selected: selected.map(Into::into),
+        }
+    }
+
+    #[test]
+    fn every_account_is_listed_and_only_the_one_that_plays_is_ticked() {
+        let none = std::collections::HashMap::new();
+        let listed = rows(&three(Some("b2")), &none);
+        let names: Vec<_> = listed.iter().map(|r| r.name.as_str()).collect();
+        assert_eq!(names, ["Juniper", "Mossbyte", "Cinder"]);
+        let ticked: Vec<_> = listed.iter().map(|r| r.plays).collect();
+        assert_eq!(ticked, [false, true, false]);
+        assert!(listed.iter().all(|r| !r.signed_out));
+    }
+
+    #[test]
+    fn the_tick_follows_a_switch_and_nobody_is_ticked_when_nobody_is_picked() {
+        let none = std::collections::HashMap::new();
+        let mut accounts = three(Some("a1"));
+        accounts.play_as("c3").unwrap();
+        let listed = rows(&accounts, &none);
+        assert_eq!(
+            listed.iter().position(|r| r.plays),
+            Some(2),
+            "the row switched to"
+        );
+        assert_eq!(listed.iter().filter(|r| r.plays).count(), 1);
+        assert!(rows(&three(None), &none).iter().all(|r| !r.plays));
+    }
+
+    #[test]
+    fn signed_out_accounts_are_flagged_in_the_menu() {
+        let mut status = std::collections::HashMap::new();
+        status.insert(
+            "a1".into(),
+            account::session::Status {
+                state: account::session::State::SignInRequired,
+                expires_at: None,
+                message: "Sign in again in your browser.".into(),
+            },
+        );
+        status.insert(
+            "b2".into(),
+            account::session::Status {
+                state: account::session::State::Ready,
+                expires_at: None,
+                message: "Ready".into(),
+            },
+        );
+        let listed = rows(&three(Some("b2")), &status);
+        let flags: Vec<_> = listed.iter().map(|r| r.signed_out).collect();
+        assert_eq!(flags, [true, false, false]);
+    }
+
+    #[test]
+    fn adding_keeps_the_menu_and_every_other_action_closes_it() {
+        assert_eq!(sheet_after(&Action::Add), Some(Sheet::AccountMenu));
+        for closes in [
+            Action::PlayAs("a1".into()),
+            Action::Manage,
+            Action::Settings,
+        ] {
+            assert_eq!(sheet_after(&closes), None, "{closes:?}");
+        }
+    }
+
+    #[test]
+    fn the_menu_is_back_when_the_sign_in_it_started_ends() {
+        let open = sheet_after(&Action::Add);
+        assert!(!shows(open, true), "the sign-in is in front");
+        // Done, refused or cancelled: the sign-in screen closes and nothing else changed.
+        assert!(shows(open, false));
+        assert!(!shows(None, false));
+        assert!(!shows(Some(Sheet::Build), false));
+    }
+
+    #[test]
+    fn a_sign_in_from_the_menu_adds_an_account_and_never_starts_the_game() {
+        assert!(!plays_after_sign_in(None, Some("sunrise")));
+        // One a Play asked for does, for the setup it was pressed on.
+        assert!(plays_after_sign_in(Some("sunrise".into()), Some("sunrise")));
+        assert!(!plays_after_sign_in(Some("pack".into()), Some("sunrise")));
+        assert!(!plays_after_sign_in(Some("pack".into()), None));
+    }
+
+    #[test]
+    fn the_sign_in_opened_to_add_an_account_is_titled_so() {
+        assert_eq!(sign_in_title(false, false, 3), "Add a Microsoft account");
+        // Nobody signed in yet, a Play that needs it, or one account signing in again.
+        assert_eq!(sign_in_title(false, false, 0), "Sign in to play");
+        assert_eq!(sign_in_title(true, false, 3), "Sign in to play");
+        assert_eq!(sign_in_title(false, true, 3), "Sign in to play");
+    }
+
+    #[test]
+    fn the_menu_hangs_under_the_chip_and_stays_inside_the_window() {
+        let chip = Bounds::new(
+            gpui::point(px(1082.), px(20.)),
+            gpui::size(px(172.), px(44.)),
+        );
+        assert_eq!(place(Some(chip), 1280.), (70., 26.));
+        // A chip against the window's edge: the menu keeps its margin.
+        let flush = Bounds::new(gpui::point(px(628.), px(0.)), gpui::size(px(172.), px(44.)));
+        assert_eq!(place(Some(flush), 800.), (50., EDGE));
+        assert_eq!(
+            place(None, 800.),
+            (tokens::FRAME_INSET + tokens::HEADER + GAP, EDGE)
+        );
+    }
+}

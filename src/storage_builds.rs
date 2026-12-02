@@ -1,8 +1,7 @@
 //! The installed builds and import cards in Settings → Storage.
-use crate::settings::{group, hint, off, row};
-use crate::widgets::button::secondary;
-use crate::widgets::check::switch;
-use crate::widgets::feedback::{banner, Tone};
+use crate::frame::button;
+use crate::mods::switch;
+use crate::settings::{danger, group, hint, off, row, warning};
 use std::sync::Arc;
 use sunrise_launcher::backend::{
     version_storage::{self, Build, InUse, SizeUnavailable},
@@ -257,7 +256,7 @@ impl Launcher {
     fn nightly_receipt_notice(&self, tag: &str, cx: &mut Context<Self>) -> Option<Div> {
         let notice = self.storage_builds.receipts.get(tag)?;
         let warning = Arc::clone(&notice.warning);
-        let retry = secondary(
+        let retry = button(
             SharedString::from(format!("retry-nightly-receipt-{tag}")),
             if notice.retrying {
                 tr("Trying again…")
@@ -364,13 +363,13 @@ impl Launcher {
         action: &str,
         cx: &mut Context<Self>,
     ) -> Div {
-        let remove = crate::widgets::button::danger("storage-build-confirm", action.to_owned());
+        let remove = danger(button("storage-build-confirm", action.to_owned()));
         row(
             title,
             about,
             div()
                 .child(
-                    secondary("storage-build-cancel", tr("Cancel")).on_click(cx.listener(
+                    button("storage-build-cancel", tr("Cancel")).on_click(cx.listener(
                         |this, _: &ClickEvent, _, cx| {
                             this.storage_builds.confirm = None;
                             cx.notify();
@@ -414,7 +413,7 @@ impl Launcher {
             tr("Counting…").to_string()
         };
         let cleanup = (!bulk && !old.is_empty()).then(|| {
-            let clean = secondary("storage-build-clean", tr("Clean up old builds…"));
+            let clean = button("storage-build-clean", tr("Clean up old builds…"));
             if available {
                 clean.on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                     this.storage_builds.confirm = Some(Confirm::Old(old.clone()));
@@ -425,8 +424,16 @@ impl Launcher {
                 off(clean)
             }
         });
-        let heading = builds_heading(on_disk, cleanup);
-        let mut card = Vec::new();
+        let mut card = vec![row(
+            tr("Installed game builds"),
+            on_disk,
+            div().children(cleanup),
+        )];
+        if self.storage_builds.rows.as_ref().is_some_and(Vec::is_empty) {
+            card.push(hint(tr(
+                "Choose a version beside Play on Home to install a build.",
+            )));
+        }
         if let Some(Confirm::Old(tags)) = &self.storage_builds.confirm {
             // The sizes are offered once every confirmed tag is present and counted; Remove never
             // waits for them.
@@ -490,7 +497,7 @@ impl Launcher {
                 (build.in_use.is_none() && !confirming && !self.removing.contains(&build.tag))
                     .then(|| {
                         let tag = build.tag.clone();
-                        let remove = secondary(
+                        let remove = button(
                             gpui::SharedString::from(format!("storage-remove-{tag}")),
                             tr("Remove…"),
                         );
@@ -529,23 +536,13 @@ impl Launcher {
                 ));
             }
         }
-        card.extend(
-            self.storage_builds
-                .remove_error
-                .clone()
-                .map(|t| banner(Tone::Danger, t, None)),
-        );
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(8.))
-            .child(heading)
-            .children((!card.is_empty()).then(|| group(card)))
+        card.extend(self.storage_builds.remove_error.clone().map(warning));
+        group(card)
     }
 
     pub(super) fn storage_build_options(&self, cx: &mut Context<Self>) -> Div {
         let base = build_import::can_import(&self.installed, self.settings.selected.as_deref());
-        let choose = secondary("storage-build-import", tr("Choose file…"));
+        let choose = button("storage-build-import", tr("Choose file…"));
         let mut rows = vec![row(
             tr("Import a game build"),
             tr(if base {
@@ -554,7 +551,7 @@ impl Launcher {
                 "Install a game build first. An import reuses its game files."
             }),
             div().child(if self.importing_build {
-                off(secondary("storage-build-importing", tr("Importing…")))
+                off(button("storage-build-importing", tr("Importing…")))
             } else if base && self.can_change_builds() {
                 choose.on_click(
                     cx.listener(|this, _: &ClickEvent, _, cx| this.choose_storage_import(cx)),
@@ -566,7 +563,7 @@ impl Launcher {
         if let Some(note) = &self.storage_builds.import_notice {
             rows.push(match note {
                 Ok(note) => hint(note.clone()),
-                Err(error) => banner(Tone::Danger, error.clone(), None),
+                Err(error) => warning(error.clone()),
             });
         }
         rows.push(row(
@@ -582,67 +579,8 @@ impl Launcher {
                 )),
             ),
         ));
-        rows.push(self.keep_builds_row(cx));
         group(rows)
     }
-
-    /// How many of the newest release builds the automatic clean-up keeps (`settings
-    /// keep-versions`): a count with a step either way. Off while the clean-up itself is off.
-    fn keep_builds_row(&self, cx: &mut Context<Self>) -> Div {
-        const MOST: usize = 20;
-        let keep = self.settings.keep_newest();
-        let on = self.settings.auto_prune();
-        let step = |id: &'static str, label: &'static str, next: Option<usize>| {
-            let button = secondary(id, label);
-            match next.filter(|_| on) {
-                Some(next) => button.on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                    this.settings.keep_versions = Some(next);
-                    this.save_settings();
-                    cx.notify();
-                })),
-                None => off(button),
-            }
-        };
-        row(
-            tr("Newest builds to keep"),
-            tr("The automatic clean-up never removes this many of the newest release builds."),
-            div()
-                .child(step("alt-keep-less", "−", (keep > 1).then(|| keep - 1)))
-                .child(
-                    div()
-                        .min_w(px(28.))
-                        .text_center()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .child(keep.to_string()),
-                )
-                .child(step("alt-keep-more", "+", (keep < MOST).then(|| keep + 1))),
-        )
-    }
-}
-
-/// The builds' heading, above their card: the title, the size on disk under it and the
-/// clean-up on the right.
-fn builds_heading(on_disk: String, cleanup: Option<gpui::Stateful<Div>>) -> Div {
-    div()
-        .flex()
-        .items_end()
-        .justify_between()
-        .gap(px(16.))
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .flex()
-                .flex_col()
-                .gap(px(2.))
-                .child(
-                    div()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .child(tr("Installed game builds")),
-                )
-                .child(hint(on_disk)),
-        )
-        .children(cleanup)
 }
 
 #[cfg(test)]

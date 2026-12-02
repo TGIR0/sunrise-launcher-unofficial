@@ -1,14 +1,10 @@
 //! The selected setup’s local collections. Reading a list never creates its folder. Choosing a
 //! file targets the collection that opened the dialog, even if another setup exists.
-use super::selection::{bar, Gesture, PackOp};
-use super::ui::{c, card, dim, muted};
+use super::ui::{c, card, dim, empty_state, muted, primary, switch};
 use super::*;
+use crate::frame::button;
 use crate::paint::palette;
-use crate::widgets::button::{primary, secondary};
-use crate::widgets::check::{checkbox, switch, Tick};
-use crate::widgets::feedback::empty_state_icon;
 use gpui::ExternalPaths;
-use gpui::SharedString;
 use std::path::Path;
 use sunrise_launcher::packs::{self, Kind};
 
@@ -19,7 +15,6 @@ impl Launcher {
         m.row_filter.text.clear();
         m.selection.clear();
         m.anchor = None;
-        m.pack_selection.clear();
         self.dismiss_notice();
         self.game_packs.confirm_remove = None;
         self.game_packs.stale();
@@ -31,7 +26,7 @@ impl Launcher {
             .have_focus
             .get_or_insert_with(|| cx.focus_handle().tab_index(0).tab_stop(true))
             .clone();
-        let header = self.mods_header(&focus, window, cx);
+        let header = self.mods_header(true, &focus, window, cx);
         let kind = self.mods_state.shelf.kind();
         let home = self.mods_home();
         let list = match kind {
@@ -49,6 +44,7 @@ impl Launcher {
             .text_color(c(palette().text))
             .child(header)
             .children(self.strip(cx))
+            .child(self.collection_tabs(cx))
             .child(list)
             // A file dropped on the page joins the collection shown; a data pack needs a world.
             .when_some(kind, |page, kind| {
@@ -65,33 +61,29 @@ impl Launcher {
             .into_any_element()
     }
 
-    /// The pack kinds as the shared underline tabs.
     pub(super) fn collection_tabs(&self, cx: &mut Context<Self>) -> Div {
         let chosen = self.mods_state.shelf;
-        let tabs: Vec<(Shelf, SharedString)> = [
+        let tabs = [
             (Shelf::Resource, tr("Resource packs")),
             (Shelf::Shader, tr("Shader packs")),
             (Shelf::Data, tr("Data packs")),
         ]
         .into_iter()
-        .map(|(kind, label)| (kind, label.into()))
+        .map(|(kind, label)| {
+            let pick: Choose = Rc::new(move |this, _| {
+                if this.mods_state.shelf != kind {
+                    this.mods_state.shelf = kind;
+                    this.reset_pack_view();
+                    this.worlds.stale();
+                    this.mods_state.data.reread();
+                }
+            });
+            (label.into(), kind == chosen, pick)
+        })
         .collect();
-        let this = cx.entity();
-        crate::widgets::nav::tab_row(
-            crate::widgets::nav::tabs("alt-collection-tabs", &tabs, chosen, move |kind, _, cx| {
-                this.update(cx, |this, cx| {
-                    if this.mods_state.shelf != kind {
-                        this.mods_state.shelf = kind;
-                        this.reset_pack_view();
-                        this.worlds.stale();
-                        this.mods_state.data.reread();
-                    }
-                    cx.notify();
-                })
-            })
-            .seen(),
-            None,
-        )
+        div()
+            .flex()
+            .child(choices("alt-collection", tabs, cx).gap(px(8.)))
     }
 
     fn can_edit_packs(&self, home: &Path, kind: Kind) -> bool {
@@ -210,7 +202,7 @@ impl Launcher {
                 tr("Or drop a .zip or .sshader on this page."),
             ),
         };
-        let add = secondary("alt-pack-import", tr("Import from file…"));
+        let add = button("alt-pack-import", tr("Import from file…"));
         let add = if editable {
             let dest = home.clone();
             add.on_click(
@@ -220,7 +212,7 @@ impl Launcher {
             dim(add)
         };
         let folder = home.join(kind.folder());
-        let open = secondary("alt-pack-folder", tr("Open folder"));
+        let open = button("alt-pack-folder", tr("Open folder"));
         let open = if folder.is_dir() || editable {
             open.on_click(cx.listener(move |this, _, _, cx| {
                 match std::fs::create_dir_all(&folder) {
@@ -248,11 +240,6 @@ impl Launcher {
                 .collect(),
             Kind::Shader => self.game_packs.shader.iter().map(|p| (p, None)).collect(),
         };
-        // Rows already gone drop out of the ticks; the rest keep them as the search narrows.
-        let everything: Vec<String> = items.iter().map(|(pack, _)| pack.file.clone()).collect();
-        self.mods_state.pack_selection.retain(&everything);
-        let order = std::rc::Rc::new(self.shown_pack_files(kind));
-        let ticked = self.mods_state.pack_selection.clone();
         let mut list = card()
             .id("alt-collection-list")
             .min_h_0()
@@ -268,73 +255,35 @@ impl Launcher {
             {
                 continue;
             }
-            let toggle = switch(
-                ElementId::named_usize("alt-pack-switch", index),
-                pack.enabled,
-            );
-            let toggle = if editable {
-                let (dest, file, was_on) = (home.clone(), pack.file.clone(), pack.enabled);
-                toggle.on_click(cx.listener(move |this, _, _, cx| {
-                    this.change_pack(&dest, kind, || {
-                        let p = packs::find(&dest, kind, &file)?;
-                        if p.file != file || p.enabled != was_on {
-                            return Err(tr("This pack changed. Check the refreshed list.").into());
-                        }
-                        packs::set_enabled(&dest, &p, !was_on)
-                    });
-                    cx.notify();
-                }))
-            } else {
-                dim(toggle)
-            };
-            // Fixed columns, as the installed mods list has them: the switch, the picture,
-            // the name, then the row's actions.
-            let is_ticked = ticked.contains(&pack.file);
-            // Its box shows under the pointer, and on every row once one is ticked.
-            let check = {
-                let (order, file) = (order.clone(), pack.file.clone());
-                div()
-                    .flex_none()
-                    // Faint at rest, as Home's cards show theirs, so it can be found.
-                    .opacity(if ticked.is_empty() { 0.45 } else { 1. })
-                    .child(
-                        checkbox(
-                            ElementId::named_usize("alt-pack-check", index),
-                            if is_ticked { Tick::On } else { Tick::Off },
-                        )
-                        .on_click(cx.listener(
-                            move |this, ev: &ClickEvent, _, cx| {
-                                cx.stop_propagation();
-                                this.mods_state.pack_selection.click(
-                                    &order,
-                                    &file,
-                                    ev.modifiers().shift,
-                                );
-                                cx.notify();
-                            },
-                        )),
-                    )
-            };
             let mut row = div()
-                .id(ElementId::named_usize("alt-pack-row", index))
-                .group("alt-pack-row")
                 .flex_none()
-                .min_h(px(52.))
+                .h(px(64.))
                 .flex()
                 .items_center()
                 .gap(px(12.))
-                .px(px(14.))
-                .when(is_ticked, |d| d.bg(c(palette().selected)))
-                .child(check)
-                .child(toggle)
-                .when(shown > 0, |d| d.border_t_1().border_color(palette().rule()));
+                .px(px(16.))
+                .when(shown > 0, |d| d.border_t_1().border_color(palette().rule()))
+                // The pack another page opened the shelf at.
+                .when(
+                    self.mods_state
+                        .reveal
+                        .as_ref()
+                        .is_some_and(|r| r.is_pack(pack)),
+                    |d| {
+                        d.bg(c(palette().hover)).child(super::ui::reveal(
+                            crate::frame::scrolls("packs"),
+                            self.mods_state.revealed.clone(),
+                            None,
+                        ))
+                    },
+                );
             shown += 1;
             row = row
                 .child(crate::mod_icons::tile(
                     icon.clone(),
                     &pack.file,
                     &pack.title,
-                    32.,
+                    36.,
                 ))
                 .child(
                     div()
@@ -363,7 +312,7 @@ impl Launcher {
                     else {
                         continue;
                     };
-                    let b = secondary(
+                    let b = button(
                         SharedString::from(format!("alt-order-{index}-{adjacent:?}")),
                         label,
                     );
@@ -383,8 +332,8 @@ impl Launcher {
             }
             let key = (kind, pack.file.clone());
             let confirm = self.game_packs.confirm_remove.as_ref() == Some(&key);
-            let remove = secondary(
-                format!("alt-pack-remove-{}", index),
+            let remove = button(
+                ElementId::named_usize("alt-pack-remove", index),
                 if confirm {
                     tr("Move to trash?")
                 } else {
@@ -398,7 +347,6 @@ impl Launcher {
                         return;
                     }
                     if this.game_packs.confirm_remove.as_ref() == Some(&key) {
-                        let since = sunrise_launcher::desktop_seams::restore::clock();
                         this.change_pack(&dest, kind, || {
                             let p = packs::find(&dest, kind, &key.1)?;
                             if p.file != key.1 {
@@ -416,7 +364,6 @@ impl Launcher {
                             if kept.entries.len() != before {
                                 kept.save(&dest)?;
                             }
-                            say_pack_trashed(&p, since);
                             Ok(())
                         });
                     } else {
@@ -427,19 +374,26 @@ impl Launcher {
             } else {
                 dim(remove)
             };
-            let (order, file) = (order.clone(), pack.file.clone());
-            list = list.child(row.child(remove).on_click(cx.listener(
-                move |this, ev: &ClickEvent, _, cx| {
-                    // Ctrl (Cmd) or Shift ticks the row; a plain press on it does nothing.
-                    let gesture = Gesture::of(&ev.modifiers());
-                    if gesture.selects() {
-                        this.mods_state
-                            .pack_selection
-                            .click(&order, &file, gesture.range);
-                        cx.notify();
-                    }
-                },
-            )));
+            let toggle = switch(
+                ElementId::named_usize("alt-pack-switch", index),
+                pack.enabled,
+            );
+            let toggle = if editable {
+                let (dest, file, was_on) = (home.clone(), pack.file.clone(), pack.enabled);
+                toggle.on_click(cx.listener(move |this, _, _, cx| {
+                    this.change_pack(&dest, kind, || {
+                        let p = packs::find(&dest, kind, &file)?;
+                        if p.file != file || p.enabled != was_on {
+                            return Err(tr("This pack changed. Check the refreshed list.").into());
+                        }
+                        packs::set_enabled(&dest, &p, !was_on)
+                    });
+                    cx.notify();
+                }))
+            } else {
+                dim(toggle)
+            };
+            list = list.child(row.child(remove).child(toggle));
         }
         // None at all: the empty state stands in the list's place, centred in the page.
         let none = items.is_empty().then(|| {
@@ -447,37 +401,21 @@ impl Launcher {
                 Kind::Resource => (tr("No resource packs yet"), tr("Find resource packs")),
                 Kind::Shader => (tr("No shader packs yet"), tr("Find shader packs")),
             };
-            empty_state_icon(
-                Some("package-01"),
+            empty_state(
+                "package-01",
                 none,
                 empty,
-                Some(
-                    primary("alt-packs-browse", find)
-                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                            this.choose_view(Page::PackFind);
-                            cx.notify();
-                        }))
-                        .into_any_element(),
-                ),
+                Some(primary("alt-packs-browse", find).on_click(cx.listener(
+                    |this, _: &ClickEvent, _, cx| {
+                        this.choose_view(Page::PackFind);
+                        cx.notify();
+                    },
+                ))),
             )
         });
         if none.is_none() && shown == 0 {
             list = list.child(muted(tr("No packs match your search.")).p(px(20.)));
         }
-        let count = |on: bool| {
-            items
-                .iter()
-                .filter(|(pack, _)| pack.enabled == on && ticked.contains(&pack.file))
-                .count()
-        };
-        let pick_bar = self.pack_bar(
-            kind,
-            &home,
-            (count(true), count(false)),
-            &ticked,
-            &order,
-            cx,
-        );
         div()
             .flex_1()
             .min_h_0()
@@ -490,101 +428,5 @@ impl Launcher {
                 Some(none) => d.child(none),
                 None => d.child(crate::scrollbar::Scrollbar::page("packs").wrap(list, &self.theme)),
             })
-            .children(pick_bar)
     }
-
-    /// The bar under the shelf while packs are ticked: enable, disable and remove, each one
-    /// change for all of them. Only what applies is offered.
-    fn pack_bar(
-        &self,
-        kind: Kind,
-        home: &Path,
-        (on, off): (usize, usize),
-        ticked: &super::selection::Selection,
-        order: &std::rc::Rc<Vec<String>>,
-        cx: &mut Context<Self>,
-    ) -> Option<AnyElement> {
-        if ticked.is_empty() {
-            return None;
-        }
-        let toggle = {
-            let order = order.clone();
-            bar::link(
-                "alt-pack-pick-all",
-                if ticked.all_of(order.as_slice()) {
-                    tr("Clear")
-                } else {
-                    tr("Select all")
-                },
-            )
-            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                this.mods_state.pack_selection.toggle_all(&order);
-                cx.notify();
-            }))
-        };
-        let mut actions: Vec<AnyElement> = Vec::new();
-        let mut push = |id: &'static str, label: String, op: PackOp| {
-            let home = home.to_owned();
-            actions.push(
-                bar::action(id, label, true, op == PackOp::Remove)
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        this.pack_bar_run(home.clone(), kind, op, cx);
-                        cx.notify();
-                    }))
-                    .into_any_element(),
-            );
-        };
-        // One shader pack is on at a time: turning several on has no meaning.
-        if off > 0 && (kind == Kind::Resource || ticked.len() == 1) {
-            push("alt-pack-pick-on", tr("Enable").into(), PackOp::Enable);
-        }
-        if on > 0 {
-            push("alt-pack-pick-off", tr("Disable").into(), PackOp::Disable);
-        }
-        let n = ticked.len().to_string();
-        push(
-            "alt-pack-pick-remove",
-            if ticked.removal_armed() {
-                trf("Confirm: remove {count}", &[("count", &n)])
-            } else {
-                trf("Remove {count}…", &[("count", &n)])
-            },
-            PackOp::Remove,
-        );
-        Some(bar::bar(ticked.len(), toggle, actions))
-    }
-
-    /// Does `op` to the ticked packs. Remove asks once first: the same press on the same ticks
-    /// confirms it.
-    fn pack_bar_run(&mut self, home: PathBuf, kind: Kind, op: PackOp, cx: &mut Context<Self>) {
-        if op == PackOp::Remove && !self.mods_state.pack_selection.confirm_removal() {
-            return;
-        }
-        let files: Vec<String> = self
-            .mods_state
-            .pack_selection
-            .keys()
-            .iter()
-            .cloned()
-            .collect();
-        if files.is_empty() {
-            return;
-        }
-        self.run_pack_op(home, kind, files, op, cx);
-        self.mods_state.pack_selection.clear();
-    }
-}
-
-/// Says `pack` is in the Trash, with an Undo that puts its file back.
-fn say_pack_trashed(pack: &packs::Pack, since: i64) {
-    let undo = crate::toast::Undo {
-        items: vec![sunrise_launcher::desktop_seams::restore::Trashed::at(
-            pack.path.clone(),
-            since,
-        )],
-        name: pack.title.clone(),
-        then: crate::toast::Then::Packs,
-    };
-    let said = trf("Moved {name} to the Trash", &[("name", &pack.title)]);
-    crate::toast::say_trashed(said, undo);
 }

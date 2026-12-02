@@ -5,8 +5,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-/// The launcher's appearance: dark, light, or the system's. Sunrise has a light look; the other
-/// themes stay dark in both. Files from before the choice existed are settled in `Settings::parse`.
+/// The launcher's appearance, as older launchers saved it: a theme is one look now, and a saved
+/// `light` opens on the Taiga theme (`Settings::parse`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Appearance {
@@ -15,74 +15,6 @@ pub enum Appearance {
     Light,
     /// Follow the system's light or dark.
     System,
-}
-
-impl Appearance {
-    pub const ALL: [Appearance; 3] = [Self::Dark, Self::Light, Self::System];
-
-    /// Its name in `settings.json` and on the command line.
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::Dark => "dark",
-            Self::Light => "light",
-            Self::System => "system",
-        }
-    }
-
-    pub fn parse(name: &str) -> Option<Self> {
-        let name = name.trim().to_ascii_lowercase();
-        Self::ALL.into_iter().find(|a| a.name() == name)
-    }
-}
-
-/// Where Home's profile header (mark, name, Play) stands in its banner, as the player picks it
-/// in Settings.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum HeaderAlign {
-    /// At the banner's left padding.
-    Left,
-    /// At the banner's right padding.
-    Right,
-    /// On the banner's own middle (the default), with the top bar's search over it.
-    #[default]
-    CenterPanel,
-    /// On the whole window's middle, the sidebar included.
-    CenterWindow,
-}
-
-impl HeaderAlign {
-    pub const ALL: [HeaderAlign; 4] = [
-        Self::Left,
-        Self::Right,
-        Self::CenterPanel,
-        Self::CenterWindow,
-    ];
-
-    /// Its name in `settings.json` and on the command line.
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::Left => "left",
-            Self::Right => "right",
-            Self::CenterPanel => "center-panel",
-            Self::CenterWindow => "center-window",
-        }
-    }
-
-    pub fn parse(name: &str) -> Option<Self> {
-        let name = name.trim().to_ascii_lowercase();
-        Self::ALL.into_iter().find(|a| a.name() == name)
-    }
-
-    /// What Settings calls it (a catalog key).
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Left => crate::i18n::tr_key("Left"),
-            Self::Right => crate::i18n::tr_key("Right"),
-            Self::CenterPanel => crate::i18n::tr_key("Centre of the page"),
-            Self::CenterWindow => crate::i18n::tr_key("Centre of the window"),
-        }
-    }
 }
 
 /// What the launcher's window does while the game runs, as the player picks it in Settings.
@@ -162,6 +94,11 @@ impl WhilePlaying {
 pub const DEFAULT_CORNER_RADIUS: u8 = 9;
 pub const MAX_CORNER_RADIUS: u8 = 30;
 
+/// Custom panel opacity, in whole percentages. Unset keeps the theme's existing opacity. The whole
+/// range is the player's: at 0% the panels are gone, and text over a bright backdrop may not read.
+pub const PANEL_OPACITY_MIN: u8 = 0;
+pub const PANEL_OPACITY_MAX: u8 = 100;
+
 /// Explicit permission to build one GitHub source mod. A rename within the same owner
 /// retains consent; a change of owner, repository ID or mod ID never does.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -188,8 +125,7 @@ pub struct Settings {
     /// How many of the newest release versions pruning keeps. Unset means [`version_storage::KEEP_NEWEST`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub keep_versions: Option<usize>,
-    /// No longer read: the launcher has no opening animation. Kept so a settings file that has it
-    /// still loads and saves unchanged.
+    /// Off by default, so the opening animation shows unless the player turns it off.
     #[serde(default)]
     pub skip_opening: bool,
     /// Whether the corner cat shows (`cat`). Unset means yes; only a player who switched it off
@@ -209,14 +145,10 @@ pub struct Settings {
     /// Unset means none: the environment's `HTTPS_PROXY` and `HTTP_PROXY` apply instead.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proxy: Option<String>,
-    /// Dark, light or the system's (Settings › Appearance). Dark for every file saved before
-    /// the choice existed.
+    /// Only read to move an old light appearance to the Taiga theme (`parse`): always dark now,
+    /// a theme being one look.
     #[serde(default)]
     pub appearance: Appearance,
-    /// Which settling the file has had (`look_settings::LOOK_VERSION`). Absent in files written
-    /// before the appearance choice, which settle to dark and move a saved light to Taiga.
-    #[serde(default)]
-    pub look_version: u8,
     /// The player has answered the data switches in Settings, where the "I'm playing" ping's
     /// text (`telemetry::PING`) stands beside them.
     #[serde(default)]
@@ -240,11 +172,22 @@ pub struct Settings {
     /// settings, parsing uses the theme's own accent.
     #[serde(default)]
     pub accent: crate::themes::Accent,
+    /// How much white the glass look's plates take, in percent (the mockup's Glass, 0 to 16).
+    /// Unset is the mockup's 6.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub glass: Option<f32>,
+    /// How much the glass look's plates blur the scene behind them, in px (0 to 48). Unset is
+    /// the mockup's 24.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blur: Option<f32>,
+    /// Explicit glass panel opacity; unset preserves the theme's existing material.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub panel_opacity: Option<u8>,
     /// The launcher theme (`themes::theme`): its sky behind the light appearance. Unset is Dawn;
     /// the indigo one is `themes::TWILIGHT`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub theme: Option<String>,
-    /// Keep the scenery and the cat still and cut decorative motion. Unset is off. On disk this is
+    /// Keep launcher effects still and use opaque glass. Unset is off. On disk this is
     /// still `performance`, the setting saved by earlier launchers.
     #[serde(
         rename = "performance",
@@ -286,23 +229,26 @@ pub struct Settings {
     /// picture). Unset is on; off leaves the plain page (read it with [`Settings::scenery`]).
     #[serde(default, rename = "scenery", skip_serializing_if = "Option::is_none")]
     pub scenery_on: Option<bool>,
-    /// The sidebar shows its labels (Ctrl+B folds it to icons). Starts open, as the design
-    /// draws it; a saved choice is kept.
-    #[serde(default = "open_sidebar")]
-    pub sidebar_expanded: bool,
-    /// Where Home's profile header stands in its banner.
+    /// Show names alongside game profiles in the sidebar. Starts collapsed.
     #[serde(default)]
-    pub header_align: HeaderAlign,
-    /// The tab Home shows under the banner, by name; kept across profiles and restarts. Unset
-    /// is Worlds.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub home_tab: Option<String>,
+    pub sidebar_expanded: bool,
     /// The player has answered the one-time Horizon data import offer ("Import" or "Not now").
     #[serde(default)]
     pub horizon_import_prompted: bool,
 }
 
 impl Settings {
+    /// The saved panel opacity override. `None` keeps the theme's default paint.
+    pub fn panel_opacity(&self) -> Option<u8> {
+        self.panel_opacity
+    }
+
+    /// Choose a custom panel opacity, from 0 to 100%, or reset to the theme's default.
+    pub fn set_panel_opacity(&mut self, opacity: Option<u8>) {
+        self.panel_opacity =
+            opacity.map(|percent| percent.clamp(PANEL_OPACITY_MIN, PANEL_OPACITY_MAX));
+    }
+
     /// A button's corner radius in px, as the player set it.
     pub fn corner_radius(&self) -> u8 {
         self.corner_radius_px
@@ -430,14 +376,17 @@ impl Settings {
             }) {
                 fields.remove("accent");
             }
+            // A glass or blur that isn't a number is the default, not a reason to lose the rest.
+            for key in ["glass", "blur"] {
+                if fields.get(key).is_some_and(|v| !v.is_number()) {
+                    fields.remove(key);
+                }
+            }
             // A boolean flag that isn't yes or no falls back to false, not a reason to lose the rest.
             for key in ["sidebar_expanded", "horizon_import_prompted"] {
                 if fields.get(key).is_some_and(|v| !v.is_boolean()) {
                     fields.remove(key);
                 }
-            }
-            if fields.get("home_tab").is_some_and(|v| !v.is_string()) {
-                fields.remove("home_tab");
             }
             // A bad dismissal should only restore the full update control.
             if fields
@@ -483,6 +432,23 @@ impl Settings {
     pub fn auto_prune(&self) -> bool {
         self.prune_old_versions.unwrap_or(true)
     }
+    /// The plates' white as a fraction (0 to 0.16): [`glass`](Self::glass) in percent.
+    pub fn glass_tint(&self) -> f32 {
+        self.glass
+            .filter(|v| v.is_finite())
+            .map_or(sunrise_launcher_theme::glass::TINT, |v| {
+                v.clamp(0., 16.) / 100.
+            })
+    }
+    /// The plates' effective blur in px (0 to 48), never applied under Reduced graphics.
+    pub fn glass_blur(&self) -> f32 {
+        if self.reduced_graphics() {
+            return 0.;
+        }
+        self.blur
+            .filter(|v| v.is_finite())
+            .map_or(sunrise_launcher_theme::glass::BLUR, |v| v.clamp(0., 48.))
+    }
     /// Whether the launcher reduces graphics effects.
     pub fn reduced_graphics(&self) -> bool {
         self.reduced_graphics.unwrap_or(false)
@@ -508,9 +474,4 @@ pub(super) fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     #[cfg(unix)]
     file.set_permissions(std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
     file.write_all(bytes)
-}
-
-/// A settings file without a sidebar choice opens the sidebar.
-fn open_sidebar() -> bool {
-    true
 }

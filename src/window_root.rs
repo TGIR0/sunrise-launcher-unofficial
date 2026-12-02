@@ -4,8 +4,6 @@ use gpui::{div, prelude::*, Context, Entity, IntoElement, Render, Window};
 
 pub struct Shell {
     launcher: Entity<Launcher>,
-    /// The toasts, a view of their own over the launcher (`toast::Layer`).
-    toasts: Entity<crate::toast::Layer>,
 }
 
 impl Shell {
@@ -19,10 +17,7 @@ impl Shell {
         startup_checks: bool,
     ) -> Self {
         let launcher = cx.new(|cx| Launcher::new_with_startup_checks(window, cx, startup_checks));
-        let toasts = cx.new(|_| crate::toast::Layer);
-        let layer = toasts.downgrade();
-        launcher.update(cx, |launcher, _| launcher.toast_layer = Some(layer));
-        Self { launcher, toasts }
+        Self { launcher }
     }
 
     #[cfg(test)]
@@ -30,8 +25,8 @@ impl Shell {
         Self::with_startup_checks(window, cx, false)
     }
 
-    /// The launcher it draws: for the window's close request, and for tests that drive the
-    /// window as it opens.
+    /// The launcher it draws, for tests that drive the window as it opens.
+    #[cfg(test)]
     pub(crate) fn launcher(&self) -> Entity<Launcher> {
         self.launcher.clone()
     }
@@ -47,14 +42,6 @@ impl Render for Shell {
                 self.launcher
                     .clone()
                     .cached(gpui::StyleRefinement::default().size_full()),
-            )
-            // Over it, the toasts: their frames draw only themselves.
-            .child(
-                div().absolute().top_0().left_0().size_full().child(
-                    self.toasts
-                        .clone()
-                        .cached(gpui::StyleRefinement::default().size_full()),
-                ),
             )
     }
 }

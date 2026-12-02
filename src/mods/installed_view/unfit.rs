@@ -12,7 +12,7 @@ impl Launcher {
         busy: bool,
         cx: &mut Context<Self>,
     ) -> Div {
-        use crate::widgets::button::secondary;
+        use crate::frame::button;
         let open = self.mods_state.unfit_open.as_deref() == Some(r.id.as_str());
         let id = r.id.clone();
         let help = status(
@@ -29,7 +29,7 @@ impl Launcher {
         .when(open, |d| d.bg(c(palette().hover)))
         .hover(|s| s.bg(c(palette().hover)))
         .cursor_pointer()
-        .tooltip(crate::widgets::tooltip::tip(trf(
+        .tooltip(crate::glass_ui::tip(trf(
             "{mod} needs an update for {build}. It comes back when its author releases one.",
             &[("mod", &r.title), ("build", &unfit.on)],
         )))
@@ -70,7 +70,7 @@ impl Launcher {
                             .text_size(px(tokens::SMALL))
                             .text_color(c(palette().muted))
                             .cursor_pointer()
-                            .child(crate::widgets::motion_bits::disclosure(
+                            .child(crate::glass_ui::disclosure_chevron(
                                 "installed-unfit-details",
                                 details,
                                 12.,
@@ -102,8 +102,10 @@ impl Launcher {
             let action = match (busy, &r.update, &unfit.made_for) {
                 (true, _, _) => None,
                 (false, Some(_), _) => {
-                    let b = secondary("alt-unfit-update",
-                        trf("Update {mod}", &[("mod", &r.title)]));
+                    let b = button(
+                        "alt-unfit-update",
+                        trf("Update {mod}", &[("mod", &r.title)]),
+                    );
                     if nightly::installed_source(r).is_some() && !self.nightly_catalogue_current() {
                         Some(dim(b).on_click(|_, _, cx| cx.stop_propagation()))
                     } else {
@@ -121,8 +123,10 @@ impl Launcher {
                     }
                 }
                 (false, None, Some((tag, made))) if self.installed.contains(tag) => {
-                    let b = secondary("alt-unfit-stay",
-                        trf("Stay on {build}", &[("build", made)]));
+                    let b = button(
+                        "alt-unfit-stay",
+                        trf("Stay on {build}", &[("build", made)]),
+                    );
                     let tag = tag.clone();
                     Some(b.on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                         this.mods_state.unfit_open = None;
@@ -134,7 +138,7 @@ impl Launcher {
                 _ => {
                     let id = r.id.clone();
                     let origin = nightly::installed_source(r).cloned();
-                    Some(secondary("alt-unfit-check", tr("Check for update")).on_click(
+                    Some(button("alt-unfit-check", tr("Check for update")).on_click(
                         cx.listener(move |this, _: &ClickEvent, _, cx| {
                             if let Some(origin) = &origin {
                                 this.check_source_updates(Some(origin));

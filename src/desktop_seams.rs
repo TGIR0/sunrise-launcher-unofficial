@@ -11,8 +11,6 @@
 //! shortcuts go).
 use std::path::{Path, PathBuf};
 
-pub mod restore;
-
 pub const TRASH_ENV: &str = "SUNRISE_LAUNCHER_TRASH";
 pub const CLIPBOARD_ENV: &str = "SUNRISE_LAUNCHER_CLIPBOARD";
 

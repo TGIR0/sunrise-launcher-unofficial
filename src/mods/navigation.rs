@@ -14,9 +14,9 @@ impl Launcher {
                 .open
                 .as_ref()
                 .map_or(Page::Discover, |o| o.from),
-            page => page.details_origin(),
+            Page::Installed => Page::Installed,
+            _ => Page::Discover,
         };
-        self.ui.enter_details();
         self.ui.page = Page::Project;
         self.mods_load_v2_page(id, from);
     }
@@ -51,9 +51,6 @@ impl Launcher {
         self.mods_show_v2_project(id);
     }
 
-    /// An installed mod's page, opened from Home: a registry mod's page with its installed
-    /// controls, or the installed row's own page for a local or from-source mod. Back returns
-    /// to the page it was opened from.
     pub(super) fn mods_show_installed_project(&mut self, row: &Row) {
         // A signed registry mod has the same page as in Discover, with its installed controls.
         if let Some(entry) = row.entry.as_ref().filter(|_| row.v2_installed()) {
@@ -72,10 +69,8 @@ impl Launcher {
                 InstalledProject::Registry,
             ),
         };
-        let from = self.ui.page.details_origin();
-        self.ui.enter_details();
         self.ui.page = Page::Project;
-        self.mods_load_page(id, from, Some(installed));
+        self.mods_load_page(id, Page::Installed, Some(installed));
     }
 
     /// Clear removed mods from the current profile's selection, force an immediate snapshot
@@ -99,53 +94,14 @@ impl Launcher {
             ids.contains(&open.id) || open.removing.iter().any(|id| ids.contains(id))
         });
         if let Some(open) = self.mods_state.open.take_if(|_| gone) {
-            self.leave_details_to(open.from);
+            self.ui.page = open.from;
         }
-    }
-
-    /// Leaves a details page for `to`, the page it was opened from, and forgets that visit.
-    pub(crate) fn leave_details_to(&mut self, to: Page) {
-        self.ui.back.leave_to(to);
-        self.ui.page = to;
-    }
-
-    /// Back from a mod's or pack's page: where it was opened from (Home, with the tab it was
-    /// on), or the mod page it was reached from. False when no details page is open.
-    pub(crate) fn details_go_back(&mut self) -> bool {
-        match self.ui.page {
-            Page::PackProject => self.leave_details_to(Page::PackFind),
-            Page::Project => {
-                let Some(open) = self.mods_state.open.as_ref() else {
-                    return false;
-                };
-                let from = open.from;
-                match open.parent.clone() {
-                    Some(Parent::Collection(collection)) => {
-                        self.mods_show_v2_collection(collection, from)
-                    }
-                    Some(Parent::Project { id, parent, .. }) => {
-                        self.mods_return_to_project(id, from, parent.as_deref().cloned())
-                    }
-                    None => self.leave_details_to(from),
-                }
-            }
-            _ => return false,
-        }
-        true
     }
 
     pub(crate) fn show_resource_pack_discover(&mut self) {
-        self.show_pack_discover(Shelf::Resource);
-    }
-
-    pub(crate) fn show_shader_pack_discover(&mut self) {
-        self.show_pack_discover(Shelf::Shader);
-    }
-
-    fn show_pack_discover(&mut self, shelf: Shelf) {
         self.leave_section(true);
         // Enter Discover with the requested kind, not the shelf we last left open.
-        self.mods_state.shelf = shelf;
+        self.mods_state.shelf = Shelf::Resource;
         // Force one fresh search for the cleared query even when Resource was already selected.
         self.mods_state.packs.status = pack_discover::Status::Idle;
         self.choose_view(Page::PackFind);
@@ -156,8 +112,10 @@ impl Launcher {
     /// waiting for input. True when the page has something new to read; an unchanged folder asks
     /// for no frame.
     pub(crate) fn mods_check_due(&mut self, now: std::time::Instant) -> bool {
-        if !matches!(self.ui.page, Page::Discover | Page::Project)
-            || !self.mods_state.fingerprints.due(now)
+        if !matches!(
+            self.ui.page,
+            Page::Installed | Page::Discover | Page::Project
+        ) || !self.mods_state.fingerprints.due(now)
         {
             return false;
         }
@@ -169,9 +127,12 @@ impl Launcher {
             .is_some_and(|snapshot| snapshot.home == home && snapshot.key != key)
     }
 
-    /// The play bar's quiet line about them: Home's Mods tab, where each says why.
+    /// The play bar's quiet line about them: Mods › Installed, where each says why.
     pub(crate) fn show_installed_mods(&mut self) {
-        self.show_home_tab(crate::home::tabs::Collection::Mods);
+        self.mods_state.drawn = None;
+        self.leave_section(false);
+        self.mods_refresh();
+        self.choose_view(Page::Installed);
     }
 
     /// Mods › Discover itself, whatever Mods last showed.
@@ -180,10 +141,22 @@ impl Launcher {
         self.choose_view(Page::Discover);
     }
 
-    /// The sidebar's Discover: Mods › Discover.
+    /// The Mods tab: where the player last was this session, else Installed.
     pub(crate) fn open_mods(&mut self) {
         self.leave_section(false);
-        self.ui.page = Page::Discover;
+        self.ui.page = self.mods_state.last_mods.unwrap_or_else(|| {
+            self.mods_refresh();
+            Page::Installed
+        });
+    }
+
+    /// The Packs tab: where the player last was this session, else Installed.
+    pub(crate) fn open_packs(&mut self) {
+        self.leave_section(true);
+        self.ui.page = self.mods_state.last_packs.unwrap_or_else(|| {
+            self.load_packs_list(self.mods_home());
+            Page::Packs
+        });
     }
 
     /// Mods and Packs share their search fields: going from one to the other starts them empty.
@@ -192,7 +165,10 @@ impl Launcher {
             self.ui.page,
             Page::Packs | Page::PackFind | Page::PackProject
         );
-        let in_mods = matches!(self.ui.page, Page::Discover | Page::Project);
+        let in_mods = matches!(
+            self.ui.page,
+            Page::Discover | Page::Installed | Page::Project
+        );
         if (to_packs && in_packs) || (!to_packs && in_mods) {
             return;
         }
@@ -205,14 +181,19 @@ impl Launcher {
         m.data = Default::default();
     }
 
-    /// A Discover or Packs page, chosen on the header's switch.
+    /// Discover or Installed, chosen on the header's switch: remembered for the session.
     pub(super) fn choose_view(&mut self, page: Page) {
         let m = &mut self.mods_state;
         m.nightly.open = None;
         m.nightly.collection = None;
+        match page {
+            Page::Discover | Page::Installed => m.last_mods = Some(page),
+            _ => m.last_packs = Some(page),
+        }
         m.selection.clear();
         m.anchor = None;
         m.menu = None;
+        m.reveal = None;
         self.game_packs.confirm_remove = None;
         // Packs keeps the kind across the switch.
         match page {
@@ -242,7 +223,7 @@ impl Launcher {
         from: Page,
         installed: Option<InstalledProject>,
     ) {
-        crate::widgets::scrolls::scrolls("project").set_offset(gpui::point(px(0.), px(0.)));
+        crate::frame::scrolls("project").set_offset(gpui::point(px(0.), px(0.)));
         let scope = self.mods_page_scope();
         self.mods_state.page_request += 1;
         let request = self.mods_state.page_request;
@@ -261,7 +242,7 @@ impl Launcher {
     }
 
     pub(super) fn mods_load_v2_page(&mut self, id: String, from: Page) {
-        crate::widgets::scrolls::scrolls("project").set_offset(gpui::point(px(0.), px(0.)));
+        crate::frame::scrolls("project").set_offset(gpui::point(px(0.), px(0.)));
         let scope = self.mods_page_scope();
         let exact_build = self.selected_exact_build();
         self.mods_state.page_request += 1;

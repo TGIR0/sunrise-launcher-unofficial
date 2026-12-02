@@ -43,32 +43,6 @@ pub fn clear_log() -> Result<(), String> {
     fs::write(log_path(), "").map_err(|e| format!("{}: {e}", log_path().display()))
 }
 
-/// The build before the last one's log: [`rotate_log`] moves the last build's here before a new
-/// one starts, so a failure can be compared with the attempt before it. (The launcher's own: the
-/// game's builder keeps one log.)
-pub fn previous_log_path() -> PathBuf {
-    root().join("build.log.1")
-}
-
-/// Keeps the last build's log as [`previous_log_path`] before [`clear_log`] starts a new one.
-pub(crate) fn rotate_log() -> Result<(), String> {
-    fs::create_dir_all(root()).map_err(|e| e.to_string())?;
-    rotate_in(&root())
-}
-
-/// Moves `dir`'s `build.log` over `build.log.1` when it holds anything; an empty log (a build that
-/// stopped before writing) leaves the previous one as it is.
-fn rotate_in(dir: &std::path::Path) -> Result<(), String> {
-    let log = dir.join("build.log");
-    match fs::metadata(&log) {
-        Ok(meta) if meta.len() > 0 => {
-            let previous = dir.join("build.log.1");
-            fs::rename(&log, &previous).map_err(|e| format!("{}: {e}", previous.display()))
-        }
-        _ => Ok(()),
-    }
-}
-
 /// Appends `message` (with a newline) to the build log, so a failure before any command is recorded.
 pub fn append_log(message: &str) -> Result<(), String> {
     fs::create_dir_all(root()).map_err(|e| format!("{}: {e}", root().display()))?;
@@ -208,30 +182,5 @@ impl Refusal {
                 "The problem is in the mod, not in your game. Switch it off to play, or send the log to its author."
             )
         )
-    }
-}
-
-#[cfg(test)]
-mod rotation_tests {
-    use super::rotate_in;
-    use std::fs;
-
-    /// A new build keeps the last one's log as build.log.1; an empty log never replaces it.
-    #[test]
-    fn a_new_build_keeps_the_last_log_as_the_previous_one() {
-        let dir = tempfile::tempdir().unwrap();
-        let (log, previous) = (dir.path().join("build.log"), dir.path().join("build.log.1"));
-        rotate_in(dir.path()).unwrap();
-        assert!(!previous.exists());
-        fs::write(&log, "first build\n").unwrap();
-        rotate_in(dir.path()).unwrap();
-        assert_eq!(fs::read_to_string(&previous).unwrap(), "first build\n");
-        assert!(!log.exists());
-        fs::write(&log, "").unwrap();
-        rotate_in(dir.path()).unwrap();
-        assert_eq!(fs::read_to_string(&previous).unwrap(), "first build\n");
-        fs::write(&log, "second build\n").unwrap();
-        rotate_in(dir.path()).unwrap();
-        assert_eq!(fs::read_to_string(&previous).unwrap(), "second build\n");
     }
 }

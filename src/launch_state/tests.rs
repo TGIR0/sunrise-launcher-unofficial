@@ -76,7 +76,7 @@ fn play_says_each_state_in_the_order_they_win() {
     }
     assert_eq!(Main::Play.label(), "Play");
     // Signed out, Play is still "Play": Home has no second "Sign in with Microsoft".
-    assert_eq!(Main::SignIn.label(), "Sign in to play");
+    assert_eq!(Main::SignIn.label(), "Play");
     assert_eq!(
         Main::Installing(backend::InstallPhase::Downloading(0.42)).label(),
         "Downloading the build 42%"
@@ -185,55 +185,7 @@ fn a_stopped_managed_build_opens_its_result_from_home_and_the_strip() {
 }
 
 #[test]
-fn a_chosen_build_that_isnt_the_one_played_turns_play_into_its_install_action() {
-    let download = Facts {
-        switch_build: Some(true),
-        ..idle()
-    }
-    .view();
-    assert_eq!(download.main, Main::InstallBuild);
-    assert_eq!(download.main.label(), "Install build");
-    assert!(download.enabled);
-    let on_disk = Facts {
-        switch_build: Some(false),
-        ..idle()
-    }
-    .view();
-    assert_eq!(on_disk.main, Main::SwitchBuild);
-    assert_eq!(on_disk.main.label(), "Switch build");
-    // Preparing the build may download Minecraft for its owner, so with no ready account (none,
-    // or its sign-in expired) the button signs in first, for an install and a switch alike.
-    for download in [true, false] {
-        let signed_out = Facts {
-            signed_in: false,
-            switch_build: Some(download),
-            ..idle()
-        }
-        .view();
-        assert_eq!(signed_out.main, Main::SignIn);
-        assert!(!signed_out.main.under_way());
-    }
-    // A running game, or work under way, still wins and disables it.
-    let running = Facts {
-        running: true,
-        switch_build: Some(true),
-        ..idle()
-    }
-    .view();
-    assert_eq!(running.main, Main::Stop);
-    let busy = Facts {
-        mutating: true,
-        switch_build: Some(true),
-        ..idle()
-    }
-    .view();
-    assert!(!busy.enabled);
-    // No chosen build left to install: Play is back.
-    assert_eq!(idle().view().main, Main::Play);
-}
-
-#[test]
-fn signed_out_play_says_sign_in_and_signs_in_first() {
+fn signed_out_play_signs_in_first_and_only_its_tooltip_says_so() {
     let out = Facts {
         signed_in: false,
         ..idle()
@@ -241,8 +193,7 @@ fn signed_out_play_says_sign_in_and_signs_in_first() {
     .view();
     assert_eq!(out.main, Main::SignIn);
     assert!(out.enabled, "pressing it signs in, then plays");
-    assert_eq!(out.main.label(), "Sign in to play");
-    assert_eq!(out.main.tooltip(), None, "the label says it, not a tooltip");
+    assert_eq!(out.main.tooltip().as_deref(), Some("Sign in to play"));
     // Signed in: the normal Play, no tooltip.
     let signed_in = idle().view();
     assert_eq!(signed_in.main, Main::Play);
@@ -939,100 +890,6 @@ fn play_build_account_error_shows_the_account_refusal_instead_of_publish_fallbac
         assert_eq!(stop.summary, expected);
         assert!(stop.error.is_empty());
         assert_eq!(stop.action, None);
-    }
-}
-
-#[test]
-fn work_that_can_stop_gets_a_stop_in_the_strip_and_on_play() {
-    let downloading = Facts {
-        step: Some(backend::PlayStep::Download),
-        starting: true,
-        start_stoppable: true,
-        ..idle()
-    }
-    .view();
-    assert_eq!(downloading.halt, Some(Halt::Start));
-    assert_eq!(
-        downloading.strip(),
-        Some(("Downloading the game…".into(), StripAct::Stop(Halt::Start)))
-    );
-    assert_eq!(StripAct::Stop(Halt::Start).label(), "Stop");
-    assert!(!downloading.stopping);
-
-    let winding_down = Facts {
-        stopping: true,
-        ..Facts {
-            installing: Some(backend::InstallPhase::Downloading(0.3)),
-            install_stoppable: true,
-            ..idle()
-        }
-    }
-    .view();
-    assert_eq!(winding_down.halt, Some(Halt::Install));
-    assert!(winding_down.stopping);
-
-    let preparing = Facts {
-        preparing: true,
-        prepare_stoppable: true,
-        ..idle()
-    }
-    .view();
-    assert_eq!(
-        preparing.strip(),
-        Some(("Preparing…".into(), StripAct::Stop(Halt::Prepare)))
-    );
-}
-
-#[test]
-fn work_without_a_stop_has_none_and_a_stop_alone_changes_nothing() {
-    // A pack's legacy start holds no stop: the strip keeps pointing Home.
-    let legacy = Facts {
-        starting: true,
-        ..idle()
-    }
-    .view();
-    assert_eq!(legacy.halt, None);
-    assert_eq!(legacy.strip().map(|(_, act)| act), Some(StripAct::Home));
-    // A stop with no work under way is nothing to show.
-    let idle_with_stop = Facts {
-        install_stoppable: true,
-        prepare_stoppable: true,
-        start_stoppable: true,
-        stopping: true,
-        ..idle()
-    }
-    .view();
-    assert_eq!(idle_with_stop.halt, None);
-    assert!(!idle_with_stop.stopping);
-    assert_eq!(idle_with_stop.strip(), None);
-}
-
-#[test]
-fn a_press_right_after_play_is_ignored_but_a_later_one_is_not() {
-    let start = std::time::Instant::now();
-    assert!(!debounced(None, start));
-    assert!(debounced(Some(start), start));
-    assert!(debounced(
-        Some(start),
-        start + PLAY_DEBOUNCE - std::time::Duration::from_millis(1)
-    ));
-    assert!(!debounced(Some(start), start + PLAY_DEBOUNCE));
-    // A clock that reads earlier than the press doesn't underflow.
-    assert!(debounced(Some(start + PLAY_DEBOUNCE), start));
-}
-
-#[test]
-fn only_a_running_game_asks_before_it_is_stopped() {
-    assert!(stop_asks(Main::Stop));
-    for starting in [
-        Main::Starting,
-        Main::Step(backend::PlayStep::Assets),
-        Main::Installing(backend::InstallPhase::Downloading(0.5)),
-        Main::Preparing,
-        Main::Building,
-        Main::Play,
-    ] {
-        assert!(!stop_asks(starting), "{starting:?}");
     }
 }
 

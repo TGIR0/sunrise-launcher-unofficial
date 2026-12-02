@@ -183,7 +183,6 @@ impl Launcher {
                 } else {
                     self.refresh_open_storage_builds();
                 }
-                self.resume_after_release_list();
             }
             Msg::Links(links) => self.links = links,
             // The page reads is_prepared when drawn; `changed` redraws it.
@@ -243,13 +242,11 @@ impl Launcher {
                 if let (Ok(()), Some(started)) = (&result, self.install_started.take()) {
                     self.perf.record_since("launcher.install_ms", started);
                 }
-                // Only this build's own install ends its Play's wait; a failed one drops it.
-                let resume = crate::launch_state::waiting::take_waiting_for(
-                    &mut self.ui.after_install,
-                    &tag,
-                )
-                .filter(|_| result.is_ok())
-                .map(|intent| (intent, tag.clone()));
+                let resume = self
+                    .ui
+                    .after_install
+                    .take()
+                    .filter(|(_, wanted)| result.is_ok() && *wanted == tag);
                 match result {
                     Ok(()) if repair || receipt_only => {}
                     Ok(()) => {
@@ -368,13 +365,6 @@ impl Launcher {
         stop: Option<native_mods::Cancellation>,
     ) {
         sunrise_launcher::mojang::CANCEL.store(false, Ordering::Relaxed);
-        // A preparation nothing else owns gets a stop of its own, for the strip and Play. A
-        // build switch passes its own, which its Cancel pulls.
-        let stop = stop.or_else(|| {
-            let own = native_mods::Cancellation::default();
-            self.prepare_stop = Some(own.clone());
-            Some(own)
-        });
         self.prepare_log.clear();
         self.prepare_error = None;
         self.prepare_detail = None;
@@ -480,20 +470,6 @@ impl Launcher {
         let release = target
             .as_deref()
             .and_then(|tag| self.release_to_install(tag));
-        // The list of builds is still on its way and nothing is on disk to play: wait for it,
-        // and go on by itself when it arrives (`resume_after_release_list`).
-        if release.is_none() && self.waits_for_release_list(target.as_deref()) {
-            self.ui.after_list = Some(intent);
-            return;
-        }
-        // The list is here and holds nothing for this profile: the banner offers the chooser.
-        if release.is_none()
-            && matches!(self.releases, Load::Ready(_))
-            && !crate::launch_state::waiting::on_disk(target.as_deref())
-        {
-            self.ui.no_build_match = true;
-            return;
-        }
         let absent = match &self.releases {
             Load::Loading => {
                 tr("Checking available builds. Press Play when the list is ready.").into()
@@ -739,7 +715,6 @@ impl Launcher {
     pub(crate) fn account_locked(&self) -> bool {
         self.launch_busy()
             || self.ui.after_install.is_some()
-            || self.ui.after_list.is_some()
             || self.play_when_prepared.is_some()
             || self.play_after_build.is_some()
     }
@@ -783,11 +758,13 @@ impl Launcher {
     }
 
     pub(crate) fn cancel_sign_in(&mut self) {
+        self.ui.after_sign_in = None;
         if let Some(old) = self.sign_in.take() {
             old.cancel();
         }
         self.sign_in_state = None;
         self.sign_in_screen.target = None;
+        self.sign_in_copies.clear();
     }
 
     pub(crate) fn choose_folder(&mut self, cx: &mut Context<Self>) {
@@ -820,8 +797,6 @@ pub(crate) struct SignInScreen {
     pub(crate) target: Option<account::Account>,
     /// Whether the sign-in screen is open.
     pub(crate) open: bool,
-    /// It opened for an install (a mod, a pack, a build) rather than for Play: its title says so.
-    pub(crate) install: bool,
 }
 
 impl SignInScreen {
@@ -982,7 +957,6 @@ mod tests {
                     cape: None,
                 }),
                 open: false,
-                install: false,
             },
             ..FakeSignIn::default()
         };

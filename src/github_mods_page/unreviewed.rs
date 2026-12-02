@@ -1,9 +1,6 @@
 //! The unreviewed-code warning, for an added source and for a build's native mods nobody reviewed.
 
 use super::*;
-use crate::widgets::button::{primary, secondary};
-use crate::widgets::feedback::{banner, Tone};
-use crate::widgets::focus::c;
 
 impl Launcher {
     pub(super) fn unreviewed_warning_sheet(
@@ -21,15 +18,11 @@ impl Launcher {
         };
         let badge = pending.badge();
         let multiple = pending.count() > 1;
-        let tone = if pending.unsigned_local_file() {
-            Tone::Danger
+        let warn = Hsla::from(rgb(if pending.unsigned_local_file() {
+            palette().danger
         } else {
-            Tone::Warning
-        };
-        let warn = c(match tone {
-            Tone::Danger => palette().danger,
-            _ => palette().warning,
-        });
+            palette().warning
+        }));
         let text = UnreviewedText {
             multiple,
             provenance: pending.provenance(),
@@ -51,7 +44,7 @@ impl Launcher {
         };
         let body = unreviewed_warning(
             text,
-            (tone, warn),
+            warn,
             ["add-source-confirm", "add-source-cancel"],
             &cancel_focus,
             Self::handle_warning_action,
@@ -82,6 +75,7 @@ impl Launcher {
         let text = UnreviewedText {
             multiple,
             provenance: WarningProvenance {
+                icon: "warning",
                 headline: if multiple {
                     tr("Local files, not reviewed")
                 } else {
@@ -102,10 +96,10 @@ impl Launcher {
             }
             .into(),
         };
-        let warn = c(palette().danger);
+        let warn = Hsla::from(rgb(palette().danger));
         let body = unreviewed_warning(
             text,
-            (Tone::Danger, warn),
+            warn,
             ["unreviewed-build-confirm", "unreviewed-build-cancel"],
             &cancel_focus,
             Self::answer_unreviewed_build,
@@ -181,12 +175,11 @@ struct UnreviewedText {
     confirm_label: String,
 }
 
-/// The unreviewed-code warning: its heading, the provenance as a warning banner, what can go
-/// wrong, and the two buttons. Cancel has the keyboard and is the default; confirming takes the
-/// explicit button. `answer` gets the player's choice.
+/// The unreviewed-code warning: Cancel has the keyboard and is the default, and confirming
+/// takes the explicit button. `answer` gets the player's choice.
 fn unreviewed_warning(
     text: UnreviewedText,
-    (tone, warn): (Tone, Hsla),
+    warn: Hsla,
     [confirm_id, cancel_id]: [&'static str; 2],
     cancel_focus: &FocusHandle,
     answer: fn(&mut Launcher, WarningAction),
@@ -209,112 +202,82 @@ fn unreviewed_warning(
     } else {
         tr("Nobody has checked this mod for safety.")
     };
-    let header = warning_heading(warn, heading);
-    let content = div()
+    let header = div()
         .flex()
-        .flex_col()
-        .gap(px(16.))
-        .p(px(24.))
-        .child(banner(
-            tone,
-            prov.headline,
-            Some(SharedString::from(prov.detail)),
-        ))
-        .child(warning_safety(safety_lead, safety_body))
-        .child(
-            div()
-                .text_size(px(tokens::LABEL))
-                .text_color(c(palette().muted))
-                .child(trust_line),
-        )
-        .child(warning_actions(
-            confirm_id,
-            cancel_id,
-            confirm_label,
-            cancel_focus,
-            answer,
-            cx,
-        ));
-    div()
-        .flex()
-        .flex_col()
-        .overflow_hidden()
-        .child(header)
-        .child(content)
-        .on_key_down(cx.listener(move |this, e: &KeyDownEvent, _, cx| {
-            if e.keystroke.key == "enter" {
-                answer(this, WarningAction::DEFAULT);
-                cx.stop_propagation();
-                cx.notify();
-            }
-        }))
-}
-
-/// What the player is taking on: the lead line in text, the danger in muted words beneath it.
-fn warning_safety(lead: &'static str, body: String) -> Div {
-    div()
-        .flex()
-        .flex_col()
-        .gap(px(4.))
-        .child(
-            div()
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(c(palette().text))
-                .child(lead),
-        )
-        .child(
-            div()
-                .text_size(px(tokens::LABEL))
-                .text_color(c(palette().muted))
-                .child(body),
-        )
-}
-
-/// The warning's heading: a strip tinted with the warning colour, its caption in that colour,
-/// then the title below it.
-fn warning_heading(warn: Hsla, heading: &'static str) -> Div {
-    div()
-        .flex()
-        .flex_col()
-        .gap(px(4.))
+        .items_center()
+        .gap(px(14.))
         .px(px(24.))
-        .pt(px(20.))
-        .pb(px(16.))
-        .bg(crate::widgets::focus::mix(
-            c(palette().card_color),
-            warn,
-            0.15,
-        ))
+        .py(px(18.))
+        .bg(warn.opacity(0.22))
         .border_b_1()
-        .border_color(warn.opacity(0.5))
+        .border_color(warn.opacity(0.45))
         .child(
             div()
-                .text_size(px(tokens::CAPTION))
-                .font_weight(FontWeight::BOLD)
-                .text_color(warn)
-                .child(tr("UNREVIEWED CODE WARNING")),
+                .size(px(44.))
+                .flex_none()
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(crate::tokens::r(tokens::R_CARD))
+                .bg(warn.opacity(0.2))
+                .border_1()
+                .border_color(warn.opacity(0.55))
+                .child(blocks::icon("warning", 22., warn)),
         )
         .child(
             div()
-                .text_size(px(tokens::TITLE))
-                .font_weight(FontWeight::BOLD)
-                .text_color(c(palette().text))
-                .child(heading),
-        )
-}
+                .flex()
+                .flex_col()
+                .gap(px(2.))
+                .min_w_0()
+                .child(
+                    div()
+                        .text_size(px(tokens::CAPTION))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(warn)
+                        .child(tr("UNREVIEWED CODE WARNING")),
+                )
+                .child(
+                    div()
+                        .text_size(px(tokens::TITLE))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(rgb(palette().text))
+                        .child(heading),
+                ),
+        );
 
-/// The warning's two buttons, end to end: the default Cancel (primary, and it takes the keyboard
-/// focus) and the confirm as an outlined button, so the choice that adds the risk is not the one
-/// the eye lands on.
-fn warning_actions(
-    confirm_id: &'static str,
-    cancel_id: &'static str,
-    confirm_label: String,
-    cancel_focus: &FocusHandle,
-    answer: fn(&mut Launcher, WarningAction),
-    cx: &mut Context<Launcher>,
-) -> Div {
-    let confirm = secondary(confirm_id, confirm_label)
+    let provenance_card = div()
+        .flex()
+        .flex_col()
+        .gap(px(6.))
+        .p(px(14.))
+        .rounded(crate::tokens::r(tokens::R_CARD))
+        .bg(warn.opacity(0.10))
+        .border_1()
+        .border_color(warn.opacity(0.45))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .child(blocks::icon(prov.icon, 16., warn))
+                .child(
+                    div()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(palette().text))
+                        .child(prov.headline),
+                ),
+        )
+        .child(
+            div()
+                .text_size(px(tokens::SMALL))
+                .text_color(rgb(palette().muted))
+                .child(prov.detail),
+        );
+
+    let confirm = button(confirm_id, confirm_label)
+        .border_color(warn.opacity(0.65))
+        .bg(warn.opacity(0.12))
         .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
             answer(this, WarningAction::Confirm);
             cx.notify();
@@ -326,6 +289,7 @@ fn warning_actions(
                 cx.notify();
             }
         }));
+
     let cancel = primary(cancel_id, tr("Cancel"))
         .track_focus(cancel_focus)
         .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
@@ -339,10 +303,57 @@ fn warning_actions(
                 cx.notify();
             }
         }));
+
+    let content = div()
+        .flex()
+        .flex_col()
+        .gap(px(16.))
+        .p(px(24.))
+        .child(provenance_card)
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(4.))
+                .child(
+                    div()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(palette().text))
+                        .child(safety_lead),
+                )
+                .child(
+                    div()
+                        .text_size(px(tokens::LABEL))
+                        .text_color(rgb(palette().muted))
+                        .child(safety_body),
+                ),
+        )
+        .child(
+            div()
+                .text_size(px(tokens::LABEL))
+                .text_color(rgb(palette().muted))
+                .child(trust_line),
+        )
+        .child(
+            div()
+                .flex()
+                .justify_end()
+                .gap(px(10.))
+                .child(confirm)
+                .child(cancel),
+        );
+
     div()
         .flex()
-        .justify_end()
-        .gap(px(8.))
-        .child(confirm)
-        .child(cancel)
+        .flex_col()
+        .overflow_hidden()
+        .child(header)
+        .child(content)
+        .on_key_down(cx.listener(move |this, e: &KeyDownEvent, _, cx| {
+            if e.keystroke.key == "enter" {
+                answer(this, WarningAction::DEFAULT);
+                cx.stop_propagation();
+                cx.notify();
+            }
+        }))
 }
