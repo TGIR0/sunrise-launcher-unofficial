@@ -46,9 +46,12 @@ impl Launcher {
                 status.is_some_and(|s| s.state == account::session::State::SignInRequired);
             let progress = self.auth_progress.get(&a.uuid).map(|phase| phase.label());
             let busy = self.auth_busy.contains_key(&a.uuid);
+            let is_offline = sunrise_launcher::offline::is_offline_uuid(&a.uuid);
             let said = match (progress, status) {
                 (Some(doing), _) => tr(doing).to_string(),
                 (None, Some(s)) if needs_sign_in => tr(&s.message).to_string(),
+                _ if is_offline && plays => tr("Offline profile, plays when you press Play").to_string(),
+                _ if is_offline => tr("Offline profile").to_string(),
                 _ if plays => tr("Plays when you press Play").to_string(),
                 _ => tr("Signed in").to_string(),
             };
@@ -79,7 +82,10 @@ impl Launcher {
                     );
                 }
                 let uuid = a.uuid.clone();
-                let out = button(ElementId::named_usize("alt-account-out", i), tr("Sign out"));
+                let out = button(
+                    ElementId::named_usize("alt-account-out", i),
+                    if is_offline { tr("Remove") } else { tr("Sign out") },
+                );
                 actions = actions.child(if busy {
                     off(out)
                 } else {
@@ -275,20 +281,35 @@ impl Launcher {
             );
         }
         let none = rows.is_empty();
+        let offline_only = account::client_id().is_none();
         rows.push(row(
-            tr(if none {
+            tr(if offline_only && none {
+                "No offline profile yet"
+            } else if offline_only {
+                "Another offline profile"
+            } else if none {
                 "Not signed in"
             } else {
                 "Another account"
             }),
-            tr("Sign in with the Microsoft account that owns Minecraft: Java Edition."),
+            tr(if offline_only {
+                "Play offline with a local username and your own Prism Launcher or Minecraft files."
+            } else {
+                "Sign in with the Microsoft account that owns Minecraft: Java Edition."
+            }),
             div().child(
-                button("alt-add-account", tr("Sign in with Microsoft")).on_click(cx.listener(
-                    |this, _: &ClickEvent, _, cx| {
-                        this.sign_in_to_play();
-                        cx.notify();
-                    },
-                )),
+                button(
+                    "alt-add-account",
+                    tr(if offline_only {
+                        "Add offline profile"
+                    } else {
+                        "Sign in with Microsoft"
+                    }),
+                )
+                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                    this.sign_in_to_play();
+                    cx.notify();
+                })),
             ),
         ));
         group(rows)

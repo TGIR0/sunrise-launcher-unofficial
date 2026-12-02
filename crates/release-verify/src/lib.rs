@@ -23,12 +23,17 @@ pub const SIGNATURE_V2: &str = "SHA256SUMS.v2.sig";
 
 /// The repository whose releases this build installs and checks: Sunrise's.
 pub const REPOSITORY: &str = "sunrise-org/sunrise";
-/// The launcher's own repository: its releases are signed for [`launcher_message`], with [`REPOSITORY`]'s key.
-pub const LAUNCHER_REPOSITORY: &str = "sunrise-org/sunrise-launcher";
+/// The launcher's own repository: its releases are signed for [`launcher_message`], with this fork's own key.
+pub const LAUNCHER_REPOSITORY: &str = "TGIR0/sunrise-launcher-unofficial";
 
 /// Each trusted repository and its keys file: one base64 Ed25519 key per line, as `release-keys.txt` lists them.
-const REPOSITORIES: &[(&str, &str)] =
-    &[(REPOSITORY, include_str!("../keys/sunrise-org-sunrise.txt"))];
+const REPOSITORIES: &[(&str, &str)] = &[
+    (REPOSITORY, include_str!("../keys/sunrise-org-sunrise.txt")),
+    (
+        LAUNCHER_REPOSITORY,
+        include_str!("../keys/tgir0-sunrise-launcher-unofficial.txt"),
+    ),
+];
 
 /// An Ed25519 public key.
 pub type PublicKey = [u8; 32];
@@ -45,12 +50,12 @@ pub fn trusted_keys_for(repository: &str) -> Vec<PublicKey> {
     parse_keys(repository_keys(repository)).unwrap_or_default()
 }
 
-/// The keys a launcher release is signed with: [`REPOSITORY`]'s, one key for both kinds, kept apart by [`launcher_message`]'s prefix.
+/// The keys a launcher release is signed with: this fork's own Ed25519 release key.
 pub fn trusted_launcher_keys() -> Vec<PublicKey> {
-    trusted_keys_for(REPOSITORY)
+    trusted_keys_for(LAUNCHER_REPOSITORY)
 }
 
-/// The version in a launcher release tag, exactly `vX.Y.Z` (no leading zeros), or None: discovery, URLs and signatures take tags only through this.
+/// The version in a launcher release tag, `vX.Y.Z` or `vX.Y.Z.BUILD` (no leading zeros), or None.
 pub fn launcher_version(tag: &str) -> Option<&str> {
     let version = tag.strip_prefix('v')?;
     let parts: Vec<&str> = version.split('.').collect();
@@ -59,7 +64,7 @@ pub fn launcher_version(tag: &str) -> Option<&str> {
             && part.bytes().all(|b| b.is_ascii_digit())
             && (part.len() == 1 || !part.starts_with('0'))
     };
-    (parts.len() == 3 && parts.iter().all(number)).then_some(version)
+    ((parts.len() == 3 || parts.len() == 4) && parts.iter().all(number)).then_some(version)
 }
 
 /// The environment variable that adds one more trusted SDK key: exactly one base64 Ed25519 public key, what
@@ -643,20 +648,29 @@ mod tests {
     }
 
     #[test]
-    fn launcher_releases_trust_the_game_repositorys_key() {
-        assert_eq!(trusted_launcher_keys(), trusted_keys_for(REPOSITORY));
+    fn launcher_releases_trust_the_forks_own_key_distinct_from_game_repo() {
+        assert_eq!(trusted_launcher_keys(), trusted_keys_for(LAUNCHER_REPOSITORY));
         assert!(!trusted_launcher_keys().is_empty());
+        assert_ne!(trusted_launcher_keys(), trusted_keys_for(REPOSITORY));
     }
 
     #[test]
     fn only_an_exact_vxyz_tag_is_a_launcher_release() {
-        for tag in ["v1.1.0", "v0.0.1", "v10.20.300", "v1.0.999999999"] {
+        for tag in [
+            "v1.1.0",
+            "v0.0.1",
+            "v10.20.300",
+            "v1.0.999999999",
+            "v1.4.1.1",
+            "v1.4.1.42",
+        ] {
             assert!(launcher_version(tag).is_some(), "{tag}");
         }
         for tag in [
             "1.1.0",
             "v1.1",
-            "v1.1.0.0",
+            "v1.1.0.01",
+            "v1.1.0.1.2",
             "v1.1.0-rc1",
             "v01.1.0",
             "v1.1.0\n",

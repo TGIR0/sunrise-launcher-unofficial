@@ -1,0 +1,199 @@
+name: fork-release-windows
+# Lightweight Windows x64-only portable release build for TGIR0/sunrise-launcher-unofficial.
+# Signed with this fork's own Ed25519 key (FORK_RELEASE_SIGNING_KEY) so the launcher self-updates.
+# Official game binaries and native mod SDKs continue to come verified from sunrise-org/sunrise.
+
+on:
+  workflow_call:
+    inputs:
+      ref:
+        description: Commit SHA or ref to build
+        type: string
+        required: false
+        default: main
+      dry_run:
+        description: Build, test, and verify without publishing a GitHub release
+        type: boolean
+        required: false
+        default: false
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Build, test, and verify without publishing a GitHub release
+        type: boolean
+        required: false
+        default: false
+  push:
+    branches:
+      - main
+    paths-ignore:
+      - "**.md"
+      - ".github/workflows/fork-sync.yml"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: fork-release-windows
+  cancel-in-progress: false
+
+env:
+  SUNRISE_TELEMETRY_URL: "off"
+  SUNRISE_MSA_CLIENT_ID: ""
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-windows:
+    name: Windows x64 portable release
+    runs-on: windows-latest
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+          fetch-depth: 0
+
+      - name: Read pinned Rust version
+        id: rust
+        run: echo "version=$(tr -d '\r\n' < rust-version)" >> "$GITHUB_OUTPUT"
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: ${{ steps.rust.outputs.version }}
+          targets: x86_64-pc-windows-msvc
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: windows-x64-${{ steps.rust.outputs.version }}
+          cache-on-failure: true
+
+      - name: Compute monotonic release tag (vMAJOR.MINOR.PATCH.BUILD)
+        id: version
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          BASE=$(python -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')
+          TAGS=$(gh release list --limit 100 --json tagName --jq '.[].tagName' || true)
+          NEXT=$(python - "$BASE" "$TAGS" <<'PY'
+          import sys
+          base = sys.argv[1].strip()
+          tags = sys.argv[2].splitlines()
+          prefix = f"v{base}."
+          max_build = 0
+          for tag in tags:
+              tag = tag.strip()
+              if tag.startswith(prefix):
+                  tail = tag[len(prefix):]
+                  if tail.isdigit():
+                      max_build = max(max_build, int(tail))
+          print(max_build + 1)
+          PY
+          )
+          VER="${BASE}.${NEXT}"
+          TAG="v${VER}"
+          echo "base=$BASE" >> "$GITHUB_OUTPUT"
+          echo "version=$VER" >> "$GITHUB_OUTPUT"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "Building release $TAG (upstream base $BASE)"
+
+      - name: Isolate test environment
+        run: |
+          set -euo pipefail
+          for name in SUNRISE_HOME SUNRISE_LAUNCHER_HOME XDG_DATA_HOME XDG_CONFIG_HOME SUNRISE_LAUNCHER_TRASH SUNRISE_LAUNCHER_CLIPBOARD SUNRISE_LAUNCHER_DESKTOP; do
+            path="${RUNNER_TEMP//\\//}/launcher-isolation/$name"
+            mkdir -p "$path"
+            echo "$name=$path" >> "$GITHUB_ENV"
+          done
+          echo "SUNRISE_LAUNCHER_NO_SELF_UPDATE=1" >> "$GITHUB_ENV"
+          echo "SUNRISE_NO_AUDIO=1" >> "$GITHUB_ENV"
+
+      - name: Run unit tests (release-verify and launcher lib)
+        run: |
+          set -euo pipefail
+          cargo test --locked -p sunrise-launcher-release-verify --features signing
+          cargo test --locked --lib offline
+          cargo test --locked --lib releases
+          cargo test --locked --lib account::tests::signing_in
+
+      - name: Build size-optimized Windows x64 portable binary
+        env:
+          CARGO_PROFILE_RELEASE_OPT_LEVEL: "s"
+          CARGO_PROFILE_RELEASE_LTO: "thin"
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "1"
+          CARGO_PROFILE_RELEASE_STRIP: "symbols"
+          RUSTFLAGS: "-C target-feature=+crt-static"
+          SUNRISE_LAUNCHER_VERSION: ${{ steps.version.outputs.version }}
+          SUNRISE_LAUNCHER_TAG: ${{ steps.version.outputs.tag }}
+        run: |
+          set -euo pipefail
+          cargo build --release --locked --bin sunrise-launcher
+          python -c 'import pathlib; b = pathlib.Path("target/release/sunrise-launcher.exe").read_bytes(); assert b"sunrise-private-holder-v2;" in b, "missing capability marker"; print(f"Binary size: {len(b)/1024/1024:.2f} MiB")'
+          ./target/release/sunrise-launcher.exe --version
+
+      - name: Package portable zip, sign with Ed25519, and verify signature
+        env:
+          TAG: ${{ steps.version.outputs.tag }}
+          SIGNING_KEY_B64: ${{ secrets.FORK_RELEASE_SIGNING_KEY }}
+          DRY_RUN: ${{ inputs.dry_run || false }}
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          python - <<'PY'
+          import zipfile
+          with zipfile.ZipFile("out/sunrise-launcher-windows-x64.zip", "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
+              zf.write("target/release/sunrise-launcher.exe", "sunrise-launcher.exe")
+              zf.write("LICENSE", "LICENSE")
+          PY
+          (cd out && sha256sum -- sunrise-launcher-windows-x64.zip) > out/SHA256SUMS
+
+          umask 077
+          work=$(mktemp -d)
+          trap 'rm -rf "$work"' EXIT
+          { printf 'sunrise-launcher release %s\n' "$TAG"; cat out/SHA256SUMS; } > "$work/message"
+
+          if [ -n "$SIGNING_KEY_B64" ] && [ "$DRY_RUN" != "true" ]; then
+            printf '%s' "$SIGNING_KEY_B64" | base64 -d > "$work/key.der"
+            openssl pkeyutl -sign -rawin -inkey "$work/key.der" -keyform DER -in "$work/message" -out "$work/sig"
+            { base64 < "$work/sig" | tr -d '\r\n'; echo; } > out/SHA256SUMS.sig
+            cargo run --release --locked -p sunrise-launcher-release-verify --bin verify-launcher-release -- --tag "$TAG" out
+          else
+            echo "Dry run or missing FORK_RELEASE_SIGNING_KEY: signing with ephemeral key for verification only."
+            openssl genpkey -algorithm ed25519 -outform DER -out "$work/key.der"
+            PUB=$(openssl pkey -inform DER -in "$work/key.der" -pubout -outform DER | tail -c 32 | base64 | tr -d '\r\n')
+            openssl pkeyutl -sign -rawin -inkey "$work/key.der" -keyform DER -in "$work/message" -out "$work/sig"
+            { base64 < "$work/sig" | tr -d '\r\n'; echo; } > out/SHA256SUMS.sig
+            cargo run --release --locked -p sunrise-launcher-release-verify --bin verify-launcher-release -- --tag "$TAG" --key "$PUB" out
+          fi
+          ls -lh out/
+
+      - name: Publish signed Windows GitHub Release
+        if: ${{ !inputs.dry_run && github.ref == 'refs/heads/main' }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.version.outputs.tag }}
+          VER: ${{ steps.version.outputs.version }}
+          BASE: ${{ steps.version.outputs.base }}
+        run: |
+          set -euo pipefail
+          COMMIT=$(git rev-parse --short=9 HEAD)
+          SIZE=$(python -c 'import pathlib; print(f"{pathlib.Path(\"out/sunrise-launcher-windows-x64.zip\").stat().st_size / 1024 / 1024:.2f} MiB")')
+          NOTES=$(cat <<EOF
+          Unofficial Windows x64 portable build based on [sunrise-org/sunrise-launcher](https://github.com/sunrise-org/sunrise-launcher) (\`$BASE\`, commit \`$COMMIT\`).
+
+          - **Archive:** \`sunrise-launcher-windows-x64.zip\` ($SIZE, single portable \`sunrise-launcher.exe\`)
+          - **Offline mode:** Local offline profiles (\`--name\`) with zero Mojang downloads, preparing directly from your existing local Prism Launcher (\`--prism-dir\`) or \`.minecraft\` folder.
+          - **Game & Mod SDKs:** Official Windows builds and native mod SDKs are fetched and Ed25519-verified straight from \`sunrise-org/sunrise\`.
+          - **Self-update:** Signed with this fork's own Ed25519 key (\`SHA256SUMS.sig\`).
+          EOF
+          )
+          gh release create "$TAG" \
+            out/sunrise-launcher-windows-x64.zip \
+            out/SHA256SUMS \
+            out/SHA256SUMS.sig \
+            --title "Sunrise Launcher (Unofficial) $VER" \
+            --notes "$NOTES" \
+            --latest

@@ -36,13 +36,17 @@ impl Launcher {
             }),
             picker,
         );
-        let minecraft = self.settings.minecraft_dir.as_deref().map_or_else(
-            || {
-                tr("Not found yet. Sunrise reads the game's own files from your Minecraft folder.")
-                    .to_string()
+        let minecraft = match self.settings.minecraft_dir.as_deref() {
+            Some(dir) => match sunrise_launcher::offline::classify_local_source(dir) {
+                Some(src) => trf(
+                    "{kind}: {path}",
+                    &[("kind", tr(src.kind_label())), ("path", &short(dir))],
+                ),
+                None => short(dir),
             },
-            short,
-        );
+            None => tr("Not found yet. Choose your Prism Launcher or .minecraft folder.")
+                .to_string(),
+        };
         let source = row(
             tr("Minecraft folder"),
             minecraft,

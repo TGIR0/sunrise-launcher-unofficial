@@ -128,7 +128,12 @@ impl Launcher {
     pub(crate) fn account_chip(&mut self, compact: bool, cx: &mut Context<Self>) -> Stateful<Div> {
         if self.accounts.accounts.is_empty() {
             let p = palette();
-            let label = tr("Sign in with Microsoft");
+            let offline_only = account::client_id().is_none();
+            let label = if offline_only {
+                tr("Add offline profile")
+            } else {
+                tr("Sign in with Microsoft")
+            };
             let icon_only = compact && self.bar_width() < 750.;
             return crate::frame::input(false)
                 .id("account-sign-in")
@@ -144,13 +149,22 @@ impl Launcher {
                 .hover(move |s| s.bg(rgb(p.chrome_raised)))
                 .reach_edge()
                 .tooltip(crate::glass_ui::tip(label))
-                .child(crate::microsoft::logo(18.))
+                .child(if offline_only {
+                    crate::glass_ui::icon("user", 16., rgb(p.chrome_text).into())
+                        .into_any_element()
+                } else {
+                    crate::microsoft::logo(18.).into_any_element()
+                })
                 .when(icon_only, |chip| {
                     chip.w(px(tokens::FIELD)).px_0().justify_center()
                 })
                 .when(!icon_only, |chip| {
                     chip.child(div().min_w_0().truncate().child(if compact {
-                        tr("Sign in")
+                        if offline_only {
+                            tr("Offline")
+                        } else {
+                            tr("Sign in")
+                        }
                     } else {
                         label
                     }))
@@ -372,7 +386,11 @@ impl Launcher {
             .child(act(
                 "account-menu-add",
                 "plus-sign",
-                tr("Add another account"),
+                if account::client_id().is_none() {
+                    tr("Add offline profile")
+                } else {
+                    tr("Add another account")
+                },
                 Action::Add,
             ))
             .child(act(

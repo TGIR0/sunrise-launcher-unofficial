@@ -227,6 +227,9 @@ fn status_within(
     progress: &dyn Fn(Phase),
     within: Option<Duration>,
 ) -> Status {
+    if crate::offline::is_offline_uuid(uuid) {
+        return crate::offline::offline_status();
+    }
     let result = (|| {
         progress(Phase::Queued);
         let _operation = lock_within(store, within)?;
@@ -278,6 +281,9 @@ pub(super) fn refresh_account(
     accounts: &Path,
     progress: &dyn Fn(Phase),
 ) -> Status {
+    if crate::offline::is_account_offline(account) {
+        return crate::offline::offline_status();
+    }
     let result = (|| {
         progress(Phase::Queued);
         let _operation = lock(store)?;

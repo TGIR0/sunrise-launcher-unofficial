@@ -222,19 +222,15 @@ fn client_id_is_configuration() {
 
 #[test]
 fn client_id_falls_back_to_hardcoded_default_without_env() {
-    assert_eq!(
-        client_id_with(None, None).as_deref(),
-        Some(crate::config::MSA_CLIENT_ID)
-    );
-    assert_eq!(
-        client_id_with(None, Some(" ")).as_deref(),
-        Some(crate::config::MSA_CLIENT_ID)
-    );
+    let default = (!crate::config::MSA_CLIENT_ID.trim().is_empty())
+        .then_some(crate::config::MSA_CLIENT_ID);
+    assert_eq!(client_id_with(None, None).as_deref(), default);
+    assert_eq!(client_id_with(None, Some(" ")).as_deref(), default);
     let expected = option_env!("SUNRISE_MSA_CLIENT_ID")
         .map(str::trim)
         .filter(|id| !id.is_empty())
-        .unwrap_or(crate::config::MSA_CLIENT_ID);
-    assert_eq!(client_id_from(None).as_deref(), Some(expected));
+        .or(default);
+    assert_eq!(client_id_from(None).as_deref(), expected);
 }
 
 #[test]

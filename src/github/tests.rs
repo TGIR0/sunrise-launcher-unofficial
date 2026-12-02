@@ -488,17 +488,20 @@ fn a_manual_launcher_check_revalidates_even_a_fresh_release_list() {
 
 #[test]
 fn the_launchers_releases_are_never_kept_from_the_mirror() {
-    const LAUNCHER: &str =
-        "https://api.github.com/repos/sunrise-org/sunrise-launcher/releases?per_page=100";
+    let launcher_url = format!(
+        "https://api.github.com/repos/{}/releases?per_page=100",
+        crate::config::LAUNCHER_REPO
+    );
+    let launcher = launcher_url.as_str();
     let cache = scratch("launcher-mirror");
     let mirrored = |_: &str| fresh(list("v9.9.9"), None);
-    let got = json_with(LAUNCHER, &cache, T0, |_, _| Answer::RateLimited, mirrored);
+    let got = json_with(launcher, &cache, T0, |_, _| Answer::RateLimited, mirrored);
     if cfg!(debug_assertions) {
         assert_eq!(got.unwrap(), Some(list("v9.9.9")));
     }
     // Nothing was kept: the next read asks GitHub again, and with it failing there is no copy to fall back on.
     let again = json_with(
-        LAUNCHER,
+        launcher,
         &cache,
         T0 + 1,
         |_, _| Answer::RateLimited,
@@ -507,8 +510,8 @@ fn the_launchers_releases_are_never_kept_from_the_mirror() {
     assert!(again.is_err());
     // A copy without GitHub's ETag (what a mirror's answer was kept as) is ignored.
     write_kept(
-        &cache.join(cache_name(LAUNCHER)),
-        LAUNCHER,
+        &cache.join(cache_name(launcher)),
+        launcher,
         "",
         &Page {
             body: list("v9.9.9"),
@@ -517,7 +520,7 @@ fn the_launchers_releases_are_never_kept_from_the_mirror() {
         T0,
     );
     let fresh = json_with(
-        LAUNCHER,
+        launcher,
         &cache,
         T0 + 1,
         |_, _| fresh(list("v1.1.0"), Some("e".into())),

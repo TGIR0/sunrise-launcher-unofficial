@@ -337,7 +337,10 @@ impl Launcher {
             .then(|| self.hosting_create(cx))
             .flatten();
         let sheet = self.live_sheet(window, cx);
-        let sign_in = self.sign_in_screen.open.then(|| self.owner_screen(cx));
+        let sign_in = self
+            .sign_in_screen
+            .open
+            .then(|| self.owner_screen(window, cx));
         let profile = self.profile_dialog(window, cx);
         let mut layers: Vec<_> = [create, profile, sheet, sign_in]
             .into_iter()

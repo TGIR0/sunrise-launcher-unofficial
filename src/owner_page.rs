@@ -11,6 +11,10 @@ impl Launcher {
     /// Opens the screen and starts the sign-in on it; a sign-in already under way (its code on
     /// screen, or Microsoft still answering) is shown as it is, not started over.
     pub(crate) fn sign_in_to_play(&mut self) {
+        if account::client_id().is_none() {
+            self.open_offline_dialog();
+            return;
+        }
         self.sign_in_screen.open = true;
         if !self.sign_in_under_way() {
             self.start_sign_in();
@@ -32,7 +36,7 @@ impl Launcher {
     }
 
     /// Closes it; it comes back with the next refused Play.
-    fn close_owner_screen(&mut self) {
+    pub(crate) fn close_owner_screen(&mut self) {
         self.cancel_sign_in();
         self.sign_in_screen.open = false;
         if !self.settings.owner_notice_seen {
@@ -51,8 +55,15 @@ impl Launcher {
         )
     }
 
-    pub(crate) fn owner_screen(&mut self, cx: &mut Context<Self>) -> Stateful<Div> {
+    pub(crate) fn owner_screen(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
         let configured = account::client_id().is_some();
+        if !configured {
+            return self.offline_profile_screen(window, cx);
+        }
         let state = match &self.sign_in_state {
             _ if !configured => Shown::Error(tr(account::NOT_CONFIGURED)),
             Some(SignInState::Starting) => {

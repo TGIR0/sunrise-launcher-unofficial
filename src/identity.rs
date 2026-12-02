@@ -1,11 +1,11 @@
 //! The launcher's identity: its names, folders, keychain service and Windows registry keys.
 pub const VERSION_PREFIX: &str = "sunrise-launcher ";
 pub const DESKTOP_ENTRY: &str = "net.playsunrise.launcher.desktop";
-pub const WINDOW_TITLE: &str = crate::i18n::tr_key("Sunrise Launcher");
-pub const QUIT_LABEL: &str = crate::i18n::tr_key("Quit Sunrise Launcher");
-pub const DISPLAY_NAME: &str = "Sunrise Launcher";
+pub const WINDOW_TITLE: &str = crate::i18n::tr_key("Sunrise Launcher (Unofficial)");
+pub const QUIT_LABEL: &str = crate::i18n::tr_key("Quit Sunrise Launcher (Unofficial)");
+pub const DISPLAY_NAME: &str = "Sunrise Launcher (Unofficial)";
 // The installed copy's folder, shortcuts and Add/Remove entry carry Sunrise's own name, never a Horizon install's.
-pub const INSTALL_NAME: &str = "Sunrise Launcher";
+pub const INSTALL_NAME: &str = "Sunrise Launcher (Unofficial)";
 pub const EXECUTABLE: &str = "sunrise-launcher";
 pub const WINDOWS_EXECUTABLE: &str = "sunrise-launcher.exe";
 pub const WINDOWS_EXECUTABLE_PREFIX: &str = "sunrise-launcher.exe.";
@@ -15,7 +15,7 @@ pub const KEYCHAIN_SERVICE: &str = "net.playsunrise.launcher";
 pub const LOCATION_FOLDER: &str = "sunrise/location";
 pub const LAUNCHER_FOLDER: &str = "sunrise/launcher";
 pub const GAME_FOLDER: &str = "sunrise/game";
-pub const PUBLISHER: &str = "sunrise-org";
+pub const PUBLISHER: &str = "TGIR0";
 pub const UNINSTALL_KEY: &str =
     "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\SunriseLauncher";
 pub const INSTALL_KEY: &str = "Software\\Sunrise\\Launcher";

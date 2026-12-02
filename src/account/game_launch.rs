@@ -15,6 +15,8 @@ pub struct Launch {
     /// A renewed sign-in the keychain refused to keep: it plays now, and may have to sign in
     /// again next time.
     pub unsaved: Option<String>,
+    /// Selected offline profile for local play (never authorizes Mojang downloads).
+    pub offline_account: Option<Account>,
 }
 
 /// The last [`Launch::unsaved`], for the window or the terminal to show once.
@@ -190,6 +192,16 @@ pub fn launch_for_game(
 ) -> Result<Launch, NoOwner> {
     if accounts.selected().is_none() {
         accounts.selected = accounts.accounts.first().map(|a| a.uuid.clone());
+    }
+    if let Some(account) = accounts
+        .selected()
+        .filter(|a| crate::offline::is_account_offline(a))
+        .cloned()
+    {
+        return Ok(Launch {
+            offline_account: Some(account),
+            ..Launch::default()
+        });
     }
     let pass = launch(ep, client_id, store, accounts)?;
     let owns = accounts
@@ -398,6 +410,8 @@ pub struct GameSession {
     pub file: Option<PathBuf>,
     /// Why the account plays offline this time, if it does.
     pub offline: Option<String>,
+    /// Offline player name passed via `--name` when playing with an offline profile.
+    pub offline_name: Option<String>,
 }
 
 impl GameSession {
@@ -405,6 +419,8 @@ impl GameSession {
     pub fn apply(self, cmd: &mut std::process::Command) -> Option<String> {
         if let Some(file) = self.file {
             cmd.arg("--session-file").arg(file);
+        } else if let Some(name) = self.offline_name {
+            cmd.arg("--name").arg(name);
         }
         if let Some(reason) = &self.offline {
             cmd.env("SUNRISE_OFFLINE_REASON", reason);
@@ -516,6 +532,7 @@ pub(super) fn launch_as(
 fn session_file(game_home: &Path, pass: Launch) -> Result<GameSession, NoOwner> {
     let mut out = GameSession {
         offline: pass.offline,
+        offline_name: pass.offline_account.map(|a| a.name),
         ..GameSession::default()
     };
     if let Some((account, secrets)) = pass.session {

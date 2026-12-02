@@ -147,6 +147,10 @@ impl Accounts {
     /// Whether an account here owned the game at its last check (the keychain's answer, no
     /// request): what Play needs.
     pub fn has_owner(&self, store: &dyn SecretStore) -> bool {
+        // Offline profiles satisfy local play admission without touching the keychain or Mojang.
+        if crate::offline::has_offline_account(self) {
+            return true;
+        }
         // The selected account first: it owning the game ends the search after one account's
         // item — every account's item read can ask for the keychain (macOS, #4912).
         self.selected()
@@ -216,6 +220,14 @@ impl Accounts {
 
     /// Sign out: the secrets leave the keychain, the account the list.
     pub fn remove(&mut self, store: &dyn SecretStore, uuid: &str) -> Result<(), String> {
+        if crate::offline::is_offline_uuid(uuid) {
+            crate::offline::remove_offline_record(uuid);
+            self.accounts.retain(|a| a.uuid != uuid);
+            if self.selected.as_deref() == Some(uuid) {
+                self.selected = self.accounts.first().map(|a| a.uuid.clone());
+            }
+            return Ok(());
+        }
         let _operation = session::lock(store)?;
         store.delete(uuid)?;
         self.accounts.retain(|a| a.uuid != uuid);

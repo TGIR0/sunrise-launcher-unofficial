@@ -780,6 +780,7 @@ impl Launcher {
                     let _ = this.update(cx, |this, cx| {
                         this.settings.minecraft_dir = Some(path);
                         this.save_settings();
+                        this.on_local_folder_updated();
                         cx.notify();
                     });
                 }

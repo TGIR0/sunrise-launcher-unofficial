@@ -47,6 +47,7 @@ pub mod net;
 pub mod nightly;
 pub mod no_ai;
 pub mod notices;
+pub mod offline;
 pub mod packs;
 pub mod paths;
 pub mod pictures;

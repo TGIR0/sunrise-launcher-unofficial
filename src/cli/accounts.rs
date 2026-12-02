@@ -25,6 +25,11 @@ pub(super) enum AccountCmd {
     },
     /// Play as this account
     Select { who: String },
+    /// Create and select a local offline profile (no Microsoft sign-in, no Mojang downloads)
+    AddOffline {
+        /// Offline player name (3 to 16 ASCII letters, numbers, or underscores)
+        name: String,
+    },
 }
 
 /// `account …`: names and UUIDs only; tokens are never printed.
@@ -155,6 +160,22 @@ pub(super) fn account_command(action: AccountCmd, as_json: bool) -> Result<(), E
             accounts.play_as(&a.uuid)?;
             accounts.save()?;
             println!("The game plays as {}.", a.name);
+        }
+        AccountCmd::AddOffline { name } => {
+            let added = sunrise_launcher::offline::add_profile(&name)?;
+            if as_json {
+                json(serde_json::json!({
+                    "name": added.name,
+                    "uuid": added.uuid,
+                    "offline": true,
+                }));
+            } else {
+                println!(
+                    "Offline profile {} ({}) selected.",
+                    added.name,
+                    sunrise_launcher::offline::profile::format_uuid(&added.uuid)
+                );
+            }
         }
     }
     Ok(())

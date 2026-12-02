@@ -1,0 +1,2 @@
+# Public Ed25519 signing key for TGIR0/sunrise-launcher-unofficial releases.
+cqxLwgoRY5cC3Pv5NJCUWerrAHMKt1TeP0w0w1mcKhA=

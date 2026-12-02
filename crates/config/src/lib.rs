@@ -8,8 +8,9 @@ pub use sunrise_launcher_addresses as addresses;
 // Microsoft sign-in
 // ------------------------------------------------------------------------------------------------
 
-/// Sunrise's Mojang-approved Microsoft Azure public OAuth client ID.
-pub const MSA_CLIENT_ID: &str = "e5ea1623-1966-4115-b1ff-5cb77f7dc36b";
+/// Cleared in this unofficial fork per docs/forking.md. Set `SUNRISE_MSA_CLIENT_ID` at runtime
+/// only if you have your own Mojang-approved Azure application.
+pub const MSA_CLIENT_ID: &str = "";
 
 /// Microsoft's consumer end-session URL for signing out in the player's browser.
 pub const MICROSOFT_LOGOUT_URL: &str =
@@ -22,11 +23,12 @@ pub const MICROSOFT_LOGOUT_URL: &str =
 /// Repository where game releases, Nightlies, Dev builds, and mod SDKs are published.
 pub const GAME_REPO: &str = "sunrise-org/sunrise";
 
-/// Repository where launcher releases and links.json are published.
-pub const LAUNCHER_REPO: &str = "sunrise-org/sunrise-launcher";
+/// Repository where this unofficial fork publishes Windows launcher releases.
+pub const LAUNCHER_REPO: &str = "TGIR0/sunrise-launcher-unofficial";
 
-/// Launcher README on GitHub.
-pub const README_URL: &str = "https://github.com/sunrise-org/sunrise-launcher/blob/main/README.md";
+/// Fork README on GitHub.
+pub const README_URL: &str =
+    "https://github.com/TGIR0/sunrise-launcher-unofficial/blob/main/README.md";
 
 // ------------------------------------------------------------------------------------------------
 // Mod registry and attestation policy

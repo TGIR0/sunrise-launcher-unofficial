@@ -1,0 +1,122 @@
+name: fork-sync
+# Daily auto-sync with upstream sunrise-org/sunrise-launcher (main).
+# Clean merges push to main and trigger the Windows x64 release build automatically.
+# Merge conflicts leave main untouched and open/update a tracking issue with exact file diffs.
+
+on:
+  schedule:
+    - cron: "0 3 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  issues: write
+
+concurrency:
+  group: fork-sync
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      synced: ${{ steps.merge.outputs.synced }}
+      sha: ${{ steps.merge.outputs.sha }}
+      upstream_sha: ${{ steps.merge.outputs.upstream_sha }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Fetch and merge upstream main
+        id: merge
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git remote remove upstream 2>/dev/null || true
+          git remote add upstream https://github.com/sunrise-org/sunrise-launcher.git
+          git fetch upstream main
+
+          UPSTREAM_SHA=$(git rev-parse FETCH_HEAD)
+          AHEAD=$(git rev-list --count HEAD..FETCH_HEAD)
+          echo "upstream_sha=$UPSTREAM_SHA" >> "$GITHUB_OUTPUT"
+
+          if [ "$AHEAD" -eq 0 ]; then
+            echo "Already up to date with upstream/main ($UPSTREAM_SHA)."
+            echo "synced=false" >> "$GITHUB_OUTPUT"
+            echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          echo "Found $AHEAD new commit(s) on upstream/main ($UPSTREAM_SHA)."
+          SHORT_UP=${UPSTREAM_SHA:0:9}
+          git merge --no-commit --no-ff FETCH_HEAD || true
+          # Always keep only this fork's workflows intact so upstream CI edits/additions never
+          # trigger false conflicts or GITHUB_TOKEN workflow-permission rejections.
+          git rm -rf --ignore-unmatch .github/workflows >/dev/null 2>&1 || true
+          git checkout HEAD -- .github/workflows
+          CONFLICTS=$(git diff --name-only --diff-filter=U || true)
+          if [ -z "$CONFLICTS" ]; then
+            git commit -s -m "chore(sync): merge upstream sunrise-launcher main ($SHORT_UP)"
+            git push origin main
+            NEW_SHA=$(git rev-parse HEAD)
+            echo "synced=true" >> "$GITHUB_OUTPUT"
+            echo "sha=$NEW_SHA" >> "$GITHUB_OUTPUT"
+            # Close any stale open upstream-conflict issue once a sync succeeds cleanly.
+            for num in $(gh issue list --state open --label upstream-conflict --json number --jq '.[].number'); do
+              gh issue close "$num" --comment "Resolved automatically by clean merge commit \`$NEW_SHA\` (upstream \`$SHORT_UP\`)." || true
+            done
+          else
+            LOG=$(git log --oneline -n 20 HEAD..FETCH_HEAD || true)
+            git merge --abort || true
+            echo "synced=false" >> "$GITHUB_OUTPUT"
+            echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+            gh label create upstream-conflict --color "D93F0B" --description "Daily upstream merge conflict" 2>/dev/null || true
+            BODY=$(cat <<EOF
+          Daily merge from \`sunrise-org/sunrise-launcher@main\` (\`$UPSTREAM_SHA\`) hit merge conflict(s).
+
+          \`main\` and the latest Windows release were left untouched.
+
+          ### Conflicting files
+          \`\`\`
+          $CONFLICTS
+          \`\`\`
+
+          ### Recent upstream commits ($AHEAD total)
+          \`\`\`
+          $LOG
+          \`\`\`
+
+          ### Local resolution steps
+          \`\`\`sh
+          git fetch upstream main
+          git merge upstream/main
+          # resolve conflicts, run cargo test --locked, then git push origin main
+          \`\`\`
+          EOF
+          )
+            EXISTING=$(gh issue list --state open --label upstream-conflict --json number --jq '.[0].number // empty')
+            if [ -n "$EXISTING" ]; then
+              gh issue edit "$EXISTING" --title "Upstream sync conflict at $SHORT_UP" --body "$BODY"
+            else
+              gh issue create --title "Upstream sync conflict at $SHORT_UP" --label upstream-conflict --body "$BODY"
+            fi
+            echo "::warning::Merge conflict while syncing upstream/main ($SHORT_UP). See the upstream-conflict issue."
+          fi
+
+  release-windows:
+    needs: sync
+    if: needs.sync.outputs.synced == 'true'
+    uses: ./.github/workflows/fork-release-windows.yml
+    with:
+      ref: ${{ needs.sync.outputs.sha }}
+      dry_run: false
+    secrets: inherit

@@ -1,3 +1,5 @@
+> **Unofficial Fork Notice:** This repository (`TGIR0/sunrise-launcher-unofficial`) is an **unofficial**, free, open-source Windows x64 fork based on [sunrise-org/sunrise-launcher](https://github.com/sunrise-org/sunrise-launcher). It adds local offline profiles and 100% local Prism Launcher preparation (zero Mojang downloads), removes Sunrise's official Microsoft client ID, telemetry, and logo, and publishes self-updates signed with its own key. See [FORK.md](FORK.md) for details.
+
 # Sunrise launcher
 
 The launcher for [Sunrise](https://github.com/sunrise-org/sunrise): it installs, prepares and starts Sunrise builds, and

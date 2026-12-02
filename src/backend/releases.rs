@@ -39,7 +39,7 @@ pub(super) fn own_tag_of(tag: Option<&str>, injected: Option<&str>) -> String {
 pub enum ReleaseOrder {
     /// Numbers without trailing zeros, so 1.2 and 1.2.0 are equal.
     Before02(Vec<u64>),
-    Semver([u64; 3], Prerelease),
+    Semver([u64; 4], Prerelease),
 }
 
 /// (is a release, the pre-release's identifiers): a release follows every pre-release of its
@@ -81,7 +81,7 @@ pub fn release_order(tag: &str) -> ReleaseOrder {
     })
 }
 
-/// `MAJOR.MINOR.PATCH[-PRE]` with a major below [`FIRST_YEAR`], or None.
+/// `MAJOR.MINOR.PATCH[.BUILD][-PRE]` with a major below [`FIRST_YEAR`], or None.
 fn semver_order(version: &str) -> Option<ReleaseOrder> {
     let (core, pre) = match version.split_once('-') {
         Some((core, pre)) => (core, Some(pre)),
@@ -91,8 +91,10 @@ fn semver_order(version: &str) -> Option<ReleaseOrder> {
         .split('.')
         .map(|n| n.parse().ok())
         .collect::<Option<_>>()?;
-    let &[major, minor, patch] = numbers.as_slice() else {
-        return None;
+    let [major, minor, patch, build] = match numbers.as_slice() {
+        &[major, minor, patch] => [major, minor, patch, 0],
+        &[major, minor, patch, build] => [major, minor, patch, build],
+        _ => return None,
     };
     if major >= FIRST_YEAR {
         return None;
@@ -111,7 +113,7 @@ fn semver_order(version: &str) -> Option<ReleaseOrder> {
                 .collect::<Option<_>>()?,
         ),
     };
-    Some(ReleaseOrder::Semver([major, minor, patch], pre))
+    Some(ReleaseOrder::Semver([major, minor, patch, build], pre))
 }
 
 /// Compares two tags or versions by [`release_order`].

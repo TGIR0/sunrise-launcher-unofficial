@@ -83,7 +83,7 @@ pub(crate) const GLIBC_LOADER: &str = "/lib64/ld-linux-x86-64.so.2";
 
 /// Runs `cmd` with Java at `home`: JAVA_HOME names it and its `bin` leads the PATH, as the
 /// versions' own preparers look for Java.
-pub(in crate::backend) fn with_java(cmd: &mut Command, home: &Path) {
+pub(crate) fn with_java(cmd: &mut Command, home: &Path) {
     let mut path = vec![home.join("bin")];
     path.extend(
         std::env::var_os("PATH")

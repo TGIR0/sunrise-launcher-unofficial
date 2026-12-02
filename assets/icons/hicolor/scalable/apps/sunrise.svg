@@ -1,2 +1,8 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" shape-rendering="crispEdges"><title>Sunrise</title><rect width="16" height="16" rx="3" fill="#100a1f"/><path fill="#ffe39a" d="M7 3h2v1H7zM7 4h2v1H7zM2 5h2v1H2zM12 5h2v1h-2zM2 6h2v1H2zM12 6h2v1h-2z"/><path fill="#ffcf5c" d="M6 7h4v1H6zM4 8h8v1H4zM3 9h10v1H3z"/><path fill="#ffb48a" d="M3 10h10v1H3z"/><path fill="#6f58d9" d="M1 12h14v1H1zM1 13h14v1H1z"/></svg>
-
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
+  <rect x="24" y="24" width="464" height="464" rx="88" fill="#141720" stroke="#2d3345" stroke-width="14"/>
+  <polygon points="256,88 408,176 256,264 104,176" fill="#f5b45a"/>
+  <polygon points="104,176 256,264 256,424 104,336" fill="#32394e"/>
+  <polygon points="408,176 256,264 256,424 408,336" fill="#212636"/>
+  <polygon points="256,144 334,189 256,234 178,189" fill="#141720"/>
+  <circle cx="256" cy="189" r="22" fill="#f5b45a"/>
+</svg>

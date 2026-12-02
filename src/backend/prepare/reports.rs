@@ -455,6 +455,29 @@ pub(crate) fn preparer_staged(
     }
     let reused = !needs.server_jar;
     let dev_offline = crate::developer_offline::enabled(tag);
+    // In offline mode (or when no Microsoft client ID is configured), never download from Mojang:
+    // prepare strictly from the user's local Prism Launcher or .minecraft folder.
+    let offline_local_only = !dev_offline
+        && (crate::offline::has_offline_account(&crate::account::Accounts::load())
+            || crate::account::client_id().is_none());
+    if offline_local_only {
+        let major = read_json(&dir.join("research-lock.json"))
+            .and_then(|lock| lock["minecraft"]["java_major"].as_i64())
+            .unwrap_or(25);
+        set_prepare_step(PrepareStep::Java);
+        return crate::offline::build_local_preparer_command(
+            &dir,
+            &binary,
+            &version,
+            major,
+            needs.jdk,
+            reused,
+            explicit_minecraft,
+            mojang_os(),
+            cancel,
+            log,
+        );
+    }
     let chosen = explicit_minecraft
         .map(Path::to_path_buf)
         .or_else(|| Settings::load().minecraft_dir)

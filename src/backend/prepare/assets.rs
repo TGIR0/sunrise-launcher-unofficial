@@ -82,6 +82,12 @@ pub(in crate::backend) fn probe_missing_extras(
 /// the same owner gate as any download from Mojang (`download_for_owner`), which keeps the files
 /// already whole. Called where a download is expected (`reuse_prepared_everywhere`), never on Play.
 pub(in crate::backend) fn refill_own_store(tag: &str, missing: Option<&crate::preparer::Extras>) {
+    // Offline mode never downloads Mojang assets; extras come only from local folders.
+    if crate::account::client_id().is_none()
+        || crate::offline::has_offline_account(&crate::account::Accounts::load())
+    {
+        return;
+    }
     static ASKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     let own = data_dir().join("minecraft");
     refill_own_store_with(&version_dir(tag), &own, missing, &ASKED, &|pins, own| {
@@ -212,7 +218,14 @@ pub(in crate::backend) fn minecraft_folders_in(data: &Path) -> Vec<PathBuf> {
 }
 
 fn minecraft_folders() -> Vec<PathBuf> {
-    minecraft_folders_in(&data_dir())
+    let mut folders = minecraft_folders_in(&data_dir());
+    let configured = crate::backend::Settings::load().minecraft_dir;
+    for source in crate::offline::auto_detect_sources(configured.as_deref()) {
+        if !folders.contains(&source.path) {
+            folders.push(source.path);
+        }
+    }
+    folders
 }
 
 /// Candidate base folders from other launchers to copy hash-matching files from before
@@ -249,6 +262,9 @@ impl std::fmt::Display for OwnerDownloadError {
 /// The official launcher's game directory, else the first other launcher's found
 /// (sources.rs); preparing looks in all of them anyway.
 pub fn default_minecraft_dir() -> Option<PathBuf> {
+    if let Some(source) = crate::offline::auto_detect_sources(None).into_iter().next() {
+        return Some(source.path);
+    }
     let folders = sources::Folders::current()?;
     sources::known_folders(sources::Os::current(), &folders)
         .into_iter()
@@ -456,6 +472,9 @@ pub(crate) fn sounds_staged(
     let tag = resources_owner(tag);
     let tag = tag.as_str();
     let dir = version_dir(tag);
+    if super::sounds_in(&resources_at(&dir)) {
+        return;
+    }
     set_prepare_step(PrepareStep::Sounds);
     log(tr("Copying the sounds from your Minecraft install").into());
     let result = match crate::preparer::binary(&dir) {

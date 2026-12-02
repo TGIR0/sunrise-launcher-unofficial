@@ -104,12 +104,15 @@ pub(crate) fn client_with_resources(tag: &str, resources: &Path) -> Command {
     let home = game_home();
     let _ = fs::create_dir_all(&home);
     let mut cmd = Command::new(client_program(tag));
-    if crate::developer_install::uses_developer(tag) {
+    if crate::developer_install::uses_developer(tag)
+        || std::env::var_os("SUNRISE_TELEMETRY_URL").is_none()
+    {
         cmd.env("SUNRISE_TELEMETRY_URL", "off");
     }
     crate::run_leases::mark(&mut cmd, &version_dir(tag));
     strip_launcher_render_env(&mut cmd);
-    crate::telemetry::ping_only_if_allowed(&mut cmd, !Settings::load().ping_off);
+    // This unofficial fork never sends heartbeats to official Sunrise telemetry servers.
+    cmd.env("SUNRISE_NO_HEARTBEAT", "1");
     cmd.current_dir(&home)
         .env("SUNRISE_HOME", &home)
         .arg("--resources")

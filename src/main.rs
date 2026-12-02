@@ -56,6 +56,7 @@ mod mods_project;
 mod motion;
 mod multiplayer_page;
 mod native_log_page;
+mod offline_ui;
 mod owner_page;
 mod packs_page;
 mod paint;
@@ -309,6 +310,7 @@ struct Launcher {
     /// When page switches last checked every account's sign-in.
     auth_checked: Option<Instant>,
     sign_in_screen: launcher_play::SignInScreen,
+    offline_dialog: offline_ui::OfflineDialog,
     sign_in_copies: owner_page::SignInCopies,
     auth_busy: HashMap<String, u64>,
     auth_next: u64,
@@ -460,6 +462,7 @@ fn menus() -> Vec<Menu> {
 mod startup;
 
 fn main() {
+    sunrise_launcher::offline::init_fork_defaults();
     let mut args = std::env::args_os().skip(1);
     if let Some(mode) = args.next() {
         #[cfg(target_os = "linux")]
