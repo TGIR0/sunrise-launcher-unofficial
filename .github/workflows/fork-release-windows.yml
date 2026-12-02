@@ -180,7 +180,7 @@ jobs:
         run: |
           set -euo pipefail
           COMMIT=$(git rev-parse --short=9 HEAD)
-          SIZE=$(python -c 'import pathlib; print(f"{pathlib.Path(\"out/sunrise-launcher-windows-x64.zip\").stat().st_size / 1024 / 1024:.2f} MiB")')
+          SIZE=$(python -c "import pathlib; p = pathlib.Path('out/sunrise-launcher-windows-x64.zip'); print(f'{p.stat().st_size / 1024 / 1024:.2f} MiB')")
           NOTES=$(cat <<EOF
           Unofficial Windows x64 portable build based on [sunrise-org/sunrise-launcher](https://github.com/sunrise-org/sunrise-launcher) (\`$BASE\`, commit \`$COMMIT\`).
 
