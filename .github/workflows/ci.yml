@@ -12,10 +12,6 @@ on:
         description: A fork's pull request whose head gets the full checks, on GitHub's runners, and `build` posted on it
         type: string
         default: ''
-      force_hosted:
-        description: Run on GitHub's runners even while Dyna's pool is leased
-        type: boolean
-        default: false
 
 permissions:
   contents: read
@@ -30,7 +26,7 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  # Decides on GitHub's runner, running none of the repository's code: whether the full checks run, on which commit, and whether that code may use Dyna's pool.
+  # Decides on GitHub's runner whether the full checks run and on which commit.
   route:
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -42,7 +38,6 @@ jobs:
       full: ${{ steps.route.outputs.full }}
       sha: ${{ steps.route.outputs.sha }}
       trusted: ${{ steps.route.outputs.trusted }}
-      runner: ${{ steps.route.outputs.runner }}
     steps:
       # Rust is pinned by the workflow's own revision (main's on a dispatch), never by the head a dispatch tests.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -63,9 +58,6 @@ jobs:
           EVENT: ${{ github.event_name }}
           HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
           PR: ${{ inputs.pr }}
-          FORCE_HOSTED: ${{ github.event_name == 'workflow_dispatch' && inputs.force_hosted }}
-          LEASE: ${{ vars.DYNA_CI_POOL_UNTIL }}
-          POOL: ${{ vars.SUNRISE_LAUNCHER_CI_RUNNER }}
         run: |
           full=true sha= trusted=true
           if [[ "$EVENT" == pull_request && "$HEAD_REPO" != "$GITHUB_REPOSITORY" ]]; then
@@ -78,21 +70,8 @@ jobs:
             [[ "$repo" != "$GITHUB_REPOSITORY" ]] || { echo "::error::#$PR is this repository's own: its own run checks its head, so re-run that"; exit 1; }
             trusted=false
           fi
-          # Dyna's pool only for this repository's own code, while SUNRISE_LAUNCHER_CI_RUNNER names it and its lease (DYNA_CI_POOL_UNTIL, Unix seconds) holds.
-          runner=ubuntu-24.04
-          if [[ "$trusted" == true && "$FORCE_HOSTED" != true && -n "$POOL" && "$LEASE" =~ ^[0-9]{1,12}$ ]] &&
-             [ "$LEASE" -gt "$(date +%s)" ]; then
-            runner=$POOL
-          fi
-          # Hosted is the agreed fallback, but a trusted run says why it left the pool.
-          if [[ "$trusted" == true && "$runner" != "$POOL" && "$FORCE_HOSTED" != true ]]; then
-            if [[ -z "$POOL" ]]; then why="vars.SUNRISE_LAUNCHER_CI_RUNNER is unset"
-            elif [[ ! "$LEASE" =~ ^[0-9]{1,12}$ ]]; then why="vars.DYNA_CI_POOL_UNTIL is unset or not Unix seconds"
-            else why="Dyna's lease ran out at $(date -u -d "@$LEASE" +%FT%TZ)"; fi
-            echo "::warning title=Linux on GitHub's runner::$why, so Linux runs on ubuntu-24.04"
-          fi
-          echo "full=$full sha=${sha:-the event commit} trusted=$trusted runner=$runner"
-          { echo "full=$full"; echo "sha=$sha"; echo "trusted=$trusted"; echo "runner=$runner"; } >> "$GITHUB_OUTPUT"
+          echo "full=$full sha=${sha:-the event commit} trusted=$trusted"
+          { echo "full=$full"; echo "sha=$sha"; echo "trusted=$trusted"; } >> "$GITHUB_OUTPUT"
 
   # The cheap checks every pull request gets, a fork's included: no build, GitHub's runner.
   format:
@@ -151,7 +130,7 @@ jobs:
           - { name: macos, os: macos-latest }
           # The launcher builds native mods for windows-gnu: registry_compile's tests emit metadata for it.
           - { name: windows, os: windows-latest, targets: x86_64-pc-windows-gnu }
-    runs-on: ${{ matrix.name == 'linux' && needs.route.outputs.runner || matrix.os }}
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     defaults:
       run:
@@ -162,9 +141,8 @@ jobs:
           # A dispatch with `pr`: that pull request's head; otherwise this event's commit.
           ref: ${{ needs.route.outputs.sha }}
           persist-credentials: false
-      # Dyna's runners carry these headers and Rust's caches already.
       - name: Linux headers GPUI links against
-        if: runner.os == 'Linux' && runner.environment == 'github-hosted'
+        if: runner.os == 'Linux'
         run: >-
           bash tools/ci/install_launcher_deps.sh libxkbcommon-x11-dev libwayland-dev libx11-xcb-dev
           libfontconfig-dev libvulkan-dev libasound2-dev libudev-dev
