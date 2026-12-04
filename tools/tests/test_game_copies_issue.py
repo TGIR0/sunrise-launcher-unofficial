@@ -98,7 +98,7 @@ class DriftIssue(unittest.TestCase):
         self.assertEqual(created["title"], "Game copies drifted")
         self.assertEqual(created["labels"], ["bug"])
         body = created["body"]
-        self.assertEqual(body.splitlines()[0], "> 🤖 Filed by Aria's agent swarm, Dyna, not by Aria.")
+        self.assertEqual(body.splitlines()[0], "> 🤖 Filed by sunrise-launcher daily CI.")
         for snippet in [self.pin, self.head, "`SAME_CODE` | `shared.rs` | `copy.rs`", "`SAME_ITEMS` | `shared.rs` | `other/copy.rs`"]:
             self.assertIn(snippet, body)
         self.assertIn(self.head[:7], body)

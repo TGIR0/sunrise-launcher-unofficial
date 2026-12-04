@@ -9,7 +9,7 @@ from pathlib import Path
 from urllib.request import Request, urlopen
 
 TITLE = "Game copies drifted"
-DISCLOSURE = "> 🤖 Filed by Aria's agent swarm, Dyna, not by Aria."
+DISCLOSURE = "> 🤖 Filed by sunrise-launcher daily CI."
 
 
 def github(method, path, payload=None):
