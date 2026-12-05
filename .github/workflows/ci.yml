@@ -216,7 +216,7 @@ jobs:
           # The Nightly players run, whichever it is today (#396 failed on its SDK), and a Dev build.
           - build: nightly
             channel: nightly
-          - build: dev-2026-12-02-814d486
+          - build: dev-2026-11-26-ba1f24e
             channel: dev
     defaults:
       run:
@@ -296,7 +296,7 @@ jobs:
         shell: bash
     env:
       SUNRISE_LAUNCHER_NO_SELF_UPDATE: "1"
-      BUILD: dev-2026-12-02-814d486
+      BUILD: dev-2026-11-26-ba1f24e
       SUNRISE_GITHUB_TOKEN: ${{ needs.route.outputs.trusted == 'true' && github.token || '' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
