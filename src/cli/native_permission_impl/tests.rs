@@ -29,7 +29,11 @@ fn developer_build(data: &std::path::Path) {
     let build = data.join("versions").join(TAG);
     let resources = build.join(".local/sunrise-client/26.3");
     fs::create_dir_all(&resources).unwrap();
-    fs::write(resources.join("sunrise-resources.json"), "{}").unwrap();
+    fs::write(
+        resources.join("sunrise-resources.json"),
+        r#"{"data_version":4700}"#,
+    )
+    .unwrap();
     fs::write(build.join(".installed"), []).unwrap();
     fs::write(
         build.join("developer.json"),
@@ -98,7 +102,10 @@ fn github_update_cli_checks_origin_but_needs_no_world_loss_flag_for_native() {
         name: "".into(),
         tag: Tag::compound([(
             "Data",
-            Tag::compound([("LevelName", Tag::String("Previous world".into()))]),
+            Tag::compound([
+                ("LevelName", Tag::String("Previous world".into())),
+                ("DataVersion", Tag::Int(4700)),
+            ]),
         )]),
     };
     fs::write(
