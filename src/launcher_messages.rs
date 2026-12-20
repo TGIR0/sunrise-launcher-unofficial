@@ -81,8 +81,10 @@ pub(crate) fn route_active_play_build_error(
 
 impl Launcher {
     pub(super) fn refresh_installed(&mut self) {
-        (self.installed, self.known_nightly) =
-            backend::play_installations(self.settings.selected.as_deref());
+        let (installed, _, known_installs_by_line) =
+            backend::play_installations_by_line(self.settings.selected.as_deref());
+        self.installed = installed;
+        self.known_installs_by_line = known_installs_by_line;
         self.refresh_open_storage_builds();
     }
 

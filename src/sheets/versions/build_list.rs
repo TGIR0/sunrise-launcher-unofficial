@@ -90,24 +90,134 @@ fn build(tag: &str, day: &str, installed: bool) -> Build {
     Build {
         tag: tag.to_owned(),
         name: build_name(tag),
-        about: sunrise_launcher::nightly::date_of(tag)
-            .or_else(|| backend::dev_date(tag))
-            .and_then(|_| tag.splitn(5, '-').nth(4))
+        about: crate::sheets::build_commit(tag)
             .map_or_else(|| day.to_owned(), sunrise_launcher::nightly::short_commit),
         installed,
     }
 }
 
-/// The list for `query`: the installed builds (`current` first), then the builds of `releases`
-/// that can be downloaded and aren't installed, under a heading per channel and month.
-/// `releases` is newest first, as it is listed. Every word of `query` has to be in a build's
-/// version, day or name.
+fn tag_line(tag: &str) -> Option<instances::GameLine> {
+    if native_mods::is_native(tag) {
+        if let Some(base) = crate::profile_builds::native_base(tag) {
+            return instances::GameLine::of_tag(&base);
+        }
+    }
+    instances::GameLine::of_tag(tag)
+}
+
+fn channel_rank(channel: Channel) -> u8 {
+    match channel {
+        Channel::Nightly => 0,
+        Channel::Stable => 1,
+        Channel::Dev => 2,
+    }
+}
+
+fn channel_title(channel: Channel) -> &'static str {
+    match channel {
+        Channel::Nightly => tr("Nightly"),
+        Channel::Stable => tr("Stable"),
+        Channel::Dev => tr("Dev"),
+    }
+}
+
+fn group_heading(line: Option<&instances::GameLine>, channel: Channel, year_month: &str) -> String {
+    let title = channel_title(channel);
+    let label = month(year_month);
+    match line {
+        Some(line) => trf(
+            "{game} · {channel} · {month}",
+            &[
+                ("game", line.as_str()),
+                ("channel", title),
+                ("month", &label),
+            ],
+        ),
+        None => trf(
+            "{channel} · {month}",
+            &[("channel", title), ("month", &label)],
+        ),
+    }
+}
+
+struct DownloadRow {
+    line: Option<instances::GameLine>,
+    channel: Channel,
+    year_month: String,
+    build: Build,
+    order: usize,
+}
+
+fn downloadable_lines(
+    releases: &[Release],
+    installed: &[String],
+    line_filter: Option<&instances::GameLine>,
+    include_dev: bool,
+    day_of: impl Fn(&str) -> String,
+    wanted: impl Fn(&Build, &str) -> bool,
+) -> Vec<Line> {
+    let mut rows: Vec<DownloadRow> = Vec::new();
+    for (order, r) in releases.iter().enumerate() {
+        if r.asset.is_none() || installed.contains(&r.tag) {
+            continue;
+        }
+        let Some(listed) = Channel::of_release(r) else {
+            continue;
+        };
+        if listed == Channel::Dev && !include_dev {
+            continue;
+        }
+        let release_line = r.game_line();
+        if line_filter.is_some_and(|filter| release_line.as_ref() != Some(filter)) {
+            continue;
+        }
+        let day = day_of(&r.tag);
+        let b = build(&r.tag, &day, false);
+        if !wanted(&b, &day) {
+            continue;
+        }
+        let year_month = day.get(..7).unwrap_or(&day).to_owned();
+        rows.push(DownloadRow {
+            line: release_line,
+            channel: listed,
+            year_month,
+            build: b,
+            order,
+        });
+    }
+    rows.sort_by(|a, b| {
+        b.line
+            .cmp(&a.line)
+            .then_with(|| channel_rank(a.channel).cmp(&channel_rank(b.channel)))
+            .then_with(|| b.year_month.cmp(&a.year_month))
+            .then_with(|| {
+                sunrise_launcher::backend::compare_game_versions(&b.build.tag, &a.build.tag)
+            })
+            .then_with(|| a.order.cmp(&b.order))
+    });
+    let mut out = Vec::new();
+    let mut heading = String::new();
+    for row in rows {
+        let under = group_heading(row.line.as_ref(), row.channel, &row.year_month);
+        if under != heading {
+            out.push(Line::Head(under.clone()));
+            heading = under;
+        }
+        out.push(Line::Build(row.build));
+    }
+    out
+}
+
+/// The list for `query`: the installed builds (`current` first), then downloadable builds of
+/// `releases` grouped by game line (newest first), channel, and month.
 pub(super) fn lines(
     releases: &[Release],
     installed: &[String],
     current: Option<&str>,
     channel: Channel,
     query: &str,
+    line_filter: Option<&instances::GameLine>,
+    show_dev: bool,
 ) -> Vec<Line> {
     let words: Vec<String> = query.split_whitespace().map(str::to_lowercase).collect();
     let day_of = |tag: &str| {
@@ -126,11 +236,11 @@ pub(super) fn lines(
         let hay = format!("{} {} {} {day}", b.tag, b.name, b.about).to_lowercase();
         words.iter().all(|w| hay.contains(w.as_str()))
     };
-    // Launcher releases are separate. Dev is opt-in, but keep a profile's exact current build
-    // visible even if it has another saved channel (for example, a copy of a Dev profile).
+    let include_dev = show_dev || channel == Channel::Dev;
     let game = |tag: &str| {
         !native_mods::is_native(tag)
-            && (channel == Channel::Dev || Some(tag) == current || backend::dev_date(tag).is_none())
+            && line_filter.is_none_or(|filter| tag_line(tag).as_ref() == Some(filter))
+            && (include_dev || Some(tag) == current || backend::dev_date(tag).is_none())
     };
     let mut out = Vec::new();
     let mut have: Vec<&String> = installed.iter().filter(|t| game(t)).collect();
@@ -149,38 +259,13 @@ pub(super) fn lines(
         out.push(Line::Head(tr("Installed").to_string()));
         out.extend(have);
     }
-    for (listed, title) in [
-        (Channel::Nightly, tr("Nightly")),
-        (Channel::Stable, tr("Stable")),
-        (Channel::Dev, tr("Dev")),
-    ] {
-        if listed == Channel::Dev && channel != Channel::Dev {
-            continue;
-        }
-        let mut heading = String::new();
-        for r in releases.iter().filter(|r| {
-            r.asset.is_some()
-                && Channel::of_release(r) == Some(listed)
-                && !installed.contains(&r.tag)
-        }) {
-            let day = day_of(&r.tag);
-            let b = build(&r.tag, &day, false);
-            if !wanted(&b, &day) {
-                continue;
-            }
-            let under = trf(
-                "{channel} · {month}",
-                &[
-                    ("channel", title),
-                    ("month", &month(day.get(..7).unwrap_or(&day))),
-                ],
-            );
-            if under != heading {
-                out.push(Line::Head(under.clone()));
-                heading = under;
-            }
-            out.push(Line::Build(b));
-        }
-    }
+    out.extend(downloadable_lines(
+        releases,
+        installed,
+        line_filter,
+        include_dev,
+        day_of,
+        wanted,
+    ));
     out
 }

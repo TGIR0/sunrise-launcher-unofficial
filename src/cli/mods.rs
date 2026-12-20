@@ -253,14 +253,23 @@ impl Scope {
             ModsCmd::Search { .. } => backend::game_home(),
             _ => instance.home.clone(),
         };
-        // The Minecraft version the instance's own build plays (its pinned build), else the launcher's.
-        let game = backend::played_version_id_by(instance.version.as_deref());
+        let game = profile_game_version(&instance);
         Ok(Scope {
             instance,
             home,
             game,
         })
     }
+}
+
+pub(super) fn profile_game_version(instance: &instances::Instance) -> String {
+    let resolved_tag = sunrise_launcher::managed_play::display_active(&instance.home)
+        .ok()
+        .flatten()
+        .map(|active| active.base().to_owned())
+        .or_else(|| instance.version.clone())
+        .or_else(|| instance.resolve_version(None).ok());
+    backend::played_version_id_for_line(resolved_tag.as_deref(), &instance.game_line)
 }
 
 fn entry_json(e: &installed::Entry) -> serde_json::Value {

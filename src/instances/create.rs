@@ -248,9 +248,11 @@ pub(super) fn create_with_publish(
     choices.icon = from.and_then(|f| f.icon.clone());
     choices.group = from.and_then(|f| f.group.clone());
     choices.channel = Some(Channel::Stable);
+    choices.game_line = from.map(|f| f.game_line.clone());
     choose(&mut choices);
     if let Some(active) = &active {
         choices.version = Some(active.base().to_owned());
+        choices.game_line = GameLine::of_tag(active.base()).or(choices.game_line);
     }
     let bytes = serde_json::to_vec(&choices).map_err(|e| e.to_string())?;
     fs::write(contents.join(INITIAL), bytes).map_err(create_error)?;

@@ -16,6 +16,15 @@ impl Launcher {
         self.servers.text(Field::InstanceGroup).set(String::new());
         self.focus_handle(Field::InstanceName, cx);
         self.servers.focus_soon = Some(Field::InstanceName);
+        let game_line = self
+            .selected_instance()
+            .map(|i| i.game_line.clone())
+            .unwrap_or_default();
+        let channel = if self.stable_available_for_line(&game_line) {
+            Channel::Stable
+        } else {
+            Channel::Nightly
+        };
         self.instances.dialog = Some(InstanceDialog {
             editing: None,
             copy: None,
@@ -25,11 +34,8 @@ impl Launcher {
             error: None,
             busy: false,
             pin: None,
-            channel: if self.stable_available() {
-                Channel::Stable
-            } else {
-                Channel::Nightly
-            },
+            channel,
+            game_line,
             discarding: false,
         });
         cx.notify();
@@ -56,6 +62,7 @@ impl Launcher {
             busy: false,
             pin: target.version.clone(),
             channel: target.channel,
+            game_line: target.game_line.clone(),
             discarding: false,
         });
         cx.notify();
@@ -80,6 +87,7 @@ impl Launcher {
             d.pin.clone(),
             d.error.clone(),
         );
+        let game_line = d.game_line.clone();
         let editing = d.editing.is_some();
         let discarding = d.discarding;
         let picture_focus = d.picture_focus.clone();
@@ -91,13 +99,13 @@ impl Launcher {
             .map(|c| c.preview.clone());
         let p = palette();
         let name = self.servers.value(Field::InstanceName).trim().to_owned();
-        let tags = self.profile_build_choices(channel);
+        let tags = self.profile_build_choices_for_line(&game_line, channel);
         // An edit saves only once something in it changed, as its Save says.
         let ready = !name.is_empty() && !busy && (!editing || self.sheet_changed());
         let current = bound
             .clone()
             .or_else(|| {
-                self.target_version(pin.as_ref(), channel)
+                self.target_version_for_line(&game_line, pin.as_ref(), channel)
                     .map(|tag| self.version_label(tag))
             })
             .unwrap_or_else(|| {
@@ -225,6 +233,15 @@ impl Launcher {
             );
         if editing {
             // The build is Home's picker's to change; this dialog keeps the saved one.
+            form = form.child(tr("Minecraft version")).child(
+                div()
+                    .text_size(px(tokens::SMALL))
+                    .text_color(rgb(p.muted))
+                    .child(trf(
+                        "Minecraft {version}",
+                        &[("version", game_line.as_str())],
+                    )),
+            );
         } else if let Some(build) = bound.as_deref() {
             form = form
                 .child(tr("Game build"))
@@ -233,6 +250,15 @@ impl Launcher {
                     &[("build", build)],
                 )));
         } else {
+            let lines = backend::available_game_lines(
+                self.game_releases(),
+                &self.installed,
+                Some(&game_line),
+            );
+            let stable_available = self.stable_available_for_line(&game_line);
+            let dev_empty = self
+                .profile_build_choices_for_line(&game_line, Channel::Dev)
+                .is_empty();
             let mut channels = row().flex_wrap();
             for (id, c, label) in [
                 ("new-stable", Channel::Stable, tr("Stable")),
@@ -241,8 +267,8 @@ impl Launcher {
             ] {
                 // A channel with no build to follow can't be chosen.
                 let none = match c {
-                    Channel::Stable => !self.stable_available(),
-                    Channel::Dev => self.profile_build_choices(Channel::Dev).is_empty(),
+                    Channel::Stable => !stable_available,
+                    Channel::Dev => dev_empty,
                     Channel::Nightly => false,
                 };
                 let b = button(id, label).when(c == channel, |d| {
@@ -261,7 +287,9 @@ impl Launcher {
                 });
             }
             let hint = match channel {
-                Channel::Stable if !self.stable_available() => Some(tr("No Stable build yet.")),
+                Channel::Stable if !stable_available => {
+                    Some(tr("No Stable build yet. Plays Nightly until there is one."))
+                }
                 Channel::Dev if tags.is_empty() => Some(tr("No Dev build yet.")),
                 _ => None,
             };
@@ -314,6 +342,7 @@ impl Launcher {
                 );
             }
             form = form
+                .child(self.profile_line_selector(&lines, &game_line, cx))
                 .child(channels)
                 .children(hint.map(|hint| {
                     div()
@@ -332,33 +361,53 @@ impl Launcher {
             let option = button(id, label).when(copy == duplicate, |d| {
                 d.bg(rgb(p.selected)).border_color(rgb(p.accent_ink))
             });
-            start = start.child(match copy_lock.filter(|_| duplicate) {
-                Some(why) => option
-                    .opacity(0.45)
-                    .tab_stop(false)
-                    .cursor_default()
-                    .tooltip(crate::glass_ui::tip(why)),
-                None => option.on_click(cx.listener(move |this, _, _, cx| {
-                    let preview = if duplicate {
-                        this.selected_instance()
-                            .ok_or_else(|| tr("Select a Sunrise profile first.").to_string())
-                            .and_then(instances::CopyPreview::read)
-                            .map(Some)
-                    } else {
-                        Ok(None)
-                    };
-                    if let Some(d) = this.instances.dialog.as_mut().filter(|d| !d.busy) {
-                        match preview {
-                            Ok(copy) => {
-                                d.copy = copy;
-                                d.error = None;
+            start =
+                start.child(match copy_lock.filter(|_| duplicate) {
+                    Some(why) => option
+                        .opacity(0.45)
+                        .tab_stop(false)
+                        .cursor_default()
+                        .tooltip(crate::glass_ui::tip(why)),
+                    None => {
+                        option.on_click(cx.listener(move |this, _, _, cx| {
+                            let selected_line = duplicate
+                                .then(|| this.selected_instance().map(|i| i.game_line.clone()))
+                                .flatten();
+                            let preview = if duplicate {
+                                this.selected_instance()
+                                    .ok_or_else(|| {
+                                        tr("Select a Sunrise profile first.").to_string()
+                                    })
+                                    .and_then(instances::CopyPreview::read)
+                                    .map(Some)
+                            } else {
+                                Ok(None)
+                            };
+                            if let Some(d) = this.instances.dialog.as_mut().filter(|d| !d.busy) {
+                                match preview {
+                                    Ok(copy) => {
+                                        if let Some(line) =
+                                            crate::instances_page::resolve_new_game_line(
+                                                copy.as_ref()
+                                                    .and_then(instances::CopyPreview::base),
+                                                selected_line,
+                                            )
+                                        {
+                                            d.game_line = line;
+                                        }
+                                        if duplicate || d.copy.is_some() {
+                                            d.pin = None;
+                                        }
+                                        d.copy = copy;
+                                        d.error = None;
+                                    }
+                                    Err(error) => d.error = Some(error),
+                                }
                             }
-                            Err(error) => d.error = Some(error),
-                        }
+                            cx.notify();
+                        }))
                     }
-                    cx.notify();
-                })),
-            });
+                });
         }
         let mut icons = row().flex_wrap().child(
             button("new-mark", tr("Sunrise"))
@@ -496,5 +545,38 @@ impl Launcher {
                 }))
             }),
         )
+    }
+
+    fn profile_line_selector(
+        &self,
+        lines: &[instances::GameLine],
+        selected: &instances::GameLine,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let p = palette();
+        let mut row = div().flex().items_center().flex_wrap().gap(px(8.));
+        for (idx, line) in lines.iter().enumerate() {
+            let choice = line.clone();
+            let label = line.as_str().to_owned();
+            row = row.child(
+                button(ElementId::named_usize("new-line", idx), label)
+                    .when(line == selected, |d| {
+                        d.bg(rgb(p.selected)).border_color(rgb(p.accent_ink))
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if let Some(d) = this.instances.dialog.as_mut().filter(|d| !d.busy) {
+                            d.game_line = choice.clone();
+                            d.pin = None;
+                        }
+                        cx.notify();
+                    })),
+            );
+        }
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(6.))
+            .child(tr("Minecraft version"))
+            .child(row)
     }
 }

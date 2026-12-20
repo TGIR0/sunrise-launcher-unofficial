@@ -4,10 +4,15 @@ use super::*;
 fn confirmation_names_the_picked_build_only_when_switching() {
     let current = "dev-2026-11-22-7cfdf81";
     let picked = "nightly-2026-11-20-aaaaaaa";
+    let picked_2641 = "26.4.1-0.1.0";
     assert_eq!(confirm_label(current, Some(current)), "Keep this build");
     assert_eq!(
         confirm_label(picked, Some(current)),
-        "Switch to Nightly · Nov 20"
+        "Switch to 26.3 · Nightly Nov 20"
+    );
+    assert_eq!(
+        confirm_label(picked_2641, Some(current)),
+        "Switch to 26.4.1 · Stable 0.1.0"
     );
 }
 
@@ -243,13 +248,32 @@ fn only_current_nightly_and_stable_builds_have_published_rows() {
         },
     ];
     assert_eq!(
-        shape(&lines(&releases, &[], None, Channel::Nightly, "")),
-        ["# Nightly · November 2026", "nightly-2026-11-17-aaaaaaa",]
+        shape(&lines(
+            &releases,
+            &[],
+            None,
+            Channel::Nightly,
+            "",
+            None,
+            false
+        )),
+        [
+            "# 26.3 · Nightly · November 2026",
+            "nightly-2026-11-17-aaaaaaa"
+        ]
     );
     releases.push(release("26.3-0.1.0", "2026-10-01", false));
     assert_eq!(
-        shape(&lines(&releases, &[], None, Channel::Nightly, "26.3-0.1.0")),
-        ["# Stable · October 2026", "26.3-0.1.0"]
+        shape(&lines(
+            &releases,
+            &[],
+            None,
+            Channel::Nightly,
+            "26.3-0.1.0",
+            None,
+            false,
+        )),
+        ["# 26.3 · Stable · October 2026", "26.3-0.1.0"]
     );
 }
 
@@ -263,10 +287,39 @@ fn dev_versions_are_listed_only_after_opt_in() {
         ..release(tag, "2026-11-22", false)
     }];
     let installed = [pruned.to_owned()];
-    assert!(lines(&releases, &installed, None, Channel::Stable, "").is_empty());
+    assert!(lines(
+        &releases,
+        &installed,
+        None,
+        Channel::Stable,
+        "",
+        None,
+        false
+    )
+    .is_empty());
     assert_eq!(
-        shape(&lines(&releases, &installed, None, Channel::Dev, "")),
-        ["# Installed", pruned, "# Dev · November 2026", tag]
+        shape(&lines(
+            &releases,
+            &installed,
+            None,
+            Channel::Dev,
+            "",
+            None,
+            false
+        )),
+        ["# Installed", pruned, "# 26.3 · Dev · November 2026", tag]
+    );
+    assert_eq!(
+        shape(&lines(
+            &releases,
+            &installed,
+            None,
+            Channel::Stable,
+            "",
+            None,
+            true
+        )),
+        ["# Installed", pruned, "# 26.3 · Dev · November 2026", tag]
     );
 }
 
@@ -287,6 +340,8 @@ fn installed_builds_lead_then_the_rest_by_channel_and_month() {
         Some("nightly-2026-11-16-bbbbbbb"),
         Channel::Nightly,
         "",
+        None,
+        false,
     );
     assert_eq!(
         shape(&all),
@@ -295,17 +350,28 @@ fn installed_builds_lead_then_the_rest_by_channel_and_month() {
             // The build kept or played leads, whatever its date.
             "nightly-2026-11-16-bbbbbbb",
             "nightly-2026-11-17-aaaaaaa",
-            "# Nightly · October 2026",
+            "# 26.3 · Nightly · October 2026",
             "nightly-2026-10-30-ccccccc",
-            "# Stable · October 2026",
+            "# 26.3 · Stable · October 2026",
             "26.3-0.1.0",
         ]
     );
     // A commit or a day finds its build; a heading with nothing under it is gone.
-    let found = lines(&releases, &installed, None, Channel::Nightly, "ccccccc");
+    let found = lines(
+        &releases,
+        &installed,
+        None,
+        Channel::Nightly,
+        "ccccccc",
+        None,
+        false,
+    );
     assert_eq!(
         shape(&found),
-        ["# Nightly · October 2026", "nightly-2026-10-30-ccccccc"]
+        [
+            "# 26.3 · Nightly · October 2026",
+            "nightly-2026-10-30-ccccccc"
+        ]
     );
     assert_eq!(
         shape(&lines(
@@ -313,9 +379,145 @@ fn installed_builds_lead_then_the_rest_by_channel_and_month() {
             &installed,
             None,
             Channel::Nightly,
-            "nov 17"
+            "nov 17",
+            None,
+            false,
         ))
         .len(),
         2
+    );
+}
+
+#[test]
+fn multiline_filtering_grouping_commit_extraction_and_dev_toggle() {
+    let l264 = instances::GameLine::parse("26.4").unwrap();
+    let l2641 = instances::GameLine::parse("26.4.1").unwrap();
+    let releases = [
+        release("26.3-0.1.0", "2026-12-18", false),
+        Release {
+            nightly: Some("nightly-26.4".into()),
+            ..release("nightly-26.4-2026-12-20-1a2b3c4", "2026-12-20", false)
+        },
+        Release {
+            nightly: Some("nightly-26.4".into()),
+            ..release("nightly-26.4-2026-12-19", "2026-12-19", false)
+        },
+        release("26.4-0.1.0", "2026-12-20", false),
+        Release {
+            prerelease: true,
+            nightly: Some("dev-26.4.1-2026-12-20-2b3c4d5".into()),
+            ..release("dev-26.4.1-2026-12-20-2b3c4d5", "2026-12-20", false)
+        },
+        release("26.4.1-0.1.0", "2026-12-21", false),
+        Release {
+            nightly: Some("nightly-26.4.1".into()),
+            ..release("nightly-26.4.1", "2026-12-21", false)
+        },
+    ];
+    let installed = [
+        "nightly-26.4-2026-12-17-9999999".to_owned(),
+        "nightly-2026-12-16-8888888".to_owned(),
+    ];
+
+    let all_with_dev = lines(&releases, &installed, None, Channel::Stable, "", None, true);
+    assert_eq!(
+        shape(&all_with_dev),
+        [
+            "# Installed",
+            "nightly-26.4-2026-12-17-9999999",
+            "nightly-2026-12-16-8888888",
+            "# 26.4.1 · Nightly · December 2026",
+            "nightly-26.4.1",
+            "# 26.4.1 · Stable · December 2026",
+            "26.4.1-0.1.0",
+            "# 26.4.1 · Dev · December 2026",
+            "dev-26.4.1-2026-12-20-2b3c4d5",
+            "# 26.4 · Nightly · December 2026",
+            "nightly-26.4-2026-12-20-1a2b3c4",
+            "nightly-26.4-2026-12-19",
+            "# 26.4 · Stable · December 2026",
+            "26.4-0.1.0",
+            "# 26.3 · Stable · December 2026",
+            "26.3-0.1.0",
+        ]
+    );
+    fn about_of<'a>(rows: &'a [Line], tag: &str) -> Option<&'a str> {
+        rows.iter().find_map(|line| match line {
+            Line::Build(b) if b.tag == tag => Some(b.about.as_str()),
+            _ => None,
+        })
+    }
+    assert_eq!(
+        about_of(&all_with_dev, "nightly-26.4-2026-12-20-1a2b3c4"),
+        Some("1a2b3c4")
+    );
+    assert_eq!(
+        about_of(&all_with_dev, "dev-26.4.1-2026-12-20-2b3c4d5"),
+        Some("2b3c4d5")
+    );
+    assert_eq!(
+        about_of(&all_with_dev, "nightly-26.4-2026-12-19"),
+        Some("2026-12-19")
+    );
+
+    let only_264 = lines(
+        &releases,
+        &installed,
+        None,
+        Channel::Stable,
+        "",
+        Some(&l264),
+        false,
+    );
+    assert_eq!(
+        shape(&only_264),
+        [
+            "# Installed",
+            "nightly-26.4-2026-12-17-9999999",
+            "# 26.4 · Nightly · December 2026",
+            "nightly-26.4-2026-12-20-1a2b3c4",
+            "nightly-26.4-2026-12-19",
+            "# 26.4 · Stable · December 2026",
+            "26.4-0.1.0",
+        ]
+    );
+
+    let only_2641_no_dev = lines(
+        &releases,
+        &installed,
+        None,
+        Channel::Stable,
+        "",
+        Some(&l2641),
+        false,
+    );
+    assert_eq!(
+        shape(&only_2641_no_dev),
+        [
+            "# 26.4.1 · Nightly · December 2026",
+            "nightly-26.4.1",
+            "# 26.4.1 · Stable · December 2026",
+            "26.4.1-0.1.0",
+        ]
+    );
+    let only_2641_dev = lines(
+        &releases,
+        &installed,
+        None,
+        Channel::Stable,
+        "",
+        Some(&l2641),
+        true,
+    );
+    assert_eq!(
+        shape(&only_2641_dev),
+        [
+            "# 26.4.1 · Nightly · December 2026",
+            "nightly-26.4.1",
+            "# 26.4.1 · Stable · December 2026",
+            "26.4.1-0.1.0",
+            "# 26.4.1 · Dev · December 2026",
+            "dev-26.4.1-2026-12-20-2b3c4d5",
+        ]
     );
 }

@@ -745,27 +745,15 @@ impl Launcher {
             .as_deref()
             .filter(|t| native_mods::is_native(t))
             .and_then(crate::profile_builds::native_base);
-        let build = version.as_ref().map_or_else(
-            // Dev never falls back to another channel, so say why it has nothing to play: the
-            // build list is still on its way or didn't load, else the channel has no build yet
-            // (sunrise-org/sunrise-launcher#417).
-            || match (instance.channel, &self.releases) {
-                (instances::Channel::Dev, Load::Loading) => tr("Dev · finding builds…").into(),
-                (instances::Channel::Dev, Load::Failed(_)) => tr("Dev · builds didn't load").into(),
-                (instances::Channel::Dev, Load::Ready(_)) => tr("Dev · no build yet").into(),
-                _ => tr("Sunrise").into(),
-            },
-            |tag| {
-                let shown = base.as_deref().unwrap_or(tag);
-                // A Nightly or Dev build says how long ago it came out, as the menu does.
-                match (crate::sheets::dated_channel(shown), self.build_when(shown)) {
-                    (Some(channel), Some(when)) => trf(
-                        "{channel} · {version}",
-                        &[("channel", channel), ("version", &when)],
-                    ),
-                    _ => self.version_label(shown),
-                }
-            },
+        let shown = base.as_deref().or(version.as_deref());
+        let when = shown.and_then(|s| self.build_when(s));
+        let build = build_picker_label(
+            shown,
+            &instance.game_line,
+            instance.channel,
+            &self.releases,
+            when.as_deref(),
+            |s| self.version_label(s),
         );
         let at = self.ui.home.picker.clone();
         div()
@@ -824,6 +812,8 @@ impl Launcher {
             )
             .on_click(cx.listener(|this, _, _, cx| {
                 if !this.launch_busy() && this.client.is_none() {
+                    this.ui.sheets.build_menu_line =
+                        this.selected_instance().map(|i| i.game_line.clone());
                     this.open_sheet(Sheet::Build);
                 }
                 cx.notify();
@@ -1051,6 +1041,38 @@ impl Launcher {
     /// build and trust gates before the game starts.
     pub(crate) fn play_to(&mut self, flag: &'static str, value: String) {
         self.play_game(launcher_play::PlayDestination::Quick(flag, value));
+    }
+}
+
+fn build_picker_label(
+    shown: Option<&str>,
+    profile_line: &instances::GameLine,
+    channel: instances::Channel,
+    releases: &Load<Vec<Release>>,
+    when: Option<&str>,
+    fallback_label: impl FnOnce(&str) -> String,
+) -> String {
+    match shown {
+        None => match (channel, releases) {
+            (instances::Channel::Dev, Load::Loading) => tr("Dev · finding builds…").into(),
+            (instances::Channel::Dev, Load::Failed(_)) => tr("Dev · builds didn't load").into(),
+            (instances::Channel::Dev, Load::Ready(_)) => tr("Dev · no build yet").into(),
+            _ => trf("{game} · Sunrise", &[("game", profile_line.as_str())]),
+        },
+        Some(shown) => {
+            let line = instances::GameLine::of_tag(shown).unwrap_or_else(|| profile_line.clone());
+            match (crate::sheets::dated_channel(shown), when) {
+                (Some(channel), Some(when)) => trf(
+                    "{game} · {channel} · {when}",
+                    &[
+                        ("game", line.as_str()),
+                        ("channel", channel),
+                        ("when", when),
+                    ],
+                ),
+                _ => fallback_label(shown),
+            }
+        }
     }
 }
 

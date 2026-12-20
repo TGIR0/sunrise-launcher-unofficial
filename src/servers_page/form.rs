@@ -235,13 +235,27 @@ impl Launcher {
 
     /// A player's face, from the default skin their UUID picks (the server knows no other).
     pub(super) fn head(&mut self, uuid: &str, size: f32) -> Div {
-        let resources = servers::game_files(&servers::runtime_root(), "26.3");
-        let face = self
+        let cached = self
             .servers
             .faces
-            .entry(uuid.to_string())
-            .or_insert_with(|| heads::default_face(&resources, uuid))
-            .clone();
+            .get(uuid)
+            .and_then(Option::as_ref)
+            .cloned();
+        let face = if cached.is_some() {
+            cached
+        } else {
+            let resources = {
+                let preferred = self
+                    .selected_instance()
+                    .map(|instance| instance.game_line.as_str());
+                servers::runtime_game_files(preferred)
+            };
+            let loaded = resources.and_then(|dir| heads::default_face(&dir, uuid));
+            if loaded.is_some() {
+                self.servers.faces.insert(uuid.to_string(), loaded.clone());
+            }
+            loaded
+        };
         let cell = size / 8.;
         let mut d = div()
             .flex_none()

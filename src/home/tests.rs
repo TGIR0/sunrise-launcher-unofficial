@@ -36,6 +36,97 @@ fn a_long_list_builds_the_rows_near_the_view() {
     assert_eq!(near(300, 4, 196., (1960., 2360.)), 28..64);
 }
 
+#[test]
+fn build_picker_label_shows_game_line_channel_and_age() {
+    let l263 = instances::GameLine::parse("26.3").unwrap();
+    let l264 = instances::GameLine::parse("26.4").unwrap();
+    let l2641 = instances::GameLine::parse("26.4.1").unwrap();
+    let ready = Load::Ready(Vec::new());
+    let fallback = crate::sheets::build_name;
+
+    assert_eq!(
+        build_picker_label(
+            Some("nightly-26.4-2026-12-20-1a2b3c4"),
+            &l263,
+            instances::Channel::Nightly,
+            &ready,
+            Some("2 hours ago"),
+            fallback,
+        ),
+        "26.4 · Nightly · 2 hours ago"
+    );
+    assert_eq!(
+        build_picker_label(
+            Some("dev-26.4.1-2026-12-20-2b3c4d5"),
+            &l2641,
+            instances::Channel::Dev,
+            &ready,
+            Some("today"),
+            fallback,
+        ),
+        "26.4.1 · Dev · today"
+    );
+    assert_eq!(
+        build_picker_label(
+            Some("nightly-26.4-2026-12-20-1a2b3c4"),
+            &l264,
+            instances::Channel::Nightly,
+            &ready,
+            None,
+            fallback,
+        ),
+        "26.4 · Nightly Dec 20"
+    );
+    assert_eq!(
+        build_picker_label(
+            Some("26.4.1-0.1.0"),
+            &l2641,
+            instances::Channel::Stable,
+            &ready,
+            Some("2 hours ago"),
+            fallback,
+        ),
+        "26.4.1 · Stable 0.1.0"
+    );
+    assert_eq!(
+        build_picker_label(
+            None,
+            &l264,
+            instances::Channel::Stable,
+            &ready,
+            None,
+            fallback
+        ),
+        "26.4 · Sunrise"
+    );
+    assert_eq!(
+        build_picker_label(
+            None,
+            &l264,
+            instances::Channel::Dev,
+            &Load::Loading,
+            None,
+            fallback
+        ),
+        "Dev · finding builds…"
+    );
+    assert_eq!(
+        build_picker_label(
+            None,
+            &l264,
+            instances::Channel::Dev,
+            &Load::Failed("offline".into()),
+            None,
+            fallback,
+        ),
+        "Dev · builds didn't load"
+    );
+    assert_eq!(
+        build_picker_label(None, &l264, instances::Channel::Dev, &ready, None, fallback),
+        "Dev · no build yet"
+    );
+}
+
 /// Runs `test` again in a child process with scratch homes, as the other window tests do:
 /// `None` here, the scratch root in the child.
 #[cfg(debug_assertions)]

@@ -29,15 +29,30 @@ pub(crate) fn installed_until(cancel: &crate::storage::Cancel) -> Option<Vec<Str
 
 /// Installed versions and the newest installed Nightly known to be current, for Play.
 pub fn play_installations(selected: Option<&str>) -> (Vec<String>, Option<String>) {
-    play_installations_until(selected, &crate::storage::Cancel::default())
+    let (installed, nightly, _) =
+        play_installations_by_line_until(selected, &crate::storage::Cancel::default())
+            .expect("uncancellable play installations");
+    (installed, nightly)
+}
+
+/// Installed versions, newest current Nightly, and per-line Nightly map in one snapshot pass.
+pub type PlayInstallations = (
+    Vec<String>,
+    Option<String>,
+    std::collections::BTreeMap<crate::instances::GameLine, String>,
+);
+
+/// Installed versions, newest current Nightly, and per-line Nightly map in one snapshot pass.
+pub fn play_installations_by_line(selected: Option<&str>) -> PlayInstallations {
+    play_installations_by_line_until(selected, &crate::storage::Cancel::default())
         .expect("uncancellable play installations")
 }
 
-/// Like [`play_installations`], stopping early when `cancel` is set during version discovery.
-pub(crate) fn play_installations_until(
+/// Like [`play_installations_by_line`], stopping early when `cancel` is set during version discovery.
+pub(crate) fn play_installations_by_line_until(
     selected: Option<&str>,
     cancel: &crate::storage::Cancel,
-) -> Option<(Vec<String>, Option<String>)> {
+) -> Option<PlayInstallations> {
     if cancel.is_cancelled() {
         return None;
     }
@@ -47,7 +62,8 @@ pub(crate) fn play_installations_until(
         return None;
     }
     let nightly = crate::nightly::known_install(&versions, &installed, selected).cloned();
-    Some((installed, nightly))
+    let by_line = crate::nightly::known_installs_by_line(&versions, &installed, selected);
+    Some((installed, nightly, by_line))
 }
 
 /// Accept each line's current rolling Nightly as offline evidence when installed on its newest date.

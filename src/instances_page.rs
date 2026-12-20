@@ -26,6 +26,8 @@ pub(super) struct InstanceDialog {
     pub(super) pin: Option<String>,
     /// The builds "latest" follows (`Instance::channel`).
     pub(super) channel: instances::Channel,
+    /// The Minecraft game line chosen for a new profile (`Instance::game_line`).
+    pub(crate) game_line: instances::GameLine,
     /// The sheet was closed with edits not saved: asking whether to drop them.
     pub(super) discarding: bool,
 }
@@ -134,7 +136,10 @@ impl Launcher {
 
     /// The Minecraft version `instance`'s own build plays: what its mods and packs are for.
     pub(super) fn game_of(&self, instance: &Instance) -> String {
-        backend::played_version_id_by(self.version_of(instance).map(String::as_str))
+        backend::played_version_id_for_line(
+            self.version_of(instance).map(String::as_str),
+            &instance.game_line,
+        )
     }
 
     /// The Minecraft version the Mods page installs and updates for: the selected instance's build, else the launcher's.
@@ -236,6 +241,7 @@ impl Launcher {
         };
         let icon = d.icon.clone();
         let (pin, channel) = (d.pin.clone(), d.channel);
+        let game_line = d.game_line.clone();
         let picture = d
             .picture
             .as_ref()
@@ -243,6 +249,10 @@ impl Launcher {
         let editing = d.editing.clone();
         let edited = editing.is_some();
         let copy = d.copy.clone();
+        let copy_base = copy
+            .as_ref()
+            .and_then(instances::CopyPreview::base)
+            .map(str::to_owned);
         // The picture choice this save keeps: once kept, it is no longer an unsaved edit.
         let sent_picture = picture.clone();
         let Some(d) = self.instances.dialog.as_mut() else {
@@ -261,6 +271,7 @@ impl Launcher {
                 }
                 m.version = pin;
                 m.channel = Some(channel);
+                apply_new_game_line(m, game_line, copy_base.as_deref(), edited);
             };
             let Some(id) = editing else {
                 // Carry the selected folder's identity into the worker rather than looking it
@@ -329,5 +340,93 @@ impl Launcher {
             });
         })
         .detach();
+    }
+}
+
+fn apply_new_game_line(
+    meta: &mut instances::Meta,
+    game_line: instances::GameLine,
+    copy_base: Option<&str>,
+    editing: bool,
+) {
+    if !editing {
+        meta.game_line = Some(
+            resolve_new_game_line(copy_base, Some(game_line))
+                .unwrap_or_else(instances::GameLine::legacy),
+        );
+    }
+}
+
+pub(crate) fn resolve_new_game_line(
+    copy_base: Option<&str>,
+    fallback_line: Option<instances::GameLine>,
+) -> Option<instances::GameLine> {
+    copy_base
+        .and_then(instances::GameLine::of_tag)
+        .or(fallback_line)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{apply_new_game_line, resolve_new_game_line};
+    use sunrise_launcher::instances::{GameLine, Meta};
+
+    fn line(raw: &str) -> GameLine {
+        GameLine::parse(raw).unwrap()
+    }
+
+    #[test]
+    fn resolve_new_game_line_prefers_active_base_over_fallback() {
+        assert_eq!(
+            resolve_new_game_line(Some("26.4.1-0.1.0"), Some(line("26.3"))),
+            Some(line("26.4.1"))
+        );
+        assert_eq!(
+            resolve_new_game_line(Some("v2026.10.19"), Some(line("26.4"))),
+            Some(line("26.4"))
+        );
+        assert_eq!(
+            resolve_new_game_line(None, Some(line("26.4"))),
+            Some(line("26.4"))
+        );
+        assert_eq!(resolve_new_game_line(None, None), None);
+    }
+
+    #[test]
+    fn new_profile_persists_selected_or_copied_game_line_and_edit_preserves_existing() {
+        let mut created = Meta::default();
+        apply_new_game_line(&mut created, line("26.4"), None, false);
+        assert_eq!(created.game_line, Some(line("26.4")));
+
+        let mut copied_with_base = Meta::default();
+        apply_new_game_line(
+            &mut copied_with_base,
+            line("26.3"),
+            Some("26.4.1-0.1.0"),
+            false,
+        );
+        assert_eq!(copied_with_base.game_line, Some(line("26.4.1")));
+
+        let mut copied_with_legacy_base = Meta::default();
+        apply_new_game_line(
+            &mut copied_with_legacy_base,
+            line("26.4"),
+            Some("v2026.10.19"),
+            false,
+        );
+        assert_eq!(copied_with_legacy_base.game_line, Some(line("26.4")));
+
+        let mut copied_unplayed = Meta::default();
+        apply_new_game_line(&mut copied_unplayed, line("26.4.1"), None, false);
+        assert_eq!(copied_unplayed.game_line, Some(line("26.4.1")));
+
+        let mut edited = Meta::default();
+        edited.game_line = Some(line("26.4"));
+        apply_new_game_line(&mut edited, line("26.3"), Some("26.4.1-0.1.0"), true);
+        assert_eq!(edited.game_line, Some(line("26.4")));
+
+        let mut edited_unset = Meta::default();
+        apply_new_game_line(&mut edited_unset, line("26.4.1"), None, true);
+        assert_eq!(edited_unset.game_line, None);
     }
 }

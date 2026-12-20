@@ -15,6 +15,15 @@ pub(super) enum InstanceCmd {
         /// The profile to copy (its name or id)
         #[arg(long)]
         copy: Option<String>,
+        /// Minecraft version line (e.g. 26.3, 26.4, 26.4.1)
+        #[arg(long)]
+        game: Option<String>,
+        /// Release channel to follow (stable, nightly, or dev)
+        #[arg(long)]
+        channel: Option<String>,
+        /// Pin a specific Sunrise build tag (e.g. 26.4-0.1.0, nightly-26.4-2026-12-20-1a2b3c4)
+        #[arg(long)]
+        version: Option<String>,
     },
     /// Rename a profile (its folder stays)
     Rename { instance: String, name: String },
@@ -99,7 +108,13 @@ pub(super) fn instance(action: InstanceCmd, as_json: bool) -> Result<(), Error> 
     match action {
         InstanceCmd::List => list(as_json)?,
         InstanceCmd::Show { profile } => show(profile, as_json)?,
-        InstanceCmd::Create { name, copy } => changed(instances::create(&name, copy.as_deref())?),
+        InstanceCmd::Create {
+            name,
+            copy,
+            game,
+            channel,
+            version,
+        } => changed(create_instance(name, copy, game, channel, version)?),
         InstanceCmd::Delete { instance } => {
             let gone = instances::delete(&instance)?;
             match as_json {
@@ -198,10 +213,171 @@ pub(super) struct LaunchArgs {
     dedicated_gpu: Option<String>,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct CreateChoice {
+    pub(super) game_line: Option<instances::GameLine>,
+    pub(super) channel: Option<instances::Channel>,
+    pub(super) version: Option<String>,
+}
+
+fn parse_channel(value: &str) -> Result<instances::Channel, Error> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "stable" => Ok(instances::Channel::Stable),
+        "nightly" => Ok(instances::Channel::Nightly),
+        "dev" => Ok(instances::Channel::Dev),
+        _ => Err(trf(
+            "Invalid channel {channel}. Use stable, nightly or dev.",
+            &[("channel", value.trim())],
+        )
+        .into()),
+    }
+}
+
+pub(super) fn parse_create_choice(
+    game: Option<&str>,
+    channel: Option<&str>,
+    version: Option<&str>,
+) -> Result<CreateChoice, Error> {
+    let parsed_game = game.map(parse_game_line).transpose()?;
+    let parsed_channel = channel.map(parse_channel).transpose()?;
+    let version = version
+        .map(str::trim)
+        .map(|value| {
+            if value.is_empty() {
+                Err(Error::from(tr("Build version cannot be empty.")))
+            } else {
+                Ok(value.to_owned())
+            }
+        })
+        .transpose()?;
+    let (game_line, channel) = if let Some(ref ver) = version {
+        let tag_line = instances::GameLine::of_tag(ver);
+        let tag_channel = instances::Channel::of_build(ver);
+        if let Some(ref want) = parsed_game {
+            if tag_line.as_ref() != Some(want) {
+                return Err(match tag_line {
+                    Some(actual) => trf(
+                        "Build {version} is for Minecraft {actual}, not {requested}.",
+                        &[
+                            ("version", ver),
+                            ("actual", actual.as_str()),
+                            ("requested", want.as_str()),
+                        ],
+                    ),
+                    None => trf(
+                        "Build {version} does not match Minecraft {requested}.",
+                        &[("version", ver), ("requested", want.as_str())],
+                    ),
+                }
+                .into());
+            }
+        }
+        if let (Some(want), Some(actual)) = (parsed_channel, tag_channel) {
+            if want != actual {
+                return Err(trf(
+                    "Build {version} is on the {actual} channel, not {requested}.",
+                    &[
+                        ("version", ver),
+                        ("actual", channel_name(actual)),
+                        ("requested", channel_name(want)),
+                    ],
+                )
+                .into());
+            }
+        }
+        (parsed_game.or(tag_line), parsed_channel.or(tag_channel))
+    } else {
+        (parsed_game, parsed_channel)
+    };
+    Ok(CreateChoice {
+        game_line,
+        channel,
+        version,
+    })
+}
+
+pub(super) fn validate_copy_choice(
+    source_name: &str,
+    base: &str,
+    source_line: &instances::GameLine,
+    choice: &CreateChoice,
+) -> Result<(), Error> {
+    if let Some(ref version) = choice.version {
+        if version != base {
+            return Err(trf(
+                "Cannot set --version {version} when copying {profile}: it is already on {build}. Switch builds after creating the copy.",
+                &[("version", version), ("profile", source_name), ("build", base)],
+            )
+            .into());
+        }
+    }
+    if let Some(ref game) = choice.game_line {
+        let base_line = instances::GameLine::of_tag(base).unwrap_or_else(|| source_line.clone());
+        if *game != base_line {
+            return Err(trf(
+                "Cannot set --game {game} when copying {profile}: it is already on {build} (Minecraft {actual}). Switch builds after creating the copy.",
+                &[
+                    ("game", game.as_str()),
+                    ("profile", source_name),
+                    ("build", base),
+                    ("actual", base_line.as_str()),
+                ],
+            )
+            .into());
+        }
+    }
+    if let Some(channel) = choice.channel {
+        if instances::Channel::of_build(base) != Some(channel) {
+            return Err(trf(
+                "Cannot set --channel {channel} when copying {profile}: it is already on {build}. Switch builds after creating the copy.",
+                &[
+                    ("channel", channel_name(channel)),
+                    ("profile", source_name),
+                    ("build", base),
+                ],
+            )
+            .into());
+        }
+    }
+    Ok(())
+}
+
+fn create_instance(
+    name: String,
+    copy: Option<String>,
+    game: Option<String>,
+    channel: Option<String>,
+    version: Option<String>,
+) -> Result<instances::Instance, Error> {
+    let choice = parse_create_choice(game.as_deref(), channel.as_deref(), version.as_deref())?;
+    let preview = match copy {
+        Some(from) => {
+            let source = instances::read_profile(Some(&from))?;
+            let preview = instances::CopyPreview::read(&source)?;
+            if let Some(base) = preview.base() {
+                validate_copy_choice(&source.name, base, &source.game_line, &choice)?;
+            }
+            Some(preview)
+        }
+        None => None,
+    };
+    let created = instances::create_with(&name, preview.as_ref(), None, |m| {
+        if let Some(line) = choice.game_line {
+            m.game_line = Some(line);
+        }
+        if let Some(ch) = choice.channel {
+            m.channel = Some(ch);
+        }
+        m.version = choice.version;
+    })?;
+    Ok(created)
+}
+
 fn value(i: &instances::Instance, selected: bool) -> serde_json::Value {
     serde_json::json!({
         "id": i.id, "name": i.name, "kind": format!("{:?}", i.kind).to_lowercase(),
         "home": i.home, "icon": i.icon, "group": i.group, "selected": selected,
+        "game_line": i.game_line.as_str(), "channel": channel_name(i.channel),
         "version": i.version, "version_label": i.version.as_deref().and_then(sunrise_launcher::developer_install::label), "played_secs": i.played.as_secs(),
         "last_played_ms": i.last_played.and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_millis() as u64),
     })
@@ -209,6 +385,7 @@ fn value(i: &instances::Instance, selected: bool) -> serde_json::Value {
 
 fn line(i: &instances::Instance, selected: bool) {
     let mark = if selected { "*" } else { " " };
+    let target = format!("  {} {}", i.game_line, channel_name(i.channel));
     let group = i
         .group
         .as_ref()
@@ -226,7 +403,7 @@ fn line(i: &instances::Instance, selected: bool) {
         None => String::new(),
     };
     println!(
-        "{mark} {} ({}){pinned}{group}{played}\n    {}",
+        "{mark} {} ({}){target}{pinned}{group}{played}\n    {}",
         i.name,
         i.id,
         i.home.display()
@@ -251,10 +428,11 @@ fn show(profile: Option<String>, as_json: bool) -> Result<(), Error> {
         true => Profile::open(&instance.home, None)?.active()?,
         false => None,
     };
-    let channel = match instance.channel {
-        instances::Channel::Stable => "stable",
-        instances::Channel::Nightly => "nightly",
-        instances::Channel::Dev => "dev",
+    let channel = channel_name(instance.channel);
+    let channel_label = match instance.channel {
+        instances::Channel::Stable => tr("Stable"),
+        instances::Channel::Nightly => tr("Nightly"),
+        instances::Channel::Dev => tr("Dev"),
     };
     if as_json {
         json(serde_json::json!({
@@ -262,13 +440,11 @@ fn show(profile: Option<String>, as_json: bool) -> Result<(), Error> {
             "build": active.as_ref().map(|a| a.base()),
             "image": active.as_ref().map(|a| a.executable()),
             "generation": active.as_ref().map(|a| a.generation()),
+            "game_line": instance.game_line.as_str(),
             "channel": channel,
             "pinned": instance.version,
         }));
     } else {
-        // A profile has no build of its own until it is first played. Say what it follows,
-        // as Home's picker does, rather than a bare "Not initialized" beside a window that
-        // shows a build for it.
         let line = match (&active, &instance.version) {
             (Some(active), _) => trf("Profile game build: {build}", &[("build", active.base())]),
             (None, Some(pin)) => trf(
@@ -277,17 +453,20 @@ fn show(profile: Option<String>, as_json: bool) -> Result<(), Error> {
             ),
             (None, None) => trf(
                 "Profile game build: not played yet; it follows the newest {channel} build",
-                &[(
-                    "channel",
-                    match instance.channel {
-                        instances::Channel::Stable => tr("Stable"),
-                        instances::Channel::Nightly => tr("Nightly"),
-                        instances::Channel::Dev => tr("Dev"),
-                    },
-                )],
+                &[("channel", channel_label)],
             ),
         };
         println!("{line}");
+        println!(
+            "{}",
+            trf(
+                "Minecraft version: {game} ({channel})",
+                &[
+                    ("game", instance.game_line.as_str()),
+                    ("channel", channel_label),
+                ],
+            )
+        );
     }
     Ok(())
 }
