@@ -2,22 +2,49 @@
 
 use super::*;
 
+/// The latest published build on `line`, or the latest installed one when offline.
+fn channel_switch_target_for_line<'a>(
+    line: &instances::GameLine,
+    channel: instances::Channel,
+    releases: &'a [Release],
+    installed: &'a [String],
+    known_nightly: Option<&'a String>,
+) -> Option<&'a String> {
+    channel
+        .builds_for_line(line, releases)
+        .next()
+        .map(|release| &release.tag)
+        .or_else(|| match channel {
+            instances::Channel::Nightly => {
+                known_nightly.filter(|tag| instances::GameLine::of_tag(tag).as_ref() == Some(line))
+            }
+            _ => instances::newest_installed_for_line(line, channel, installed),
+        })
+}
+
 impl Launcher {
-    /// The latest published build, or the latest installed one when the channel is offline.
-    fn channel_switch_target(&self, channel: instances::Channel) -> Option<&String> {
-        channel
-            .builds(self.game_releases())
-            .next()
-            .map(|release| &release.tag)
-            .or_else(|| match channel {
-                instances::Channel::Nightly => self.known_nightly.as_ref(),
-                _ => instances::newest_installed(channel, &self.installed),
-            })
+    /// The latest published build on `line`, or the latest installed one when offline.
+    fn channel_switch_target(
+        &self,
+        line: &instances::GameLine,
+        channel: instances::Channel,
+    ) -> Option<&String> {
+        channel_switch_target_for_line(
+            line,
+            channel,
+            self.game_releases(),
+            &self.installed,
+            self.known_nightly_for_line(line),
+        )
     }
 
     pub(super) fn switch_channel(&mut self, channel: instances::Channel) {
         use sunrise_launcher::browser::sunrise::BuildChoice;
-        let Some(target) = self.channel_switch_target(channel).cloned() else {
+        let line = self
+            .selected_instance()
+            .map(|profile| profile.game_line.clone())
+            .unwrap_or_else(instances::GameLine::legacy);
+        let Some(target) = self.channel_switch_target(&line, channel).cloned() else {
             return;
         };
         self.begin_switch(target, Some(BuildChoice::Follow(channel)));
@@ -42,12 +69,13 @@ impl Launcher {
         } else {
             None
         };
+        let line = instance.game_line.clone();
         let playing_target = self.profile_target(instance);
         let active_channel = playing_target
             .as_deref()
             .and_then(instances::Channel::of_build);
-        let waits_for_stable =
-            instance.channel == instances::Channel::Stable && !self.stable_available();
+        let waits_for_stable = instance.channel == instances::Channel::Stable
+            && !self.stable_available_for_line(&line);
         let follows = pinned
             .is_none()
             .then_some(following_now(instance.channel, waits_for_stable));
@@ -113,7 +141,7 @@ impl Launcher {
             let tag = if current {
                 playing_target.as_ref()
             } else {
-                self.channel_switch_target(channel)
+                self.channel_switch_target(&line, channel)
             };
             // Stable says its version; every row says when its build came out.
             let version = tag.and_then(|tag| {
@@ -490,4 +518,85 @@ pub(super) fn build_menu_error(
                 .child(error.clone()),
         )
         .child(details(error))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn release(tag: &str, prerelease: bool, nightly: Option<&str>) -> Release {
+        Release {
+            tag: tag.into(),
+            name: String::new(),
+            body: String::new(),
+            date: String::new(),
+            time: String::new(),
+            published_at: String::new(),
+            asset: Some(("sunrise.tar.gz".into(), 1)),
+            prerelease,
+            nightly: nightly.map(str::to_owned),
+            target_commitish: None,
+        }
+    }
+
+    #[test]
+    fn channel_switch_target_stays_on_profile_game_line_online_and_offline() {
+        let l263 = instances::GameLine::parse("26.3").unwrap();
+        let l264 = instances::GameLine::parse("26.4").unwrap();
+        let releases = [
+            release("26.4-0.1.0", false, None),
+            release(
+                "nightly-26.4-2026-12-20-1a2b3c4",
+                false,
+                Some("nightly-26.4"),
+            ),
+            release(
+                "dev-26.4-2026-12-20-1a2b3c4",
+                true,
+                Some("dev-26.4-2026-12-20-1a2b3c4"),
+            ),
+        ];
+        let installed: Vec<String> = releases.iter().map(|r| r.tag.clone()).collect();
+        let nightly_264 = "nightly-26.4-2026-12-20-1a2b3c4".to_owned();
+        let nightly_263 = "nightly-2026-12-19-0c02067".to_owned();
+
+        for ch in [
+            instances::Channel::Stable,
+            instances::Channel::Nightly,
+            instances::Channel::Dev,
+        ] {
+            assert_eq!(
+                channel_switch_target_for_line(
+                    &l263,
+                    ch,
+                    &releases,
+                    &installed,
+                    Some(&nightly_264)
+                ),
+                None
+            );
+            assert_eq!(
+                channel_switch_target_for_line(&l263, ch, &[], &installed, Some(&nightly_264)),
+                None
+            );
+            assert!(channel_switch_target_for_line(
+                &l264,
+                ch,
+                &releases,
+                &installed,
+                Some(&nightly_264),
+            )
+            .is_some());
+        }
+        assert_eq!(
+            channel_switch_target_for_line(
+                &l263,
+                instances::Channel::Nightly,
+                &[],
+                &installed,
+                Some(&nightly_263),
+            ),
+            Some(&nightly_263)
+        );
+    }
 }

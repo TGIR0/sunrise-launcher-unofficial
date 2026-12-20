@@ -562,12 +562,11 @@ fn a_change_whose_refetch_fails_uses_the_last_verified_index() {
     )
     .unwrap();
 
-    let other_sig = fs::read(fixtures().join("two-ports-index.other.minisig")).unwrap();
-    let mut mismatched = |_: &str| Ok((bytes.clone(), other_sig.clone()));
+    let mut offline = |_: &str| Err(FetchError::Other("offline".into()));
     let catalog = change_index_in(
         &loaded,
         &change_context(&cache_v3, &cache, &endpoints, true),
-        &mut mismatched,
+        &mut offline,
     )
     .unwrap();
     assert_eq!(catalog.index.serial, 41);
@@ -577,11 +576,29 @@ fn a_change_whose_refetch_fails_uses_the_last_verified_index() {
     let catalog = change_index_in(
         &restarted,
         &change_context(&cache_v3, &cache, &endpoints, true),
-        &mut mismatched,
+        &mut offline,
     )
     .unwrap();
     assert_eq!(catalog.index.serial, 41);
     assert!(catalog.from_cache);
+
+    let other_sig = fs::read(fixtures().join("two-ports-index.other.minisig")).unwrap();
+    let mut mismatched = |_: &str| Ok((bytes.clone(), other_sig.clone()));
+    let err = change_index_in(
+        &loaded,
+        &change_context(&cache_v3, &cache, &endpoints, true),
+        &mut mismatched,
+    )
+    .unwrap_err();
+    assert!(matches!(err, LoadError::BadSignature(_)), "{err:?}");
+
+    let err = change_index_in(
+        &restarted,
+        &change_context(&cache_v3, &cache, &endpoints, true),
+        &mut mismatched,
+    )
+    .unwrap_err();
+    assert!(matches!(err, LoadError::BadSignature(_)), "{err:?}");
 }
 
 #[test]

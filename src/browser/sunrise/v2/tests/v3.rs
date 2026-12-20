@@ -4,7 +4,7 @@ use std::fs;
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{mpsc, Arc};
 
 fn fixtures_v3() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("crates/smod/tests/index_v3")
@@ -260,13 +260,11 @@ fn v3_bad_200_responses_are_hard_errors_and_never_fall_back_to_v2() {
     let (v3_bytes, v3_sig) = load_fixture_v3("v3-serial-100.json");
     let mut tampered_bytes = v3_bytes.clone();
     tampered_bytes[0] ^= 0x01;
-    let (_, wrong_key_sig) = load_fixture("two-ports-index.json");
     let (wrong_dom_bytes, wrong_dom_sig) = load_fixture_v3("v3-wrong-domain.json");
     let (v2_as_v3_bytes, v2_as_v3_sig) = load_fixture_v3("v2-signed-as-v3.json");
 
-    let cases: [(&str, Vec<u8>, bool); 5] = [
+    let cases: [(&str, Vec<u8>, bool); 4] = [
         ("tampered", signed(&tampered_bytes, &v3_sig), true),
-        ("wrong-key", signed(&v3_bytes, &wrong_key_sig), true),
         (
             "wrong-domain",
             signed(&wrong_dom_bytes, &wrong_dom_sig),
@@ -284,6 +282,9 @@ fn v3_bad_200_responses_are_hard_errors_and_never_fall_back_to_v2() {
         let temp = tempfile::tempdir().unwrap();
         let cache_v3 = temp.path().join(CACHE_DIR_V3);
         let cache_v2 = temp.path().join(CACHE_DIR);
+        Store::new(cache_v2.clone(), &keys)
+            .accept_raw_bytes(&v2_bytes, &v2_sig, now_2026_12_21())
+            .unwrap();
         let server = DualServer::spawn(("200 OK", bad_v3_body), ("200 OK", v2_body.clone()));
         let slot = LoadedSlot::new();
         let ctx = RefreshContext {
@@ -294,21 +295,78 @@ fn v3_bad_200_responses_are_hard_errors_and_never_fall_back_to_v2() {
             force_refresh: true,
             now_unix: now_2026_12_21(),
         };
-        let err = newest_known_in(&slot, &ctx, fetch::fetch_raw).unwrap_err();
-        if expect_bad_sig {
-            assert!(
-                matches!(err, LoadError::BadSignature(_)),
-                "{label}: expected BadSignature, got {err:?}"
-            );
-        } else {
-            assert!(
-                matches!(err, LoadError::Malformed(_)),
-                "{label}: expected Malformed, got {err:?}"
-            );
+        for (path_label, err) in [
+            (
+                "newest_known",
+                newest_known_in(&slot, &ctx, fetch::fetch_raw).unwrap_err(),
+            ),
+            (
+                "change_index",
+                change_index_in(&slot, &ctx, fetch::fetch_raw).unwrap_err(),
+            ),
+        ] {
+            if expect_bad_sig {
+                assert!(
+                    matches!(err, LoadError::BadSignature(_)),
+                    "{label}/{path_label}: expected BadSignature, got {err:?}"
+                );
+            } else {
+                assert!(
+                    matches!(err, LoadError::Malformed(_)),
+                    "{label}/{path_label}: expected Malformed, got {err:?}"
+                );
+            }
         }
         assert_eq!(server.v2_hits(), 0, "{label}: must never fall back to v2");
         assert!(!cache_v3.join(STATE_FILE).exists());
     }
+}
+
+#[test]
+fn v3_wrong_key_alone_fails_without_v2_fallback_or_cache_masking() {
+    let temp = tempfile::tempdir().unwrap();
+    let cache_v3 = temp.path().join(CACHE_DIR_V3);
+    let cache_v2 = temp.path().join(CACHE_DIR);
+    let v3_key = v3_test_key();
+    let (v3_bytes, v3_sig) = load_fixture_v3("v3-serial-100.json");
+    // Confirm the exact fixture + trusted comment pair is valid under its own key.
+    index_v2::verify_and_parse_v3(
+        &v3_bytes,
+        std::str::from_utf8(&v3_sig).unwrap(),
+        &[v3_key.as_str()],
+    )
+    .unwrap();
+
+    // Seed a valid v2 cache and v2 endpoint signed by REGISTRY_KEYS (a different valid key).
+    let (v2_other_bytes, v2_other_sig) = load_fixture("two-ports-index.json");
+    Store::new(cache_v2.clone(), REGISTRY_KEYS)
+        .accept_raw_bytes(&v2_other_bytes, &v2_other_sig, now_2026_12_21())
+        .unwrap();
+    let server = DualServer::spawn(
+        ("200 OK", signed(&v3_bytes, &v3_sig)),
+        ("200 OK", signed(&v2_other_bytes, &v2_other_sig)),
+    );
+    let slot = LoadedSlot::new();
+    let ctx = RefreshContext {
+        cache_dir_v3: &cache_v3,
+        cache_dir_v2: &cache_v2,
+        keys: REGISTRY_KEYS,
+        endpoints: &server.endpoints,
+        force_refresh: true,
+        now_unix: now_2026_12_21(),
+    };
+    let refresh_err = newest_known_in(&slot, &ctx, fetch::fetch_raw).unwrap_err();
+    assert!(
+        matches!(refresh_err, LoadError::BadSignature(_)),
+        "{refresh_err:?}"
+    );
+    let change_err = change_index_in(&slot, &ctx, fetch::fetch_raw).unwrap_err();
+    assert!(
+        matches!(change_err, LoadError::BadSignature(_)),
+        "{change_err:?}"
+    );
+    assert_eq!(server.v2_hits(), 0);
+    assert!(!cache_v3.join(STATE_FILE).exists());
 }
 
 #[test]
@@ -339,20 +397,82 @@ fn v3_serial_rollback_below_v2_floor_fails_without_v2_fallback_or_masking() {
         force_refresh: true,
         now_unix: now_2026_12_21(),
     };
-    let err = newest_known_in(&slot, &ctx, fetch::fetch_raw).unwrap_err();
+    let expected = LoadError::Rollback {
+        got: 99,
+        highest: 100,
+    };
     assert_eq!(
-        err,
-        LoadError::Rollback {
-            got: 99,
-            highest: 100
-        }
+        newest_known_in(&slot, &ctx, fetch::fetch_raw).unwrap_err(),
+        expected
+    );
+    assert_eq!(
+        change_index_in(&slot, &ctx, fetch::fetch_raw).unwrap_err(),
+        expected
     );
     assert_eq!(server.v2_hits(), 0);
     assert!(!cache_v3.join(STATE_FILE).exists());
 }
 
 #[test]
-fn post_latch_v3_404_and_5xx_never_downgrade_to_v2() {
+fn post_latch_v3_rollback_keeps_newer_v3_only_on_newest_known_and_errors_on_change() {
+    let temp = tempfile::tempdir().unwrap();
+    let cache_v3 = temp.path().join(CACHE_DIR_V3);
+    let cache_v2 = temp.path().join(CACHE_DIR);
+    let key = v3_test_key();
+    let keys = [key.as_str()];
+    let (v3_101_bytes, v3_101_sig) = load_fixture_v3("v3-serial-101.json");
+    let (v3_100_bytes, v3_100_sig) = load_fixture_v3("v3-serial-100.json");
+    let (v2_bytes, v2_sig) = load_fixture_v3("v2-serial-100.json");
+
+    let seed_srv = DualServer::spawn(
+        ("200 OK", signed(&v3_101_bytes, &v3_101_sig)),
+        ("200 OK", signed(&v2_bytes, &v2_sig)),
+    );
+    let slot = LoadedSlot::new();
+    let seed_ctx = RefreshContext {
+        cache_dir_v3: &cache_v3,
+        cache_dir_v2: &cache_v2,
+        keys: &keys,
+        endpoints: &seed_srv.endpoints,
+        force_refresh: true,
+        now_unix: now_2026_12_21(),
+    };
+    let loaded = newest_known_in(&slot, &seed_ctx, fetch::fetch_raw).unwrap();
+    assert_eq!(loaded.index.serial, 101);
+
+    let rollback_srv = DualServer::spawn(
+        ("200 OK", signed(&v3_100_bytes, &v3_100_sig)),
+        ("200 OK", signed(&v2_bytes, &v2_sig)),
+    );
+    let ctx = RefreshContext {
+        cache_dir_v3: &cache_v3,
+        cache_dir_v2: &cache_v2,
+        keys: &keys,
+        endpoints: &rollback_srv.endpoints,
+        force_refresh: true,
+        now_unix: now_2026_12_21(),
+    };
+    let expected = LoadError::Rollback {
+        got: 100,
+        highest: 101,
+    };
+    assert_eq!(
+        refresh_in(&slot, &ctx, fetch::fetch_raw).unwrap_err(),
+        expected
+    );
+    assert_eq!(
+        change_index_in(&slot, &ctx, fetch::fetch_raw).unwrap_err(),
+        expected
+    );
+    let kept_cold = newest_known_in(&LoadedSlot::new(), &ctx, fetch::fetch_raw).unwrap();
+    assert!(!kept_cold.from_cache);
+    assert_eq!(kept_cold.index.schema, index_v2::SCHEMA_V3);
+    assert_eq!(kept_cold.index.serial, 101);
+    assert_eq!(rollback_srv.v2_hits(), 0);
+}
+
+#[test]
+fn post_latch_v3_404_and_500_fail_refresh_and_use_v3_cache_only_on_change() {
     let temp = tempfile::tempdir().unwrap();
     let cache_v3 = temp.path().join(CACHE_DIR_V3);
     let cache_v2 = temp.path().join(CACHE_DIR);
@@ -361,45 +481,159 @@ fn post_latch_v3_404_and_5xx_never_downgrade_to_v2() {
     let (v3_bytes, v3_sig) = load_fixture_v3("v3-serial-100.json");
     let (v2_bytes, v2_sig) = load_fixture_v3("v2-serial-100.json");
 
-    // Latch v3 at serial 100.
+    // Seed both v2 and latched v3 caches to prove v2 is never selected post-latch.
+    Store::new(cache_v2.clone(), &keys)
+        .accept_raw_bytes(&v2_bytes, &v2_sig, now_2026_12_21())
+        .unwrap();
     Store::new_v3(cache_v3.clone(), &keys)
         .accept_raw_bytes(&v3_bytes, &v3_sig, now_2026_12_21())
         .unwrap();
 
-    // Post-latch 404: never hits v2, serves verified local v3 cache.
-    let srv_404 = DualServer::spawn(
-        ("404 Not Found", b"gone".to_vec()),
-        ("200 OK", signed(&v2_bytes, &v2_sig)),
-    );
-    let slot = LoadedSlot::new();
-    let ctx_404 = RefreshContext {
-        cache_dir_v3: &cache_v3,
-        cache_dir_v2: &cache_v2,
-        keys: &keys,
-        endpoints: &srv_404.endpoints,
-        force_refresh: true,
-        now_unix: now_2026_12_21(),
-    };
-    let cached = newest_known_in(&slot, &ctx_404, fetch::fetch_raw).unwrap();
-    assert!(cached.from_cache);
-    assert_eq!(cached.index.schema, index_v2::SCHEMA_V3);
-    assert_eq!(cached.index.serial, 100);
-    assert_eq!(srv_404.v2_hits(), 0);
+    for (status, body) in [
+        ("404 Not Found", b"gone".as_slice()),
+        ("500 Internal Server Error", b"boom".as_slice()),
+    ] {
+        let srv = DualServer::spawn(
+            (status, body.to_vec()),
+            ("200 OK", signed(&v2_bytes, &v2_sig)),
+        );
+        let ctx = RefreshContext {
+            cache_dir_v3: &cache_v3,
+            cache_dir_v2: &cache_v2,
+            keys: &keys,
+            endpoints: &srv.endpoints,
+            force_refresh: true,
+            now_unix: now_2026_12_21(),
+        };
+        let refresh_err = refresh_in(&LoadedSlot::new(), &ctx, fetch::fetch_raw).unwrap_err();
+        assert!(
+            matches!(refresh_err, LoadError::Fetch(_)),
+            "{status}: {refresh_err:?}"
+        );
+        let newest_err = newest_known_in(&LoadedSlot::new(), &ctx, fetch::fetch_raw).unwrap_err();
+        assert!(
+            matches!(newest_err, LoadError::Fetch(_)),
+            "{status}: {newest_err:?}"
+        );
+        let cached = change_index_in(&LoadedSlot::new(), &ctx, fetch::fetch_raw).unwrap();
+        assert!(cached.from_cache, "{status}");
+        assert_eq!(cached.index.schema, index_v2::SCHEMA_V3, "{status}");
+        assert_eq!(cached.index.serial, 100, "{status}");
+        assert_eq!(srv.v2_hits(), 0, "{status}");
+    }
 
-    // Post-latch 404 with no v3 snapshot file: returns Fetch error, still never hits v2.
+    // Delete v3 snapshot files while keeping registry-v3/state.json and registry-v2/ intact.
     let (snap_idx, snap_sig) = Store::new_v3(cache_v3.clone(), &keys)
         .active_cache_paths()
         .unwrap()
         .unwrap();
     fs::remove_file(snap_idx).unwrap();
     fs::remove_file(snap_sig).unwrap();
-    let err = newest_known_in(&LoadedSlot::new(), &ctx_404, fetch::fetch_raw).unwrap_err();
-    assert!(matches!(err, LoadError::Fetch(_)), "{err:?}");
-    assert_eq!(srv_404.v2_hits(), 0);
+
+    for (status, body) in [
+        ("404 Not Found", b"gone".as_slice()),
+        ("500 Internal Server Error", b"boom".as_slice()),
+    ] {
+        let srv = DualServer::spawn(
+            (status, body.to_vec()),
+            ("200 OK", signed(&v2_bytes, &v2_sig)),
+        );
+        let ctx = RefreshContext {
+            cache_dir_v3: &cache_v3,
+            cache_dir_v2: &cache_v2,
+            keys: &keys,
+            endpoints: &srv.endpoints,
+            force_refresh: true,
+            now_unix: now_2026_12_21(),
+        };
+        let err = change_index_in(&LoadedSlot::new(), &ctx, fetch::fetch_raw).unwrap_err();
+        assert!(matches!(err, LoadError::Fetch(_)), "{status}: {err:?}");
+        assert_eq!(srv.v2_hits(), 0, "{status}");
+    }
 }
 
 #[test]
-fn v3_5xx_error_does_not_fetch_v2_over_network_and_uses_local_cache_only() {
+fn change_index_in_never_masks_v3_trust_errors_with_seeded_v3_cache() {
+    let temp = tempfile::tempdir().unwrap();
+    let cache_v3 = temp.path().join(CACHE_DIR_V3);
+    let cache_v2 = temp.path().join(CACHE_DIR);
+    let key = v3_test_key();
+    let keys = [key.as_str()];
+    let (v3_bytes, v3_sig) = load_fixture_v3("v3-serial-100.json");
+    let (wrong_dom_bytes, wrong_dom_sig) = load_fixture_v3("v3-wrong-domain.json");
+    let (v2_as_v3_bytes, v2_as_v3_sig) = load_fixture_v3("v2-signed-as-v3.json");
+    let (v3_99_bytes, v3_99_sig) = load_fixture_v3("v3-serial-99.json");
+    let mut tampered = v3_bytes.clone();
+    tampered[0] ^= 0x01;
+
+    let endpoints = Endpoints::V3 {
+        primary: "https://example.org/v3/index.signed".into(),
+        fallback_v2: Some("https://example.org/v2/index.signed".into()),
+    };
+    let slot = LoadedSlot::new();
+    let ctx = RefreshContext {
+        cache_dir_v3: &cache_v3,
+        cache_dir_v2: &cache_v2,
+        keys: &keys,
+        endpoints: &endpoints,
+        force_refresh: true,
+        now_unix: now_2026_12_21(),
+    };
+    refresh_in(&slot, &ctx, |_| Ok((v3_bytes.clone(), v3_sig.clone()))).unwrap();
+
+    let err = change_index_in(&slot, &ctx, |_| Ok((tampered.clone(), v3_sig.clone()))).unwrap_err();
+    assert!(matches!(err, LoadError::BadSignature(_)), "{err:?}");
+
+    let err = change_index_in(&slot, &ctx, |_| {
+        Ok((wrong_dom_bytes.clone(), wrong_dom_sig.clone()))
+    })
+    .unwrap_err();
+    assert!(matches!(err, LoadError::BadSignature(_)), "{err:?}");
+
+    let wrong_key_ctx = RefreshContext {
+        keys: REGISTRY_KEYS,
+        ..ctx
+    };
+    let err = change_index_in(&slot, &wrong_key_ctx, |_| {
+        Ok((v3_bytes.clone(), v3_sig.clone()))
+    })
+    .unwrap_err();
+    assert!(matches!(err, LoadError::BadSignature(_)), "{err:?}");
+
+    let err = change_index_in(&slot, &ctx, |_| {
+        Ok((v2_as_v3_bytes.clone(), v2_as_v3_sig.clone()))
+    })
+    .unwrap_err();
+    assert!(matches!(err, LoadError::Malformed(_)), "{err:?}");
+
+    let err = change_index_in(&slot, &ctx, |_| {
+        Ok((v3_99_bytes.clone(), v3_99_sig.clone()))
+    })
+    .unwrap_err();
+    assert_eq!(
+        err,
+        LoadError::Rollback {
+            got: 99,
+            highest: 100
+        }
+    );
+
+    let no_keys_ctx = RefreshContext { keys: &[], ..ctx };
+    assert_eq!(
+        change_index_in(&slot, &no_keys_ctx, |_| {
+            Ok((v3_bytes.clone(), v3_sig.clone()))
+        })
+        .unwrap_err(),
+        LoadError::KeyNotConfigured
+    );
+
+    fs::write(cache_v3.join(STATE_FILE), b"{not json").unwrap();
+    let err = change_index_in(&slot, &ctx, |_| Err(FetchError::Other("500".into()))).unwrap_err();
+    assert!(matches!(err, LoadError::CorruptState(_)), "{err:?}");
+}
+
+#[test]
+fn pre_latch_v3_500_fails_refresh_without_v2_network_and_uses_v2_cache_only_on_change() {
     let temp = tempfile::tempdir().unwrap();
     let cache_v3 = temp.path().join(CACHE_DIR_V3);
     let cache_v2 = temp.path().join(CACHE_DIR);
@@ -420,18 +654,143 @@ fn v3_5xx_error_does_not_fetch_v2_over_network_and_uses_local_cache_only() {
         now_unix: now_2026_12_21(),
     };
 
-    // Pre-latch with empty local cache: fails with Fetch without contacting v2.
-    let err = newest_known_in(&LoadedSlot::new(), &ctx, fetch::fetch_raw).unwrap_err();
+    // Pre-latch with empty local cache: refresh and change both fail without contacting v2.
+    let err = refresh_in(&LoadedSlot::new(), &ctx, fetch::fetch_raw).unwrap_err();
+    assert!(matches!(err, LoadError::Fetch(_)), "{err:?}");
+    let err = change_index_in(&LoadedSlot::new(), &ctx, fetch::fetch_raw).unwrap_err();
     assert!(matches!(err, LoadError::Fetch(_)), "{err:?}");
     assert_eq!(srv_500.v2_hits(), 0);
 
-    // Pre-latch with verified local v2 disk cache: serves cached v2 without contacting v2.
+    // Pre-latch with verified v2 cache: refresh still returns Fetch; change serves cached v2.
     Store::new(cache_v2.clone(), &keys)
         .accept_raw_bytes(&v2_bytes, &v2_sig, now_2026_12_21())
         .unwrap();
-    let cached = newest_known_in(&LoadedSlot::new(), &ctx, fetch::fetch_raw).unwrap();
+    let err = refresh_in(&LoadedSlot::new(), &ctx, fetch::fetch_raw).unwrap_err();
+    assert!(matches!(err, LoadError::Fetch(_)), "{err:?}");
+    let err = newest_known_in(&LoadedSlot::new(), &ctx, fetch::fetch_raw).unwrap_err();
+    assert!(matches!(err, LoadError::Fetch(_)), "{err:?}");
+    let cached = change_index_in(&LoadedSlot::new(), &ctx, fetch::fetch_raw).unwrap();
     assert!(cached.from_cache);
     assert_eq!(cached.index.schema, index_v2::SCHEMA);
     assert_eq!(cached.index.serial, 100);
     assert_eq!(srv_500.v2_hits(), 0);
+}
+
+#[test]
+fn concurrent_v3_latch_during_pre_latch_404_fallback_aborts_v2_publication() {
+    let temp = tempfile::tempdir().unwrap();
+    let cache_v3 = temp.path().join(CACHE_DIR_V3);
+    let cache_v2 = temp.path().join(CACHE_DIR);
+    let key = v3_test_key();
+    let (v3_bytes, v3_sig) = load_fixture_v3("v3-serial-100.json");
+    let (v2_bytes, v2_sig) = load_fixture_v3("v2-serial-100.json");
+    let endpoints = Endpoints::V3 {
+        primary: "https://example.org/v3/index.signed".into(),
+        fallback_v2: Some("https://example.org/v2/index.signed".into()),
+    };
+    let slot = Arc::new(LoadedSlot::new());
+
+    let (v2_entered_tx, v2_entered_rx) = mpsc::channel();
+    let (release_v2_tx, release_v2_rx) = mpsc::channel();
+    let b_slot = Arc::clone(&slot);
+    let b_cache_v3 = cache_v3.clone();
+    let b_cache_v2 = cache_v2.clone();
+    let b_endpoints = endpoints.clone();
+    let b_key = key.clone();
+    let b_v2_bytes = v2_bytes.clone();
+    let b_v2_sig = v2_sig.clone();
+    let thread_b = std::thread::spawn(move || {
+        let keys = [b_key.as_str()];
+        let ctx = RefreshContext {
+            cache_dir_v3: &b_cache_v3,
+            cache_dir_v2: &b_cache_v2,
+            keys: &keys,
+            endpoints: &b_endpoints,
+            force_refresh: true,
+            now_unix: now_2026_12_21(),
+        };
+        refresh_in(&b_slot, &ctx, |url| {
+            if url.ends_with("/v3/index.signed") {
+                Err(FetchError::NotFound("404".into()))
+            } else {
+                v2_entered_tx.send(()).unwrap();
+                release_v2_rx
+                    .recv_timeout(Duration::from_secs(5))
+                    .expect("release v2 fallback");
+                Ok((b_v2_bytes.clone(), b_v2_sig.clone()))
+            }
+        })
+    });
+
+    v2_entered_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("thread B entered v2 fallback");
+
+    // Thread A concurrently commits and latches v3 while B's v2 fallback fetch is in flight.
+    let keys = [key.as_str()];
+    let a_ctx = RefreshContext {
+        cache_dir_v3: &cache_v3,
+        cache_dir_v2: &cache_v2,
+        keys: &keys,
+        endpoints: &endpoints,
+        force_refresh: true,
+        now_unix: now_2026_12_21(),
+    };
+    let a_cat = refresh_in(&slot, &a_ctx, |_| Ok((v3_bytes.clone(), v3_sig.clone()))).unwrap();
+    assert_eq!(a_cat.index.schema, index_v2::SCHEMA_V3);
+    assert_eq!(a_cat.index.serial, 100);
+
+    release_v2_tx.send(()).unwrap();
+    let b_err = thread_b.join().unwrap().unwrap_err();
+    assert!(matches!(b_err, LoadError::Fetch(_)), "{b_err:?}");
+    assert_eq!(slot.revision.get(), Some((3, 100)));
+    assert!(cache_v3.join(STATE_FILE).exists());
+    assert!(!cache_v2.join(STATE_FILE).exists());
+
+    // Simulate a second process calling change_index_in while v3 is latched concurrently.
+    let temp2 = tempfile::tempdir().unwrap();
+    let cache2_v3 = temp2.path().join(CACHE_DIR_V3);
+    let cache2_v2 = temp2.path().join(CACHE_DIR);
+    let (c_entered_tx, c_entered_rx) = mpsc::channel();
+    let (c_release_tx, c_release_rx) = mpsc::channel();
+    let c_cache_v3 = cache2_v3.clone();
+    let c_cache_v2 = cache2_v2.clone();
+    let c_endpoints = endpoints.clone();
+    let c_key = key.clone();
+    let thread_c = std::thread::spawn(move || {
+        let keys = [c_key.as_str()];
+        let ctx = RefreshContext {
+            cache_dir_v3: &c_cache_v3,
+            cache_dir_v2: &c_cache_v2,
+            keys: &keys,
+            endpoints: &c_endpoints,
+            force_refresh: true,
+            now_unix: now_2026_12_21(),
+        };
+        change_index_in(&LoadedSlot::new(), &ctx, |url| {
+            if url.ends_with("/v3/index.signed") {
+                Err(FetchError::NotFound("404".into()))
+            } else {
+                c_entered_tx.send(()).unwrap();
+                c_release_rx
+                    .recv_timeout(Duration::from_secs(5))
+                    .expect("release change_index v2 fallback");
+                Ok((v2_bytes.clone(), v2_sig.clone()))
+            }
+        })
+    });
+
+    c_entered_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("thread C entered v2 fallback");
+    Store::new_v3(cache2_v3.clone(), &keys)
+        .accept_raw_bytes(&v3_bytes, &v3_sig, now_2026_12_21())
+        .unwrap();
+    c_release_tx.send(()).unwrap();
+
+    let c_cat = thread_c.join().unwrap().unwrap();
+    assert!(c_cat.from_cache);
+    assert_eq!(c_cat.index.schema, index_v2::SCHEMA_V3);
+    assert_eq!(c_cat.index.serial, 100);
+    assert!(!cache2_v2.join(STATE_FILE).exists());
 }

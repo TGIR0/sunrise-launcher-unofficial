@@ -1,7 +1,6 @@
 //! Switch plans against an exact prepared build and keeps the result private through approval.
 use super::*;
 use crate::{managed_play::Active, worlds::switch::Question};
-use sunrise_launcher_domain::GameLine;
 
 pub struct SwitchHooks<'a> {
     pub cancellation: &'a native_mods::Cancellation,
@@ -206,24 +205,8 @@ pub enum Switched {
 pub use crate::managed_play::BuildChoice;
 
 pub fn save_build_choice(instance_id: &str, tag: &str, choice: BuildChoice) -> Result<(), String> {
-    crate::instances::edit(instance_id, |meta| {
-        match choice {
-            BuildChoice::Follow(channel) => {
-                meta.version = None;
-                meta.channel = Some(channel);
-            }
-            BuildChoice::Keep => {
-                meta.version = Some(tag.into());
-                if let Some(channel) = crate::instances::Channel::of_build(tag) {
-                    meta.channel = Some(channel);
-                }
-            }
-        }
-        if let Some(line) = GameLine::of_tag(tag) {
-            meta.game_line = Some(line);
-        }
-    })
-    .map(|_| ())
+    crate::managed_play::Target::save_build_choice_for(instance_id, tag, choice)
+        .map_err(String::from)
 }
 
 pub(super) fn sha256_bytes(hex: &str) -> Result<[u8; 32], String> {

@@ -30,11 +30,52 @@ pub struct FirstBuild {
     base: String,
     image: String,
     selection: Selection,
+    expected_commit: Option<String>,
+}
+
+/// Resolves an installed base build's Minecraft game line from its tag and local metadata.
+pub(crate) fn installed_base_game_line(base: &str) -> Option<sunrise_launcher_domain::GameLine> {
+    installed_base_game_line_in(&backend::version_dir(base), base)
+}
+
+pub(super) fn installed_base_game_line_in(
+    dir: &Path,
+    base: &str,
+) -> Option<sunrise_launcher_domain::GameLine> {
+    use sunrise_launcher_domain::GameLine;
+    let from_facts = std::fs::read_to_string(dir.join("sunrise-release.json"))
+        .ok()
+        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+        .and_then(|json| json["version_id"].as_str().and_then(GameLine::parse));
+    if let Some(tag_line) = GameLine::of_tag(base) {
+        if from_facts
+            .as_ref()
+            .is_some_and(|actual| actual != &tag_line)
+        {
+            return None;
+        }
+        return Some(tag_line);
+    }
+    if let Some(line) = from_facts {
+        return Some(line);
+    }
+    let from_lock = std::fs::read_to_string(dir.join("research-lock.json"))
+        .ok()
+        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+        .and_then(|lock| crate::sources::Pins::version_in(&lock).and_then(GameLine::parse));
+    Some(from_lock.unwrap_or_else(GameLine::legacy))
 }
 
 impl FirstBuild {
     pub(crate) fn base_tag(&self) -> &str {
         &self.base
+    }
+
+    pub fn base_game_line(&self) -> Option<sunrise_launcher_domain::GameLine> {
+        match &self.selection {
+            Selection::Cached { .. } => installed_base_game_line(&self.base),
+            Selection::Download { .. } => sunrise_launcher_domain::GameLine::of_tag(&self.base),
+        }
     }
 
     /// Two cached choices prove the same exact base bytes, not merely the same tag.
@@ -54,6 +95,9 @@ impl FirstBuild {
         } else {
             image.to_owned()
         };
+        if installed_base_game_line(&base).is_none() {
+            return Err(unsettled!());
+        }
         let primary = Artifact::capture(&base)?;
         let preferred = if base == image {
             primary.clone()
@@ -67,7 +111,25 @@ impl FirstBuild {
                 base: primary,
                 preferred,
             },
+            expected_commit: None,
         })
+    }
+
+    /// Admits an installed or native build only when its underlying base matches `expected`.
+    pub fn installed_for_line(
+        image: &str,
+        expected: &sunrise_launcher_domain::GameLine,
+    ) -> Result<Self, String> {
+        let build = Self::installed(image)?;
+        match build.base_game_line() {
+            Some(actual) => sunrise_launcher_release_verify::check_game_version(
+                &build.base,
+                expected.as_str(),
+                actual.as_str(),
+            )?,
+            None => return Err(unsettled!()),
+        }
+        Ok(build)
     }
 
     pub fn download(release: &backend::Release) -> Result<Self, String> {
@@ -76,6 +138,7 @@ impl FirstBuild {
             base: release.tag.clone(),
             image: release.tag.clone(),
             selection: Selection::Download { archive },
+            expected_commit: release.target_commitish.clone(),
         })
     }
 }
@@ -561,6 +624,7 @@ impl Profile {
     ) -> Result<FirstAttempt<'_>, String> {
         let home = self.home().to_path_buf();
         let mut admitted = None;
+        let mut expected_commit = None;
         let initial = {
             let _manifest = game_lock(&home)?;
             scan_packages(&home)?;
@@ -568,6 +632,7 @@ impl Profile {
             let initial = self.0.bind_bootstrap(
                 || {
                     let choice = choose()?;
+                    expected_commit = choice.expected_commit;
                     let profile = profile_identity()?;
                     let selection =
                         serde_json::to_value(&choice.selection).map_err(|e| e.to_string())?;
@@ -597,7 +662,16 @@ impl Profile {
         let mut bound = admitted.map_or_else(|| Bound::from_record(initial), Ok)?;
         if let Selection::Download { archive } = &bound.selection {
             if bound.proof.is_none() {
-                let proof = archive.prove(&bound.base)?;
+                if expected_commit.is_none()
+                    && sunrise_launcher_release_verify::requires_release_file(
+                        archive.source(),
+                        &bound.base,
+                    )
+                {
+                    expected_commit = backend::exact_commit_for(archive.source(), &bound.base);
+                }
+                let proof =
+                    archive.prove_cancellable(&bound.base, expected_commit.as_deref(), None)?;
                 let _references = ReferencePublication::begin(&home)?;
                 self.0
                     .prove_bootstrap(|_| serde_json::to_value(&proof).map_err(|e| e.to_string()))?;

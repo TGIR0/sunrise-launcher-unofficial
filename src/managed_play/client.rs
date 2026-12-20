@@ -394,6 +394,12 @@ impl Client<'_> {
                 .prepare_with(&|line| emit_prepare_line(&progress, line), &|line| {
                     progress(Progress::Line(line))
                 })?;
+            let fence = hold_first_play_world_fence(
+                &home,
+                &self.instance.game_line,
+                first.base(),
+                &prepared.resources.path(first.base()),
+            )?;
             let (image, notices) = {
                 let _manifest = game_lock(&home)?;
                 super::recover_game_install(&home).map_err(StartError::Journal)?;
@@ -416,7 +422,9 @@ impl Client<'_> {
             if !prepared.proven_by_seal {
                 progress(Progress::Verify);
             }
+            fence.revalidate(&home)?;
             let first = first.commit_prepared(&image, prepared, cancellation)?;
+            drop(fence);
             Ok((first.active.clone(), notices, Some(first)))
         })();
         if ready.is_err() {
@@ -558,25 +566,71 @@ fn turn_off_mods(
 #[cfg(test)]
 mod tests;
 
-/// Resolve an ordinary headless first Play lazily. An existing committed or pending
-/// build bypasses the catalogue completely; an explicit first selection remains exact.
-pub fn headless_first(instance: &instances::Instance) -> Result<FirstBuild, String> {
-    let installed = match instance.resolve_version(None) {
-        Ok(tag) => return FirstBuild::installed(&tag),
-        Err(error) => error,
+/// Review saved worlds before a first managed Play can commit a pointer or spawn the game.
+fn hold_first_play_world_fence(
+    home: &Path,
+    current_line: &sunrise_launcher_domain::GameLine,
+    target_tag: &str,
+    resources: &Path,
+) -> Result<crate::worlds::switch::Fence, StartError> {
+    let mut order = None;
+    let mut compare = |commit: &str| {
+        order
+            .get_or_insert_with(|| backend::WorldBuildOrder::for_target(target_tag))
+            .compare_saved(commit)
     };
-    let releases = backend::releases()?;
-    let release = if let Some(tag) = instance.version.as_deref() {
+    let (fence, question) = crate::worlds::switch::Fence::hold(
+        home,
+        crate::worlds::SuspectMods::new(),
+        |_| "",
+        Some(crate::worlds::switch::TargetAge {
+            data_version: backend::prepared_world_version(resources),
+            current_line: Some(current_line.clone()),
+            target_line: sunrise_launcher_domain::GameLine::of_tag(target_tag),
+            compare_saved: &mut compare,
+        }),
+    )?;
+    if question.needed() {
+        return Err(StartError::Other(question.lines().join("\n")));
+    }
+    Ok(fence)
+}
+
+fn select_headless_release<'a>(
+    instance: &instances::Instance,
+    releases: &'a [backend::Release],
+) -> Option<&'a backend::Release> {
+    if let Some(tag) = instance.version.as_deref() {
         releases
             .iter()
             .find(|release| release.tag == tag && release.asset.is_some())
     } else {
         instance
             .channel
-            .following(&releases)
-            .builds(&releases)
+            .following_for_line(&instance.game_line, releases)
+            .builds_for_line(&instance.game_line, releases)
             .next()
+    }
+}
+
+/// Resolve an ordinary headless first Play lazily. An existing committed or pending
+/// build bypasses the catalogue completely; an explicit first selection remains exact.
+pub fn headless_first(instance: &instances::Instance) -> Result<FirstBuild, String> {
+    let installed = match instance.resolve_version(None) {
+        Ok(tag) => {
+            let build = FirstBuild::installed(&tag)?;
+            if instance.version.is_some()
+                || sunrise_launcher_domain::GameLine::of_tag(build.base_tag())
+                    .is_none_or(|line| line == instance.game_line)
+            {
+                return Ok(build);
+            }
+            backend::no_version_installed()
+        }
+        Err(error) => error,
     };
+    let releases = backend::releases()?;
+    let release = select_headless_release(instance, &releases);
     FirstBuild::download(release.ok_or(installed)?)
 }
 
@@ -687,6 +741,211 @@ mod cli_log_tests {
         assert_eq!(
             crate::launcher_log::preparer_line("Preparing fixture resources (3 of 40)"),
             "Preparing: Preparing fixture resources (3 of 40)"
+        );
+    }
+
+    #[test]
+    fn headless_first_release_selection_stays_scoped_to_profile_game_line() {
+        use sunrise_launcher_domain::GameLine;
+        let make = |tag: &str, prerelease: bool, nightly: Option<&str>| backend::Release {
+            tag: tag.into(),
+            name: String::new(),
+            body: String::new(),
+            date: String::new(),
+            time: String::new(),
+            published_at: String::new(),
+            asset: Some(("asset".into(), 1)),
+            prerelease,
+            nightly: nightly.map(str::to_owned),
+            target_commitish: None,
+        };
+        let mut instance = instances::Instance {
+            id: "sunrise".into(),
+            name: "Sunrise".into(),
+            kind: instances::Kind::Default,
+            work: std::path::PathBuf::new(),
+            home: std::path::PathBuf::new(),
+            incarnation: None,
+            icon: None,
+            group: None,
+            version: None,
+            channel: instances::Channel::Stable,
+            game_line: GameLine::parse("26.3").unwrap(),
+            native_profile: Default::default(),
+            played: Default::default(),
+            last_played: None,
+            launch: Default::default(),
+        };
+        let only_26_4 = vec![
+            make("26.4-0.1.0", false, None),
+            make(
+                "nightly-26.4-2026-12-20-1a2b3c4",
+                false,
+                Some("nightly-26.4"),
+            ),
+        ];
+        assert!(select_headless_release(&instance, &only_26_4).is_none());
+
+        let mixed = vec![
+            make("26.4-0.1.0", false, None),
+            make("26.3-0.1.0", false, None),
+            make(
+                "nightly-26.4-2026-12-20-1a2b3c4",
+                false,
+                Some("nightly-26.4"),
+            ),
+        ];
+        assert_eq!(
+            select_headless_release(&instance, &mixed).map(|r| r.tag.as_str()),
+            Some("26.3-0.1.0")
+        );
+
+        instance.game_line = GameLine::parse("26.4").unwrap();
+        let no_26_4_stable = vec![
+            make("26.3-0.1.0", false, None),
+            make(
+                "nightly-26.4-2026-12-20-1a2b3c4",
+                false,
+                Some("nightly-26.4"),
+            ),
+        ];
+        assert_eq!(
+            select_headless_release(&instance, &no_26_4_stable).map(|r| r.tag.as_str()),
+            Some("nightly-26.4-2026-12-20-1a2b3c4")
+        );
+
+        instance.game_line = GameLine::parse("26.3").unwrap();
+        instance.version = Some("26.4-0.1.0".into());
+        assert_eq!(
+            select_headless_release(&instance, &only_26_4).map(|r| r.tag.as_str()),
+            Some("26.4-0.1.0")
+        );
+    }
+
+    #[test]
+    fn first_play_blocks_imported_world_on_cross_line_launch_and_allows_empty_profile() {
+        const CHILD: &str = "SUNRISE_TEST_FIRST_PLAY_WORLD_FENCE";
+        const TEST: &str = "managed_play::client::cli_log_tests::first_play_blocks_imported_world_on_cross_line_launch_and_allows_empty_profile";
+        if std::env::var_os(CHILD).is_none() {
+            let root = tempfile::tempdir().unwrap();
+            let output = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", TEST, "--nocapture"])
+                .env(CHILD, "1")
+                .env("SUNRISE_LAUNCHER_HOME", root.path().join("launcher"))
+                .env("SUNRISE_HOME", root.path().join("game"))
+                .env(
+                    "SUNRISE_LAUNCHER_LOCATION_FILE",
+                    root.path().join("location"),
+                )
+                .env("SUNRISE_NO_KEYCHAIN", "1")
+                .env("SUNRISE_LAUNCHER_DEVELOPER_OFFLINE", "1")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("test result: ok. 1 passed;"),
+                "{stdout}\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+        use sunrise_launcher_nbt::{write_named, Limits, NamedTag, Tag};
+        let tag = "26.4-0.1.0";
+        let base = backend::version_dir(tag);
+        std::fs::create_dir_all(&base).unwrap();
+        std::fs::write(
+            base.join("research-lock.json"),
+            r#"{"minecraft":{"version":"26.4","client_sha1":"c","server_sha1":"s"}}"#,
+        )
+        .unwrap();
+        std::fs::write(base.join(".installed"), []).unwrap();
+        std::fs::write(base.join(backend::CLIENT), b"fixture 26.4 client").unwrap();
+        let resources = backend::resources(tag);
+        std::fs::create_dir_all(&resources).unwrap();
+        std::fs::write(
+            resources.join("sunrise-resources.json"),
+            r#"{"data_version":4800}"#,
+        )
+        .unwrap();
+
+        let imported = instances::create("Imported", None).unwrap();
+        instances::edit(&imported.id, |meta| {
+            meta.game_line = sunrise_launcher_domain::GameLine::parse("26.3");
+        })
+        .unwrap();
+        let save = imported.home.join("saves/ImportedWorld");
+        std::fs::create_dir_all(&save).unwrap();
+        let level_bytes = write_named(
+            &NamedTag {
+                name: "".into(),
+                tag: Tag::compound([(
+                    "Data",
+                    Tag::compound([
+                        ("LevelName", Tag::String("ImportedWorld".into())),
+                        ("DataVersion", Tag::Int(4700)),
+                    ]),
+                )]),
+            },
+            Limits::saved(),
+        )
+        .unwrap();
+        let level_path = save.join("level.dat");
+        std::fs::write(&level_path, &level_bytes).unwrap();
+        let imported = instances::find(&imported.id).unwrap();
+        let blocked = Client {
+            instance: &imported,
+            accepted_account: Some("fixture"),
+            explicit_account: false,
+            piped: false,
+            registry: || None,
+        }
+        .start(
+            || FirstBuild::installed(tag),
+            |_| unreachable!("world fence must block before launch"),
+            |_| unreachable!(),
+            &native_mods::Cancellation::default(),
+            |_| {},
+        );
+        let Err(StartError::Other(msg)) = blocked else {
+            panic!("expected first Play world fence refusal");
+        };
+        assert!(
+            msg.contains("irreversibly upgrade") && msg.contains("ImportedWorld"),
+            "{msg}"
+        );
+        assert!(Active::read_pointer(&imported.home).unwrap().is_none());
+        let reopened = Profile::open(&imported.home, None).unwrap();
+        assert!(reopened.active().unwrap().is_none());
+        drop(reopened);
+        assert!(!crate::profile_txn::recovery_pending(&imported.home).unwrap());
+        assert_eq!(std::fs::read(&level_path).unwrap(), level_bytes);
+
+        let empty = instances::create("Empty", None).unwrap();
+        let reached = Client {
+            instance: &empty,
+            accepted_account: Some("fixture"),
+            explicit_account: false,
+            piped: false,
+            registry: || None,
+        }
+        .start(
+            || FirstBuild::installed(tag),
+            |_| Err("reached-launch-after-commit".into()),
+            |_| unreachable!(),
+            &native_mods::Cancellation::default(),
+            |_| {},
+        );
+        let err = reached.err();
+        assert!(
+            matches!(err, Some(StartError::Other(ref msg)) if msg == "reached-launch-after-commit"),
+            "{err:?}"
+        );
+        assert_eq!(
+            Active::read_pointer(&empty.home)
+                .unwrap()
+                .expect("empty profile commits active pointer")
+                .base(),
+            tag
         );
     }
 }

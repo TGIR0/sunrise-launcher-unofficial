@@ -71,7 +71,11 @@ impl Profile {
                     // Reserve the images before transfer without creating a resumable Play selection.
                     let choice = choose()?;
                     let proof = match &choice.selection {
-                        Selection::Download { archive } => Some(archive.prove(&choice.base)?),
+                        Selection::Download { archive } => Some(archive.prove_cancellable(
+                            &choice.base,
+                            choice.expected_commit.as_deref(),
+                            None,
+                        )?),
                         Selection::Cached { .. } => None,
                     };
                     let bound = Bound {
@@ -635,3 +639,107 @@ pub(crate) fn changed_files(
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod s3_binding_tests {
+    use super::*;
+    use sunrise_launcher_release_verify::{
+        sha256_hex, sums_file, SigningKey, RELEASE_FILE, SIGNATURE_V2, SUMS,
+    };
+
+    #[test]
+    fn first_build_download_enforces_target_commitish_against_signed_facts() {
+        let Some(asset) = backend::ASSET else { return };
+        let commit_ok = "1a2b3c4000000000000000000000000000000002";
+        let commit_wrong = "1a2b3c4000000000000000000000000000009999";
+        let tag = "nightly-26.4-2026-12-20-1a2b3c4";
+        let source = "nightly-26.4";
+        let mut release = backend::Release {
+            tag: tag.into(),
+            name: "Nightly 26.4 2026-12-20 · 1a2b3c4".into(),
+            body: String::new(),
+            date: "2026-12-20".into(),
+            time: String::new(),
+            published_at: String::new(),
+            asset: Some((crate::signed::asset_url(source, asset), 12)),
+            prerelease: false,
+            nightly: Some(source.into()),
+            target_commitish: None,
+        };
+        assert!(FirstBuild::download(&release).is_err());
+        release.target_commitish = Some(commit_ok.into());
+        let first = FirstBuild::download(&release).unwrap();
+        assert_eq!(first.expected_commit.as_deref(), Some(commit_ok));
+        let Selection::Download { archive } = &first.selection else {
+            panic!("expected download selection");
+        };
+        let (key, _) = SigningKey::generate().unwrap();
+        let keys = [key.public()];
+        let prove_for = |facts_commit: &str| {
+            let facts = serde_json::to_vec(&serde_json::json!({
+                "contract": 1,
+                "launcher_min": "1.0.0",
+                "channel": "nightly",
+                "build": tag,
+                "commit": facts_commit,
+                "version_id": "26.4",
+                "branch": "nightly/26.4"
+            }))
+            .unwrap();
+            let sums = sums_file(&[
+                (asset.into(), sha256_hex(b"archive")),
+                (RELEASE_FILE.into(), sha256_hex(&facts)),
+            ]);
+            let sig = key.sign(tag, sums.as_bytes());
+            archive.prove_with_commit(&first.base, first.expected_commit.as_deref(), &keys, |n| {
+                Ok(match n {
+                    SUMS => Some(sums.as_bytes().to_vec()),
+                    SIGNATURE_V2 => Some(sig.as_bytes().to_vec()),
+                    RELEASE_FILE => Some(facts.clone()),
+                    _ => None,
+                })
+            })
+        };
+        assert!(prove_for(commit_wrong).is_err());
+        assert!(prove_for(commit_ok).is_ok());
+    }
+
+    #[test]
+    fn installed_base_game_line_validates_imported_and_contradictory_metadata() {
+        use sunrise_launcher_domain::GameLine;
+        let root = tempfile::tempdir().unwrap();
+        let l263 = GameLine::parse("26.3").unwrap();
+        let l264 = GameLine::parse("26.4").unwrap();
+        assert_eq!(
+            installed_base_game_line_in(root.path(), "26.4-0.1.0"),
+            Some(l264.clone())
+        );
+        assert_eq!(
+            installed_base_game_line_in(root.path(), "v0.1.7"),
+            Some(l263)
+        );
+        let imported = root.path().join("imported-264");
+        fs::create_dir(&imported).unwrap();
+        fs::write(
+            imported.join("sunrise-release.json"),
+            br#"{"version_id":"26.4"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            installed_base_game_line_in(&imported, "imported-264"),
+            Some(l264.clone())
+        );
+        assert_eq!(installed_base_game_line_in(&imported, "26.3-0.1.0"), None);
+        let locked = root.path().join("locked-264");
+        fs::create_dir(&locked).unwrap();
+        fs::write(
+            locked.join("research-lock.json"),
+            br#"{"minecraft":{"version":"26.4"}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            installed_base_game_line_in(&locked, "locked-264"),
+            Some(l264)
+        );
+    }
+}

@@ -239,6 +239,21 @@ pub(super) fn game_releases_candidates(
     list: &[serde_json::Value],
     settings: &Settings,
 ) -> (Vec<Release>, Option<&'static str>) {
+    game_releases_candidates_with(list, settings, game_releases_with)
+}
+
+pub(super) fn exact_game_releases_candidates(
+    list: &[serde_json::Value],
+    settings: &Settings,
+) -> (Vec<Release>, Option<&'static str>) {
+    game_releases_candidates_with(list, settings, exact_game_releases_with)
+}
+
+fn game_releases_candidates_with(
+    list: &[serde_json::Value],
+    settings: &Settings,
+    parse: fn(&[serde_json::Value], &[Option<&str>]) -> Vec<Release>,
+) -> (Vec<Release>, Option<&'static str>) {
     let assets = game_assets_for(
         std::env::consts::OS,
         native_windows_architecture(),
@@ -249,7 +264,7 @@ pub(super) fn game_releases_candidates(
         (Some(asset), fallback)
     });
     let target = installation::sdk_target(selected_game_architecture(settings));
-    let releases = game_releases_with(
+    let releases = parse(
         list,
         &[asset, fallback, target.map(|_| sunrise_launcher_sdk::INDEX)],
     );
@@ -347,47 +362,42 @@ pub(super) fn check_sdk_offer_strict(
     Ok(())
 }
 
-/// Parse game releases with explicit asset preferences; SDK candidates are checked after parsing.
+/// Parse game releases for Follow feeds (rolling Nightlies only); SDK candidates are checked after parsing.
 pub(super) fn game_releases_with(
     list: &[serde_json::Value],
     assets: &[Option<&str>],
 ) -> Vec<Release> {
+    parse_game_releases(list, assets, false)
+}
+
+/// Parse game releases for exact installs and signed provenance, including dated Nightly sources.
+pub(crate) fn exact_game_releases_with(
+    list: &[serde_json::Value],
+    assets: &[Option<&str>],
+) -> Vec<Release> {
+    parse_game_releases(list, assets, true)
+}
+
+fn parse_game_releases(
+    list: &[serde_json::Value],
+    assets: &[Option<&str>],
+    include_dated_nightlies: bool,
+) -> Vec<Release> {
     use sunrise_launcher_release_verify::{
-        build_title_version, parse_build, parse_nightly_tag, tag_game_line, Channel,
+        build_title_version, parse_build, parse_nightly_tag, Channel,
     };
-    let keep = |tag: &str| {
-        parse_nightly_tag(tag).is_some_and(|n| n.date.is_none())
-            || dev_date(tag).is_some()
-            || is_game_tag(tag)
+    let keep = if include_dated_nightlies {
+        |tag: &str| parse_nightly_tag(tag).is_some() || dev_date(tag).is_some() || is_game_tag(tag)
+    } else {
+        |tag: &str| {
+            parse_nightly_tag(tag).is_some_and(|n| n.date.is_none())
+                || dev_date(tag).is_some()
+                || is_game_tag(tag)
+        }
     };
     let mut out = parse_releases(list, assets, keep);
     out.retain_mut(|r| match Channel::of(&r.tag) {
-        Some(Channel::Nightly) => {
-            let Some(rolling) = parse_nightly_tag(&r.tag).filter(|n| n.date.is_none()) else {
-                return false;
-            };
-            let version = crate::nightly::version_of(r);
-            let version_game = parse_build(Channel::Nightly, &version)
-                .map(|b| b.game)
-                .or_else(|| parse_nightly_tag(&version).map(|n| n.game));
-            if tag_game_line(&version) != Some(rolling.game_line())
-                || version_game != Some(rolling.game)
-            {
-                return false;
-            }
-            if let (Some(tc), Some(build)) = (
-                r.target_commitish.as_deref(),
-                parse_build(Channel::Nightly, &version),
-            ) {
-                if !super::release_selection::full_commit(tc) || !tc.starts_with(build.commit) {
-                    return false;
-                }
-            }
-            let source_tag = std::mem::replace(&mut r.tag, version);
-            r.prerelease = false;
-            r.nightly = Some(source_tag);
-            true
-        }
+        Some(Channel::Nightly) => admit_nightly_release(r, include_dated_nightlies),
         Some(Channel::Dev) => {
             if !r.prerelease || build_title_version(Channel::Dev, &r.name).as_ref() != Some(&r.tag)
             {
@@ -407,6 +417,59 @@ pub(super) fn game_releases_with(
         None => !r.prerelease,
     });
     out
+}
+
+fn admit_nightly_release(r: &mut Release, include_dated: bool) -> bool {
+    use sunrise_launcher_release_verify::{
+        build_title_version, parse_build, parse_nightly_tag, tag_game_line, Channel,
+    };
+    let Some(tag_parsed) = parse_nightly_tag(&r.tag) else {
+        return false;
+    };
+    if let Some(tag_date) = tag_parsed.date {
+        if !include_dated {
+            return false;
+        }
+        let Some(title_ver) = build_title_version(Channel::Nightly, &r.name) else {
+            return false;
+        };
+        let Some(parsed) = parse_build(Channel::Nightly, &title_ver) else {
+            return false;
+        };
+        if parsed.game != tag_parsed.game || parsed.date != tag_date {
+            return false;
+        }
+        if let Some(tc) = r.target_commitish.as_deref() {
+            if !super::release_selection::full_commit(tc) || !tc.starts_with(parsed.commit) {
+                return false;
+            }
+        }
+        let dated_tag = std::mem::replace(&mut r.tag, title_ver);
+        r.prerelease = false;
+        r.nightly = Some(dated_tag);
+        return true;
+    }
+    let version = crate::nightly::version_of(r);
+    let version_game = parse_build(Channel::Nightly, &version)
+        .map(|b| b.game)
+        .or_else(|| parse_nightly_tag(&version).map(|n| n.game));
+    if tag_game_line(&version) != Some(tag_parsed.game_line())
+        || version_game != Some(tag_parsed.game)
+    {
+        return false;
+    }
+    if let (Some(tc), Some(build)) = (
+        r.target_commitish.as_deref(),
+        parse_build(Channel::Nightly, &version),
+    ) {
+        if !super::release_selection::full_commit(tc) || !tc.starts_with(build.commit) {
+            return false;
+        }
+    }
+    let source_tag = std::mem::replace(&mut r.tag, version);
+    r.prerelease = false;
+    r.nightly = Some(source_tag);
+    true
 }
 
 /// Check the launcher's own release feed. An explicit check must ask GitHub even if the
@@ -448,6 +511,18 @@ pub(super) fn signed_launcher_offer(
 /// The newest Sunrise release that has a build for this platform.
 pub fn latest(releases: &[Release]) -> Option<&Release> {
     releases.iter().find(|r| r.asset.is_some())
+}
+
+/// The newest downloadable Sunrise release on `line` for `channel`, never crossing lines.
+pub fn latest_for_line<'a>(
+    line: &sunrise_launcher_domain::GameLine,
+    channel: crate::instances::Channel,
+    releases: &'a [Release],
+) -> Option<&'a Release> {
+    channel
+        .following_for_line(line, releases)
+        .builds_for_line(line, releases)
+        .next()
 }
 
 /// How often a launcher left open looks for new releases: they come out several times a day.
@@ -494,23 +569,10 @@ pub fn sunrise_update<'a>(
     installed: &[String],
     channel: crate::instances::Channel,
 ) -> Option<&'a Release> {
-    if let Some(installed_line) = crate::instances::newest_installed(channel, installed)
+    let line = crate::instances::newest_installed(channel, installed)
         .and_then(|tag| sunrise_launcher_domain::GameLine::of_tag(tag))
-    {
-        return sunrise_update_for_line(releases, installed, &installed_line, channel);
-    }
-    sunrise_update_for_line(
-        releases,
-        installed,
-        &sunrise_launcher_domain::GameLine::legacy(),
-        channel,
-    )
-    .or_else(|| {
-        channel
-            .builds(releases)
-            .next()
-            .filter(|r| !installed.contains(&r.tag))
-    })
+        .unwrap_or_else(sunrise_launcher_domain::GameLine::legacy);
+    sunrise_update_for_line(releases, installed, &line, channel)
 }
 
 /// The newest launcher release with an archive for this platform, if newer than this launcher ([`own_tag`]).
@@ -529,17 +591,34 @@ pub(super) fn launcher_update_from(releases: &[Release], own: &str) -> Option<Re
 /// Both release lists and both update kinds: static game releases published before launcher
 /// updates and SDK lookups, and neither feed's failure stopping the other's check.
 pub fn releases_and_updates(on_releases: impl FnMut(Result<Vec<Release>, String>)) -> Updates {
-    releases_and_updates_with(
+    let target = crate::instances::selection().ok().and_then(|instance| {
+        instance
+            .version
+            .is_none()
+            .then_some((instance.game_line, instance.channel))
+    });
+    releases_and_updates_core(
         release_list,
         installed,
-        crate::instances::selection()
-            .ok()
-            .and_then(|instance| instance.version.is_none().then_some(instance.channel)),
+        |offers, versions| {
+            target
+                .as_ref()
+                .and_then(|(line, channel)| {
+                    sunrise_update_for_line(offers, versions, line, *channel)
+                })
+                .cloned()
+        },
         || checked_launcher_update(crate::github::CachePolicy::PreferCache),
         on_releases,
+        |candidates, target| {
+            let base = crate::native_mods::sdk_cache::Base::from_env();
+            let keys = sunrise_launcher_release_verify::trusted_keys_for(GAME_REPO);
+            check_sdk_offers(candidates, target, &base, &keys)
+        },
     )
 }
 
+#[cfg(test)]
 pub(super) fn releases_and_updates_with(
     load: impl FnOnce() -> Result<Vec<serde_json::Value>, String>,
     installed: impl FnOnce() -> Vec<String>,
@@ -561,10 +640,33 @@ pub(super) fn releases_and_updates_with(
     )
 }
 
+#[cfg(test)]
 pub(super) fn releases_and_updates_with_sdk(
     load: impl FnOnce() -> Result<Vec<serde_json::Value>, String>,
     installed: impl FnOnce() -> Vec<String>,
     channel: Option<crate::instances::Channel>,
+    launcher: impl FnOnce() -> Result<Option<Release>, LauncherCheckError>,
+    on_releases: impl FnMut(Result<Vec<Release>, String>),
+    resolve_sdk: impl FnOnce(&mut [Release], &str) -> bool,
+) -> Updates {
+    releases_and_updates_core(
+        load,
+        installed,
+        |offers, versions| {
+            channel
+                .and_then(|c| sunrise_update(offers, versions, c))
+                .cloned()
+        },
+        launcher,
+        on_releases,
+        resolve_sdk,
+    )
+}
+
+fn releases_and_updates_core(
+    load: impl FnOnce() -> Result<Vec<serde_json::Value>, String>,
+    installed: impl FnOnce() -> Vec<String>,
+    pick_update: impl Fn(&[Release], &[String]) -> Option<Release>,
     launcher: impl FnOnce() -> Result<Option<Release>, LauncherCheckError>,
     mut on_releases: impl FnMut(Result<Vec<Release>, String>),
     resolve_sdk: impl FnOnce(&mut [Release], &str) -> bool,
@@ -583,9 +685,7 @@ pub(super) fn releases_and_updates_with_sdk(
                 candidates.clone()
             };
             let versions = installed();
-            updates.sunrise = channel
-                .and_then(|c| sunrise_update(&static_offers, &versions, c))
-                .cloned();
+            updates.sunrise = pick_update(&static_offers, &versions);
             on_releases(Ok(static_offers));
             if let Some(target) = target.filter(|_| has_sdk) {
                 pending_sdk = Some((candidates, target));
@@ -603,9 +703,7 @@ pub(super) fn releases_and_updates_with_sdk(
     }
     if let (Some((mut candidates, target)), Some(versions)) = (pending_sdk, installed_versions) {
         if resolve_sdk(&mut candidates, target) {
-            updates.sunrise = channel
-                .and_then(|c| sunrise_update(&candidates, &versions, c))
-                .cloned();
+            updates.sunrise = pick_update(&candidates, &versions);
             on_releases(Ok(candidates));
         }
     }
@@ -696,6 +794,59 @@ mod tests {
         assert_eq!(
             sunrise_update_for_line(&releases, &[], &l264, Dev).map(|r| r.tag.as_str()),
             Some("dev-26.4-2026-12-20-1a2b3c4")
+        );
+        // Without a 26.3 build, default update and latest_for_line never jump to 26.4.
+        let only_264 = game_releases_with(
+            serde_json::json!([
+                {"tag_name": "26.4-0.1.0", "assets": files},
+                {"tag_name": "nightly-26.4", "name": "Nightly 26.4 2026-12-20 · 1a2b3c4", "prerelease": true, "assets": files},
+            ])
+            .as_array()
+            .unwrap(),
+            &[Some(asset)],
+        );
+        assert!(sunrise_update(&only_264, &[], Stable).is_none());
+        assert!(sunrise_update(&only_264, &[], Nightly).is_none());
+        assert!(sunrise_update_for_line(&only_264, &[], &l263, Stable).is_none());
+        assert!(latest_for_line(&l263, Stable, &only_264).is_none());
+        assert_eq!(
+            latest_for_line(&l264, Stable, &only_264).map(|r| r.tag.as_str()),
+            Some("26.4-0.1.0")
+        );
+    }
+
+    #[test]
+    fn dated_nightly_stays_out_of_follow_but_resolves_for_exact_install() {
+        let asset = "sunrise-linux-x86_64.tar.gz";
+        let files = serde_json::json!([{"name": asset, "size": 1}]);
+        let commit_264 = "1a2b3c4000000000000000000000000000000002";
+        let commit_other = "0c02067000000000000000000000000000000001";
+        // Feed has ONLY dated Nightlies (no rolling `nightly-26.4` row).
+        let list = serde_json::json!([
+            {"tag_name": "nightly-26.4-2026-12-20", "name": "Nightly 26.4 2026-12-20 · 1a2b3c4", "prerelease": true, "target_commitish": commit_264, "assets": files},
+            {"tag_name": "nightly-26.4-2026-12-19", "name": "Nightly 26.4 2026-12-20 · 1a2b3c4", "prerelease": true, "target_commitish": commit_264, "assets": files},
+            {"tag_name": "nightly-26.4-2026-12-18", "name": "Nightly 26.3 2026-12-18 · 0c02067", "prerelease": true, "target_commitish": commit_other, "assets": files},
+            {"tag_name": "nightly-26.4-2026-12-17", "name": "Nightly 2026-12-17 · 1a2b3c4", "prerelease": true, "target_commitish": commit_264, "assets": files},
+            {"tag_name": "nightly-26.4-2026-12-16", "name": "Nightly 26.4 2026-12-16 · 1a2b3c4", "prerelease": true, "target_commitish": commit_other, "assets": files},
+            {"tag_name": "nightly-26.4-2026-12-15", "name": "Nightly 26.4", "published_at": "2026-12-15T00:00:00Z", "prerelease": true, "assets": files},
+        ]);
+        let entries = list.as_array().unwrap();
+        assert!(game_releases_with(entries, &[Some(asset)]).is_empty());
+        let exact = exact_game_releases_with(entries, &[Some(asset)]);
+        assert_eq!(exact.len(), 1, "{exact:?}");
+        assert_eq!(exact[0].tag, "nightly-26.4-2026-12-20-1a2b3c4");
+        assert_eq!(exact[0].nightly.as_deref(), Some("nightly-26.4-2026-12-20"));
+        assert_eq!(exact[0].target_commitish.as_deref(), Some(commit_264));
+        assert!(!exact[0].prerelease);
+        assert_eq!(
+            super::super::release_selection::by_tag(&exact, "nightly-26.4-2026-12-20-1a2b3c4")
+                .map(|r| r.nightly.as_deref()),
+            Some(Some("nightly-26.4-2026-12-20"))
+        );
+        assert_eq!(
+            super::super::release_selection::by_tag(&exact, "nightly-26.4-2026-12-20")
+                .map(|r| r.tag.as_str()),
+            Some("nightly-26.4-2026-12-20-1a2b3c4")
         );
     }
 }

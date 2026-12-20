@@ -249,13 +249,25 @@ pub fn play_target_for_line<'a>(
         }
         (Some(have), _) => Some(have),
         (None, Some(latest)) => Some(latest),
-        (None, None) if effective == Channel::Nightly => selected.filter(|tag| {
-            Channel::of_build(tag).is_none()
-                && (GameLine::of_tag(tag).as_ref() == Some(line)
-                    || (GameLine::of_tag(tag).is_none() && *line == GameLine::legacy()))
-        }),
+        (None, None) if effective == Channel::Nightly => {
+            selected.filter(|tag| fallback_matches_line(tag, line))
+        }
         (None, None) => None,
     }
+}
+
+fn fallback_matches_line(tag: &str, line: &GameLine) -> bool {
+    if Channel::of_build(tag).is_some() {
+        return false;
+    }
+    if crate::native_mods::is_derived(tag) {
+        let Some(base) = crate::native_mods::base_of(tag) else {
+            return false;
+        };
+        return GameLine::of_tag(&base)
+            .map_or(*line == GameLine::legacy(), |base_line| base_line == *line);
+    }
+    GameLine::of_tag(tag).map_or(*line == GameLine::legacy(), |tag_line| tag_line == *line)
 }
 
 impl Instance {
@@ -543,3 +555,81 @@ pub fn calendar_time(since_epoch: Duration) -> Option<SystemTime> {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod fallback_tests {
+    use super::*;
+
+    #[test]
+    fn play_target_for_line_validates_derived_native_and_imported_bases() {
+        const CHILD: &str = "SUNRISE_TEST_FALLBACK_DERIVED_LINE";
+        if std::env::var_os(CHILD).is_none() {
+            let root = tempfile::tempdir().unwrap();
+            let status = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "instances::fallback_tests::play_target_for_line_validates_derived_native_and_imported_bases",
+                ])
+                .env(CHILD, "1")
+                .env("SUNRISE_LAUNCHER_HOME", root.path().join("launcher"))
+                .env("SUNRISE_HOME", root.path().join("game"))
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+        let l263 = GameLine::parse("26.3").unwrap();
+        let l264 = GameLine::parse("26.4").unwrap();
+        let native_264 = "native-1a2b3c4-0123456789ab".to_owned();
+        let native_263 = "native-0c02067-0123456789ab".to_owned();
+        let native_unreadable = "native-deadbee-0123456789ab".to_owned();
+        let imported_264 = "imported-2026-12-20-1a2b3c4".to_owned();
+        let imported_unreadable = "imported-2026-12-20-deadbee".to_owned();
+        let legacy = "v2026.10.13".to_owned();
+
+        let write_native = |tag: &str, base: &str| {
+            let dir = backend::version_dir(tag);
+            fs::create_dir_all(&dir).unwrap();
+            let record = serde_json::json!({
+                "base": base,
+                "sunrise": "1a2b3c4000000000000000000000000000000001",
+                "target": "client",
+                "left_out": [],
+            });
+            fs::write(dir.join(crate::native_mods::RECORD), record.to_string()).unwrap();
+        };
+        write_native(&native_264, "26.4-0.1.0");
+        write_native(&native_263, "nightly-2026-12-19-0c02067");
+        let imp_dir = backend::version_dir(&imported_264);
+        fs::create_dir_all(&imp_dir).unwrap();
+        fs::write(
+            imp_dir.join(crate::build_import::RECORD),
+            r#"{"base": "26.4-0.1.0", "file": "sunrise-client"}"#,
+        )
+        .unwrap();
+
+        let pick = |line: &GameLine, tag: &String| {
+            play_target_for_line(
+                line,
+                Channel::Nightly,
+                &[],
+                std::slice::from_ref(tag),
+                None,
+                Some(tag),
+            )
+            .cloned()
+        };
+        assert_eq!(pick(&l263, &native_264), None);
+        assert_eq!(pick(&l264, &native_264), Some(native_264.clone()));
+        assert_eq!(pick(&l263, &native_263), Some(native_263.clone()));
+        assert_eq!(pick(&l264, &native_263), None);
+        assert_eq!(pick(&l263, &native_unreadable), None);
+        assert_eq!(pick(&l264, &native_unreadable), None);
+        assert_eq!(pick(&l263, &imported_264), None);
+        assert_eq!(pick(&l264, &imported_264), Some(imported_264.clone()));
+        assert_eq!(pick(&l263, &imported_unreadable), None);
+        assert_eq!(pick(&l264, &imported_unreadable), None);
+        assert_eq!(pick(&l263, &legacy), Some(legacy.clone()));
+        assert_eq!(pick(&l264, &legacy), None);
+    }
+}

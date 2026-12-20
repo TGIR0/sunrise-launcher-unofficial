@@ -532,7 +532,7 @@ pub fn valid_build_id(id: &str) -> bool {
 pub fn valid_build_id_v2(id: &str) -> bool {
     is_legacy_channel_build(id, "nightly")
         || is_legacy_channel_build(id, "dev")
-        || is_stable_build(id)
+        || is_stable_build_v2(id)
 }
 
 /// True for a schema-3 Sunrise build ID: stable, legacy Nightly/Dev, or versioned Nightly/Dev.
@@ -560,11 +560,13 @@ fn is_date_and_commit(rest: &str) -> bool {
             .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
-fn is_stable_build(id: &str) -> bool {
+fn is_stable_build_v2(id: &str) -> bool {
     let Some((game, version)) = id.split_once('-') else {
         return false;
     };
+    // Shipped v2 consumers parse each game-version component as u64.
     is_game_version(game)
+        && game.split('.').all(|part| part.parse::<u64>().is_ok())
         && semver::Version::parse(version)
             .is_ok_and(|semver| semver.pre.is_empty() && semver.build.is_empty())
 }
@@ -873,4 +875,22 @@ fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
     let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
     era * 146_097 + doe as i64 - 719_468
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn v2_stable_build_id_keeps_shipped_u64_bounds_while_v3_allows_canonical_mc() {
+        let max_u64 = format!("{}.1-0.1.0", u64::MAX);
+        assert!(valid_build_id_v2(&max_u64));
+        assert!(valid_build_id_v3(&max_u64));
+
+        let above_u64 = "18446744073709551616.1-0.1.0";
+        assert!(!valid_build_id_v2(above_u64));
+        assert!(!valid_build_id(above_u64));
+        assert!(valid_build_id_v3(above_u64));
+        assert_eq!(build_game_line(above_u64), Some("18446744073709551616.1"));
+    }
 }

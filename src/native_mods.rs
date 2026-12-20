@@ -829,12 +829,84 @@ pub(crate) fn resource_dependent(tag: &str) -> Option<String> {
         .find(|version| about(version).is_some_and(|about| about.base.eq_ignore_ascii_case(tag)))
 }
 
+/// Whether `version` is a native or imported build whose line comes from its recorded base.
+pub fn is_derived(version: &str) -> bool {
+    is_native(version) || crate::build_import::is_imported(version)
+}
+
+/// The underlying base release or Nightly of a native or imported build, if readable.
+pub fn base_of(version: &str) -> Option<String> {
+    if is_native(version) {
+        let base = about(version)?.base;
+        if crate::build_import::is_imported(&base) {
+            return crate::build_import::about(&base).map(|a| a.base);
+        }
+        return Some(base);
+    }
+    if crate::build_import::is_imported(version) {
+        return crate::build_import::about(version).map(|a| a.base);
+    }
+    None
+}
+
+/// The newest installed release or Nightly on `line` in the launcher's newest-first build list.
+pub fn newest_installed_for_line<'a>(
+    line: &crate::instances::GameLine,
+    installed: &'a [String],
+) -> Option<&'a String> {
+    installed.iter().find(|t| {
+        crate::instances::Channel::of_build(t).is_some()
+            && crate::instances::GameLine::of_tag(t).as_ref() == Some(line)
+            && !crate::draft_releases::is_test_build(t)
+    })
+}
+
 /// The newest installed release or Nightly in the launcher's newest-first build list (a test
 /// build from a draft's files only by its exact tag).
 pub fn newest_installed(installed: &[String]) -> Option<&String> {
     installed.iter().find(|t| {
         crate::instances::Channel::of_build(t).is_some() && !crate::draft_releases::is_test_build(t)
     })
+}
+
+/// Like [`base_for`], scoped to `line` so an absent or removed build never crosses game lines.
+pub fn base_for_line(
+    line: &crate::instances::GameLine,
+    current: Option<&str>,
+    installed: &[String],
+    update: bool,
+) -> Option<String> {
+    let imported = current.and_then(crate::build_import::about).map(|a| a.base);
+    match (update, imported.as_deref().or(current)) {
+        (true, Some(current)) => {
+            let native = about(current);
+            let base = native.as_ref().map_or(current, |build| build.base.as_str());
+            let channel = crate::instances::Channel::of_build(base)?;
+            let base_line = crate::instances::GameLine::of_tag(base)?;
+            (base_line == *line)
+                .then(|| {
+                    crate::instances::newest_installed_for_line(line, channel, installed).cloned()
+                })
+                .flatten()
+        }
+        (false, Some(v)) if installed.iter().any(|t| t == v) => {
+            let matches_line = if is_native(v) {
+                about(v).is_some_and(|a| {
+                    crate::instances::GameLine::of_tag(&a.base)
+                        .map_or(*line == crate::instances::GameLine::legacy(), |l| {
+                            l == *line
+                        })
+                })
+            } else {
+                crate::instances::GameLine::of_tag(v)
+                    .map_or(*line == crate::instances::GameLine::legacy(), |l| {
+                        l == *line
+                    })
+            };
+            matches_line.then(|| v.to_owned())
+        }
+        _ => newest_installed_for_line(line, installed).cloned(),
+    }
 }
 
 /// The installed version a build for an instance that plays `current` starts from: `current`
@@ -1854,6 +1926,11 @@ fn build_stages(
     let revision = build_revision(base, built_on.as_ref())?;
     let sdk_base = sdk_cache::Base::from_env();
     let keys = sunrise_launcher_release_verify::sdk_keys_for(backend::GAME_REPO);
+    let origin_base = crate::build_import::about(origin).map(|a| a.base);
+    let tagged_origin = origin_base.as_deref().unwrap_or(origin);
+    let expected_line = (!developer)
+        .then(|| sunrise_launcher_release_verify::tag_game_line(tagged_origin))
+        .flatten();
     // A developer install's checkout has no published surface to test against: its mods are
     // made for it exactly. Any other build tests each mod made for another build (SDK design §10).
     let sdk = if developer {
@@ -1887,7 +1964,7 @@ fn build_stages(
         None
     } else {
         let reading = std::time::Instant::now();
-        let sdk = sdk_cache::index(&sdk_base, &revision, &keys)?;
+        let sdk = sdk_cache::index_for_line(&sdk_base, &revision, expected_line, &keys)?;
         timed(tr("Reading the SDK index"), reading)?;
         Some(sdk)
     };
@@ -1903,7 +1980,12 @@ fn build_stages(
     // proved by, and this selection is what builds it. A developer base's own prebuilt game, else
     // the signed SDK (the commit's release for a developer base without one).
     let chosen = reuse::Chosen::select(local_sdk.as_deref(), sdk.clone(), || {
-        Ok(sdk_cache::index(&sdk_base, &revision, &keys)?)
+        Ok(sdk_cache::index_for_line(
+            &sdk_base,
+            &revision,
+            expected_line,
+            &keys,
+        )?)
     })?;
     // Give older SDK tools the exact pin they require, and hash the same inputs we build.
     // Only the incoming copies change; the recorded source digests still name the originals.
@@ -5686,6 +5768,29 @@ printf ']}}\n'
             None
         );
         assert_eq!(newer_than("dev-26.4-2026-12-21-2b3c4d5", &installed), None);
+
+        let l263 = crate::instances::GameLine::parse("26.3").unwrap();
+        let l264 = crate::instances::GameLine::parse("26.4").unwrap();
+        let only_264: Vec<String> = ["nightly-26.4-2026-12-21-2b3c4d5", "26.4-0.2.0"]
+            .map(String::from)
+            .to_vec();
+        assert_eq!(base_for_line(&l263, None, &only_264, false), None);
+        assert_eq!(
+            base_for_line(&l263, Some("26.3-0.1.0"), &only_264, false),
+            None
+        );
+        assert_eq!(
+            base_for_line(&l263, Some("26.4-0.2.0"), &only_264, false),
+            None
+        );
+        assert_eq!(
+            base_for_line(&l263, None, &installed, false).as_deref(),
+            Some("nightly-26.3-2026-12-20-1a2b3c4")
+        );
+        assert_eq!(
+            base_for_line(&l264, None, &only_264, false).as_deref(),
+            Some("nightly-26.4-2026-12-21-2b3c4d5")
+        );
     }
 
     #[test]

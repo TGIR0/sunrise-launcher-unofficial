@@ -148,10 +148,26 @@ const PARALLEL: usize = 4;
 pub fn check(index: &Index, build: &str) -> Result<(), String> {
     let base = sdk_cache::Base::from_env();
     let keys = sunrise_launcher_release_verify::sdk_keys_for(crate::backend::GAME_REPO);
-    let commit = &match index.build(build) {
-        Some(listed) => listed.commit.clone(),
-        None => sdk_cache::build_of(build, &base, &keys).map_err(|r| r.to_string())?,
+    let tag_line = sunrise_launcher_release_verify::tag_game_line(build);
+    let (commit, expected_line) = match index.build(build) {
+        Some(listed) => {
+            if let (Some(listed_line), Some(expected)) = (listed.game_line(), tag_line) {
+                sunrise_launcher_release_verify::check_game_version(build, expected, listed_line)?;
+            }
+            (
+                listed.commit.clone(),
+                listed
+                    .game_line()
+                    .map(str::to_owned)
+                    .or_else(|| tag_line.map(str::to_owned)),
+            )
+        }
+        None => (
+            sdk_cache::build_of(build, &base, &keys).map_err(|r| r.to_string())?,
+            tag_line.map(str::to_owned),
+        ),
     };
+    let commit = commit.as_str();
     let known = kept(commit);
     let wanted: Vec<&Release> = gaps(index, build)
         .into_iter()
@@ -200,7 +216,8 @@ pub fn check(index: &Index, build: &str) -> Result<(), String> {
 
     let cancellation = Cancellation::default();
     let _lease = super::build_lease(&cancellation, &|| {})?.map_err(super::cache_error)?;
-    let sdk = sdk_cache::index(&base, commit, &keys).map_err(|r| r.to_string())?;
+    let sdk = sdk_cache::index_for_line(&base, commit, expected_line.as_deref(), &keys)
+        .map_err(|r| r.to_string())?;
     let mut found = kept(commit);
     let save = |found: &Found| {
         let bytes = serde_json::to_vec_pretty(found).map_err(|e| e.to_string())?;

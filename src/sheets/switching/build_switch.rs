@@ -889,7 +889,80 @@ pub(super) fn can_fast_save_choice(
     }
     match managed_play::display_active(&instance.home) {
         Ok(Some(active)) => active.base() == tag,
-        Ok(None) => unplayed_target == Some(tag) && installed,
+        Ok(None) => {
+            unplayed_target == Some(tag)
+                && installed
+                && sunrise_launcher::instances::GameLine::of_tag(tag)
+                    .is_none_or(|line| line == instance.game_line)
+                && matches!(
+                    sunrise_launcher::worlds::review_risk(
+                        &instance.home,
+                        &sunrise_launcher::worlds::SuspectMods::new(),
+                    ),
+                    Ok(worlds) if worlds.is_empty()
+                )
+        }
         Err(_) => false,
+    }
+}
+
+#[cfg(test)]
+mod fast_save_tests {
+    use super::can_fast_save_choice;
+    use sunrise_launcher::instances::{Channel, GameLine, Instance, Kind as InstanceKind};
+    use sunrise_launcher_nbt::{write_named, Limits, NamedTag, Tag};
+
+    #[test]
+    fn unplayed_profile_with_saves_or_cross_line_target_cannot_fast_save() {
+        let dir = tempfile::tempdir().unwrap();
+        let instance = Instance {
+            id: "imported".into(),
+            name: "Imported".into(),
+            home: dir.path().to_path_buf(),
+            work: dir.path().to_path_buf(),
+            version: None,
+            channel: Channel::Stable,
+            game_line: GameLine::parse("26.3").unwrap(),
+            kind: InstanceKind::Own,
+            group: None,
+            icon: None,
+            native_profile: Default::default(),
+            last_played: None,
+            played: Default::default(),
+            launch: Default::default(),
+            incarnation: None,
+        };
+        assert!(can_fast_save_choice(
+            &instance,
+            "26.3-0.1.0",
+            Some("26.3-0.1.0"),
+            true
+        ));
+        assert!(!can_fast_save_choice(
+            &instance,
+            "26.4-0.1.0",
+            Some("26.4-0.1.0"),
+            true
+        ));
+        let save = dir.path().join("saves/ImportedWorld");
+        std::fs::create_dir_all(&save).unwrap();
+        let raw = write_named(
+            &NamedTag {
+                name: "".into(),
+                tag: Tag::compound([(
+                    "Data",
+                    Tag::compound([("LevelName", Tag::String("ImportedWorld".into()))]),
+                )]),
+            },
+            Limits::saved(),
+        )
+        .unwrap();
+        std::fs::write(save.join("level.dat"), raw).unwrap();
+        assert!(!can_fast_save_choice(
+            &instance,
+            "26.3-0.1.0",
+            Some("26.3-0.1.0"),
+            true
+        ));
     }
 }

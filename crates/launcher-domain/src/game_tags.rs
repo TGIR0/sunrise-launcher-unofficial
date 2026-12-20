@@ -1,12 +1,12 @@
 //! Game releases have their own tags. The launcher's `vX.Y.Z` feed is separate.
-use crate::nightly;
+use crate::{nightly, GameLine};
 use std::cmp::Ordering;
-use sunrise_launcher_release_verify::{is_game_version, parse_build, parse_nightly_tag, Channel};
+use sunrise_launcher_release_verify::{parse_build, parse_nightly_tag, Channel};
 
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
 enum GameOrder<'a> {
     Other,
-    Stable(Vec<u64>, [u64; 3]),
+    Stable(GameLine, [u64; 3]),
     Dev(&'a str),
     Nightly(&'a str),
     CurrentNightly,
@@ -14,13 +14,7 @@ enum GameOrder<'a> {
 
 fn stable(tag: &str) -> Option<(GameOrder<'_>, &str)> {
     let (game, version) = tag.split_once('-')?;
-    if !is_game_version(game) {
-        return None;
-    }
-    let game = game
-        .split('.')
-        .map(|n| n.parse::<u64>().ok())
-        .collect::<Option<Vec<_>>>()?;
+    let game = GameLine::parse(game)?;
     let semver = semver::Version::parse(version).ok()?;
     if !semver.pre.is_empty() || !semver.build.is_empty() {
         return None;
@@ -151,5 +145,53 @@ mod tests {
             compare_game_versions("v2026.10.13", "v0.2.0"),
             Ordering::Equal
         );
+    }
+
+    #[test]
+    fn stable_parsing_and_ordering_match_game_line_beyond_u64() {
+        let huge = "18446744073709551616";
+        let huger = "999999999999999999999999";
+        let lines = [
+            "26.3",
+            "26.3.0",
+            "26.3.1",
+            "26.4",
+            "26.4.1",
+            "26.10",
+            &format!("26.{huge}"),
+            &format!("26.{huge}.1"),
+            &format!("{huger}.0"),
+        ];
+        for line in &lines {
+            assert!(GameLine::parse(line).is_some(), "{line}");
+            let tag = format!("{line}-0.1.0");
+            assert!(is_game_tag(&tag), "{tag}");
+            assert_eq!(stable_version(&tag), Some("0.1.0"));
+        }
+        for (i, older_line) in lines.iter().enumerate() {
+            let older_parsed = GameLine::parse(older_line).unwrap();
+            let older_tag = format!("{older_line}-0.1.0");
+            for newer_line in &lines[i + 1..] {
+                let newer_parsed = GameLine::parse(newer_line).unwrap();
+                let newer_tag = format!("{newer_line}-0.1.0");
+                assert_eq!(older_parsed.cmp(&newer_parsed), Ordering::Less);
+                assert_eq!(
+                    compare_game_versions(&older_tag, &newer_tag),
+                    Ordering::Less,
+                    "{older_tag} < {newer_tag}"
+                );
+                assert_eq!(
+                    compare_game_versions(&newer_tag, &older_tag),
+                    Ordering::Greater,
+                    "{newer_tag} > {older_tag}"
+                );
+            }
+        }
+        for bad in ["026.3", "26.04", "26.4.01", "26.4.1.2", "26", ""] {
+            assert_eq!(GameLine::parse(bad), None, "{bad}");
+            let tag = format!("{bad}-0.1.0");
+            assert!(!is_game_tag(&tag), "{tag}");
+            assert_eq!(stable_version(&tag), None);
+        }
     }
 }

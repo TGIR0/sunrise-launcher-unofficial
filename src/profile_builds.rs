@@ -32,6 +32,16 @@ impl Launcher {
         self.target_version_for_line(&line, pin, channel)
     }
 
+    pub(super) fn known_nightly_for_line<'a>(&'a self, line: &GameLine) -> Option<&'a String> {
+        resolve_known_nightly(
+            &backend::data_dir().join("versions"),
+            line,
+            &self.installed,
+            self.known_nightly.as_ref(),
+            self.launcher_version(),
+        )
+    }
+
     /// The exact build a profile on `line` will play, including an explicit pin.
     pub(super) fn target_version_for_line<'a>(
         &'a self,
@@ -45,7 +55,7 @@ impl Launcher {
             channel,
             self.game_releases(),
             &self.installed,
-            self.known_nightly.as_ref(),
+            self.known_nightly_for_line(line),
             self.launcher_version(),
         )
     }
@@ -65,9 +75,17 @@ impl Launcher {
 
     /// Stable can follow an installed build even when its release feed is unavailable.
     pub(super) fn stable_available(&self) -> bool {
-        instances::newest_installed(Channel::Stable, &self.installed).is_some()
+        let line = self
+            .selected_instance()
+            .map(|profile| profile.game_line.clone())
+            .unwrap_or_else(GameLine::legacy);
+        self.stable_available_for_line(&line)
+    }
+
+    pub(super) fn stable_available_for_line(&self, line: &GameLine) -> bool {
+        instances::newest_installed_for_line(line, Channel::Stable, &self.installed).is_some()
             || Channel::Stable
-                .builds(self.game_releases())
+                .builds_for_line(line, self.game_releases())
                 .next()
                 .is_some()
     }
@@ -163,6 +181,21 @@ fn parse_published_at(value: &str) -> Option<chrono::DateTime<chrono::FixedOffse
         .flatten()
 }
 
+fn resolve_known_nightly<'a>(
+    versions: &Path,
+    line: &GameLine,
+    installed: &'a [String],
+    fallback_known: Option<&'a String>,
+    launcher_version: Option<&'a String>,
+) -> Option<&'a String> {
+    sunrise_launcher::nightly::known_install_for_line(versions, line, installed, launcher_version)
+        .or_else(|| {
+            fallback_known.filter(|tag| {
+                GameLine::of_tag(tag).as_ref() == Some(line) && installed.contains(tag)
+            })
+        })
+}
+
 /// Pick one tag for both the Home picker and Play. A pin is never replaced by another
 /// build just because it isn't installed yet. Channel release lists are newest first.
 fn profile_target<'a>(
@@ -197,8 +230,10 @@ fn profile_build_choices(
     let published = channel.builds_for_line(line, releases).map(|r| &r.tag);
     let games = installed.iter().filter(|tag| {
         let installed_channel = Channel::of_build(tag);
-        let line_matches = GameLine::of_tag(tag).as_ref() == Some(line)
-            || (GameLine::of_tag(tag).is_none() && *line == GameLine::legacy());
+        let derived_base = native_mods::base_of(tag);
+        let tag_for_line = derived_base.as_deref().unwrap_or(tag);
+        let line_matches = GameLine::of_tag(tag_for_line).as_ref() == Some(line)
+            || (GameLine::of_tag(tag_for_line).is_none() && *line == GameLine::legacy());
         if !line_matches {
             return false;
         }
@@ -907,5 +942,39 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn per_line_nightly_resolution_keeps_26_3_local_when_26_4_is_globally_newest() {
+        let versions = tempfile::tempdir().unwrap();
+        let l263 = GameLine::parse("26.3").unwrap();
+        let l264 = GameLine::parse("26.4").unwrap();
+        let n263_old = "nightly-2026-12-19-aaaaaaa".to_owned();
+        let n264 = "nightly-26.4-2026-12-20-bbbbbbb".to_owned();
+        let installed = [n264.clone(), n263_old.clone()];
+        let releases = [
+            Release {
+                nightly: Some("nightly-26.4".into()),
+                ..release(&n264, false, true)
+            },
+            release("nightly-2026-12-20-ccccccc", true, true),
+        ];
+        let resolve = |line: &GameLine, rels: &[Release]| {
+            let nightly =
+                resolve_known_nightly(versions.path(), line, &installed, Some(&n264), Some(&n264));
+            profile_target(
+                line,
+                None,
+                Channel::Nightly,
+                rels,
+                &installed,
+                nightly,
+                Some(&n264),
+            )
+            .cloned()
+        };
+        assert_eq!(resolve(&l263, &[]).as_ref(), Some(&n263_old));
+        assert_eq!(resolve(&l263, &releases).as_ref(), Some(&n263_old));
+        assert_eq!(resolve(&l264, &releases).as_ref(), Some(&n264));
     }
 }

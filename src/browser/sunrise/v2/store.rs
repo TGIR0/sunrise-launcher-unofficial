@@ -5,12 +5,88 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, MutexGuard};
 use sunrise_launcher_smod::index_v2::{self, Index, VerifyError};
 
 const CACHE_INDEX: &str = "index.json";
 const CACHE_SIG: &str = "index.json.minisig";
+const PUBLISH_LOCK_FILE: &str = ".registry-publish.lock";
 pub(super) const STATE_FILE: &str = "state.json";
+
+/// Cross-process publication gate (`COMMIT_LOCK` followed by `<mod-browser>/.registry-publish.lock`).
+pub(super) struct PublishGuard {
+    _process: MutexGuard<'static, ()>,
+    _file: fs::File,
+}
+
+impl PublishGuard {
+    pub(super) fn acquire(cache_dir: &Path) -> Result<Self, LoadError> {
+        let process = COMMIT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let lock_dir = lock_dir_for(cache_dir);
+        let dir_new = !lock_dir.exists();
+        fs::create_dir_all(lock_dir)
+            .map_err(|e| LoadError::Fetch(format!("{}: {e}", lock_dir.display())))?;
+        if dir_new {
+            sync_dir_load(lock_dir)?;
+            if let Some(parent) = lock_dir.parent().filter(|p| !p.as_os_str().is_empty()) {
+                sync_dir_load(parent)?;
+            }
+        }
+        let lock_path = lock_dir.join(PUBLISH_LOCK_FILE);
+        let file = fs::File::options()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(&lock_path)
+            .map_err(|e| LoadError::Fetch(format!("{}: {e}", lock_path.display())))?;
+        file.lock()
+            .map_err(|e| LoadError::Fetch(format!("{}: {e}", lock_path.display())))?;
+        Ok(Self {
+            _process: process,
+            _file: file,
+        })
+    }
+
+    pub(super) fn acquire_if_present(cache_dir: &Path) -> Result<Option<Self>, LoadError> {
+        if !lock_dir_for(cache_dir).exists() {
+            return Ok(None);
+        }
+        Self::acquire(cache_dir).map(Some)
+    }
+}
+
+fn lock_dir_for(cache_dir: &Path) -> &Path {
+    cache_dir
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."))
+}
+
+fn sync_dir_load(dir: &Path) -> Result<(), LoadError> {
+    crate::profile_txn::durable::sync_dir(dir)
+        .map_err(|e| LoadError::Fetch(format!("{}: {e}", dir.display())))
+}
+
+fn ensure_durable_dir(dir: &Path) -> Result<(), LoadError> {
+    let dir_new = !dir.exists();
+    let parent = dir.parent().filter(|p| !p.as_os_str().is_empty());
+    let parent_new = parent.is_some_and(|p| !p.exists());
+    fs::create_dir_all(dir).map_err(|e| LoadError::Fetch(format!("{}: {e}", dir.display())))?;
+    if dir_new {
+        sync_dir_load(dir)?;
+        if let Some(parent) = parent {
+            sync_dir_load(parent)?;
+            if let Some(grandparent) = parent
+                .parent()
+                .filter(|p| parent_new && !p.as_os_str().is_empty())
+            {
+                sync_dir_load(grandparent)?;
+            }
+        }
+    }
+    Ok(())
+}
 
 #[derive(Debug, Serialize)]
 pub(super) struct PersistedState {
@@ -123,7 +199,12 @@ impl Store {
 
     /// Returns the highest accepted serial tracked in memory or on disk.
     pub fn highest_serial(&self) -> Result<Option<u64>, LoadError> {
-        let disk_serial = read_state_in(&self.cache_dir)?.map(|state| state.highest_serial);
+        let disk_serial = match PublishGuard::acquire_if_present(&self.cache_dir)? {
+            Some(publish) => {
+                read_state_locked(&self.cache_dir, &publish)?.map(|state| state.highest_serial)
+            }
+            None => None,
+        };
         Ok(combine_serial(self.highest_serial, disk_serial))
     }
 
@@ -145,16 +226,60 @@ impl Store {
             Ok((bytes, sig_bytes)) => self.accept_raw_bytes(&bytes, &sig_bytes, now_unix),
             Err(FetchError::MissingSignature(reason)) => Err(LoadError::BadSignature(reason)),
             Err(error @ (FetchError::NotFound(_) | FetchError::Other(_))) => {
-                match self.load_cached(now_unix) {
-                    Ok(catalog) => Ok(catalog),
-                    Err(
-                        err @ (LoadError::KeyNotConfigured
-                        | LoadError::Rollback { .. }
-                        | LoadError::CorruptState(_)),
-                    ) => Err(err),
-                    Err(_) => Err(LoadError::Fetch(error.into_message())),
-                }
+                let publish = PublishGuard::acquire(&self.cache_dir)?;
+                self.load_fetch_error_locked(&publish, error, now_unix)
             }
+        }
+    }
+
+    /// Applies a structured fetch result while the caller holds [`PublishGuard`].
+    pub(super) fn load_from_fetch_result_locked(
+        &mut self,
+        publish: &PublishGuard,
+        fetched: Result<(Vec<u8>, Vec<u8>), FetchError>,
+        now_unix: i64,
+    ) -> Result<Catalog, LoadError> {
+        self.require_keys()?;
+        match fetched {
+            Ok((bytes, sig_bytes)) => {
+                let signature = std::str::from_utf8(&sig_bytes).map_err(|e| {
+                    LoadError::BadSignature(format!("invalid UTF-8 signature: {e}"))
+                })?;
+                let index = self.verify_payload(&bytes, signature)?;
+                self.commit_verified_locked(
+                    publish,
+                    index,
+                    &bytes,
+                    signature,
+                    now_unix,
+                    |_, path, data| fetch::write_atomic(path, data).map_err(LoadError::Fetch),
+                )
+            }
+            Err(FetchError::MissingSignature(reason)) => Err(LoadError::BadSignature(reason)),
+            Err(error @ (FetchError::NotFound(_) | FetchError::Other(_))) => {
+                self.load_fetch_error_locked(publish, error, now_unix)
+            }
+        }
+    }
+
+    fn load_fetch_error_locked(
+        &mut self,
+        publish: &PublishGuard,
+        error: FetchError,
+        now_unix: i64,
+    ) -> Result<Catalog, LoadError> {
+        if self.schema == index_v2::SCHEMA_V3 {
+            read_state_locked(&self.cache_dir, publish)?;
+            return Err(LoadError::Fetch(error.into_message()));
+        }
+        match self.load_cached_locked(publish, now_unix) {
+            Ok(catalog) => Ok(catalog),
+            Err(
+                err @ (LoadError::KeyNotConfigured
+                | LoadError::Rollback { .. }
+                | LoadError::CorruptState(_)),
+            ) => Err(err),
+            Err(_) => Err(LoadError::Fetch(error.into_message())),
         }
     }
 
@@ -188,7 +313,7 @@ impl Store {
         now_unix: i64,
     ) -> Result<Catalog, LoadError> {
         self.accept_bytes_inner(bytes, signature, now_unix, |_, path, data| {
-            fetch::write_atomic(path, data)
+            fetch::write_atomic(path, data).map_err(LoadError::Fetch)
         })
     }
 
@@ -198,12 +323,14 @@ impl Store {
         bytes: &[u8],
         signature: &str,
         now_unix: i64,
-        write_file: W,
+        mut write_file: W,
     ) -> Result<Catalog, LoadError>
     where
         W: FnMut(PublishStep, &Path, &[u8]) -> Result<(), String>,
     {
-        self.accept_bytes_inner(bytes, signature, now_unix, write_file)
+        self.accept_bytes_inner(bytes, signature, now_unix, |step, path, data| {
+            write_file(step, path, data).map_err(LoadError::Fetch)
+        })
     }
 
     fn verify_payload(&self, bytes: &[u8], signature: &str) -> Result<Index, VerifyError> {
@@ -223,17 +350,31 @@ impl Store {
         write_file: W,
     ) -> Result<Catalog, LoadError>
     where
-        W: FnMut(PublishStep, &Path, &[u8]) -> Result<(), String>,
+        W: FnMut(PublishStep, &Path, &[u8]) -> Result<(), LoadError>,
     {
         self.require_keys()?;
         let index = self.verify_payload(bytes, signature)?;
+        let publish = PublishGuard::acquire(&self.cache_dir)?;
+        self.commit_verified_locked(&publish, index, bytes, signature, now_unix, write_file)
+    }
 
-        let _commit = COMMIT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let state = read_state_in(&self.cache_dir)?;
+    fn commit_verified_locked<W>(
+        &mut self,
+        publish: &PublishGuard,
+        index: Index,
+        bytes: &[u8],
+        signature: &str,
+        now_unix: i64,
+        write_file: W,
+    ) -> Result<Catalog, LoadError>
+    where
+        W: FnMut(PublishStep, &Path, &[u8]) -> Result<(), LoadError>,
+    {
+        let state = read_state_locked(&self.cache_dir, publish)?;
         let disk_serial = match &state {
             Some(existing) => Some(existing.highest_serial),
             None => match &self.seed_v2_cache_dir {
-                Some(v2_dir) => read_state_in(v2_dir)?.map(|s| s.highest_serial),
+                Some(v2_dir) => read_state_locked(v2_dir, publish)?.map(|s| s.highest_serial),
                 None => None,
             },
         };
@@ -265,8 +406,23 @@ impl Store {
     /// Loads and re-verifies the cached copy from this store's namespace, checking serial floor.
     pub fn load_cached(&mut self, now_unix: i64) -> Result<Catalog, LoadError> {
         self.require_keys()?;
-        let _commit = COMMIT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let state = read_state_in(&self.cache_dir)?;
+        let Some(publish) = PublishGuard::acquire_if_present(&self.cache_dir)? else {
+            return Err(LoadError::Fetch(format!(
+                "{}: not found",
+                self.cache_dir.join(CACHE_INDEX).display()
+            )));
+        };
+        self.load_cached_locked(&publish, now_unix)
+    }
+
+    /// Loads and re-verifies the cached copy while the caller holds [`PublishGuard`].
+    pub(super) fn load_cached_locked(
+        &mut self,
+        publish: &PublishGuard,
+        now_unix: i64,
+    ) -> Result<Catalog, LoadError> {
+        self.require_keys()?;
+        let state = read_state_locked(&self.cache_dir, publish)?;
         let (index_path, sig_path) = match state.as_ref().and_then(|s| s.active.as_ref()) {
             Some(active) => (
                 self.cache_dir.join(active.index_name()),
@@ -342,10 +498,9 @@ impl Store {
         mut write_file: W,
     ) -> Result<(), LoadError>
     where
-        W: FnMut(PublishStep, &Path, &[u8]) -> Result<(), String>,
+        W: FnMut(PublishStep, &Path, &[u8]) -> Result<(), LoadError>,
     {
-        fs::create_dir_all(&self.cache_dir)
-            .map_err(|e| LoadError::Fetch(format!("{}: {e}", self.cache_dir.display())))?;
+        ensure_durable_dir(&self.cache_dir)?;
         let next = ActiveCache {
             snapshot: next_snapshot_id(serial).map_err(LoadError::Fetch)?,
         };
@@ -355,12 +510,12 @@ impl Store {
 
         if let Err(err) = write_file(PublishStep::Index, &index_path, bytes) {
             let _ = fs::remove_file(&index_path);
-            return Err(LoadError::Fetch(err));
+            return Err(err);
         }
         if let Err(err) = write_file(PublishStep::Signature, &sig_path, signature.as_bytes()) {
             let _ = fs::remove_file(&index_path);
             let _ = fs::remove_file(&sig_path);
-            return Err(LoadError::Fetch(err));
+            return Err(err);
         }
         let state_json = serde_json::to_vec(&PersistedState {
             highest_serial: serial,
@@ -370,7 +525,7 @@ impl Store {
         if let Err(err) = write_file(PublishStep::State, &state_path, &state_json) {
             let _ = fs::remove_file(&index_path);
             let _ = fs::remove_file(&sig_path);
-            return Err(LoadError::Fetch(err));
+            return Err(err);
         }
         if let Some(old) = previous_active.filter(|old| **old != next) {
             let _ = fs::remove_file(self.cache_dir.join(old.index_name()));
@@ -380,7 +535,14 @@ impl Store {
     }
 }
 
-pub(super) fn read_state_in(cache_dir: &Path) -> Result<Option<PersistedState>, LoadError> {
+pub(super) fn read_state_locked(
+    cache_dir: &Path,
+    _publish: &PublishGuard,
+) -> Result<Option<PersistedState>, LoadError> {
+    read_state_in(cache_dir)
+}
+
+fn read_state_in(cache_dir: &Path) -> Result<Option<PersistedState>, LoadError> {
     let state_path = cache_dir.join(STATE_FILE);
     match fs::read_to_string(&state_path) {
         Ok(text) => {

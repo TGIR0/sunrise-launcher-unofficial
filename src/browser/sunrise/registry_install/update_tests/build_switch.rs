@@ -928,3 +928,55 @@ fn same_line_26_3_update_does_not_prompt_cross_version_world_upgrade() {
         },
     );
 }
+
+#[test]
+fn cross_mc_patch_upgrade_recovers_game_line_after_interruption_without_choice() {
+    Fixture::run(
+        concat!(
+            module_path!(),
+            "::cross_mc_patch_upgrade_recovers_game_line_after_interruption_without_choice"
+        ),
+        |mut fixture| {
+            installed_version("26.4-0.1.0", 4800);
+            installed_version("26.4.1-0.1.0", 4800);
+            fs::create_dir_all(fixture.home()).unwrap();
+            fixture.play_on("26.4-0.1.0");
+            crate::instances::edit(&fixture.instance.id, |meta| {
+                meta.channel = Some(crate::instances::Channel::Stable);
+                meta.version = None;
+                meta.game_line = sunrise_launcher_domain::GameLine::parse("26.4");
+            })
+            .unwrap();
+            let meta_path = backend::data_dir().join("instances.json");
+            let pre_switch_meta = fs::read(&meta_path).unwrap();
+            fixture.instance = crate::instances::selection().unwrap();
+
+            let outcome = switch_with_approve(&fixture, "26.4.1-0.1.0", None, &|_| {
+                Ok(SwitchDecision::TurnOff)
+            })
+            .unwrap();
+            let Switched::Changed(active) = outcome else {
+                panic!("expected switch to 26.4.1-0.1.0");
+            };
+            assert_eq!(active.base(), "26.4.1-0.1.0");
+            let committed = active
+                .build_choice()
+                .expect("cross-line switch must commit a recoverable build_choice");
+            assert_ne!(committed.id, [0; 16]);
+            assert_active_pointer_has_no_game_line(&fixture);
+
+            // Simulate exit/crash right after active-build.json commit before instances.json saves.
+            fs::write(&meta_path, &pre_switch_meta).unwrap();
+            assert_eq!(saved_game_line(&fixture).as_deref(), Some("26.4"));
+
+            let recovered = crate::instances::list()
+                .into_iter()
+                .find(|inst| inst.id == fixture.instance.id)
+                .unwrap();
+            assert_eq!(recovered.game_line.as_str(), "26.4.1");
+            assert_eq!(recovered.channel, crate::instances::Channel::Stable);
+            assert_eq!(recovered.version, None);
+            assert_eq!(saved_game_line(&fixture).as_deref(), Some("26.4.1"));
+        },
+    );
+}

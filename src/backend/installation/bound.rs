@@ -142,6 +142,10 @@ impl BoundVariant {
 }
 
 impl GameDownload {
+    pub(crate) fn source(&self) -> &str {
+        &self.source
+    }
+
     fn architecture(&self) -> Option<InstalledGameArchitecture> {
         let requested = self.requested?;
         let binary = if self.file == INDEX {
@@ -198,19 +202,7 @@ impl GameDownload {
                 &[("title", &format!("{:?}", release.name))],
             ));
         }
-        if let (Some(tc), Some(channel)) =
-            (release.target_commitish.as_deref(), Channel::of(source))
-        {
-            let commit_ok = parse_build(channel, tag).is_some_and(|build| {
-                release_selection::full_commit(tc) && tc.starts_with(build.commit)
-            });
-            if !commit_ok {
-                return Err(crate::i18n::trf(
-                    "No exact download matches the saved build {version}.",
-                    &[("version", tag)],
-                ));
-            }
-        }
+        check_release_commit(source, tag, release.target_commitish.as_deref())?;
         let size = release.asset.as_ref().expect("the selected asset").1;
         let binding = Self {
             source: source.into(),
@@ -262,16 +254,18 @@ impl GameDownload {
         Ok(())
     }
 
-    pub(crate) fn prove(&self, tag: &str) -> Result<GameProof, String> {
-        self.prove_cancellable(tag, None, None)
-    }
-
     pub(crate) fn prove_cancellable(
         &self,
         tag: &str,
         expected_commit: Option<&str>,
         stop: Option<&crate::native_mods::Cancellation>,
     ) -> Result<GameProof, String> {
+        let expected_commit =
+            if !requires_release_file(&self.source, tag) && Channel::of(&self.source).is_none() {
+                expected_commit.filter(|tc| release_selection::full_commit(tc))
+            } else {
+                expected_commit
+            };
         let keys = sunrise_launcher_release_verify::trusted_keys_for(GAME_REPO);
         if self.file == INDEX {
             let base = Base::from_env();
@@ -282,41 +276,36 @@ impl GameDownload {
                 base.release_file(&self.source, tag, name)
                     .map_err(|error| error.to_string())
             };
-            match expected_commit {
-                None => self.prove_with(tag, &keys, fetch),
-                Some(commit) => prove_release_files_verified(
-                    &self.source,
-                    tag,
-                    &self.file,
-                    true,
-                    Some(commit),
-                    &keys,
-                    fetch,
-                )
-                .map(|(proof, _)| proof)
-                .map_err(Into::into),
-            }
+            prove_release_files_verified(
+                &self.source,
+                tag,
+                &self.file,
+                true,
+                expected_commit,
+                &keys,
+                fetch,
+            )
+            .map(|(proof, _)| proof)
+            .map_err(Into::into)
         } else {
             let fetch = |name: &str| {
                 fetch_small_cancellable(&crate::signed::asset_url(&self.source, name), stop)
             };
-            match expected_commit {
-                None => self.prove_with(tag, &keys, fetch),
-                Some(commit) => prove_release_files_verified(
-                    &self.source,
-                    tag,
-                    &self.file,
-                    false,
-                    Some(commit),
-                    &keys,
-                    fetch,
-                )
-                .map(|(proof, _)| proof)
-                .map_err(Into::into),
-            }
+            prove_release_files_verified(
+                &self.source,
+                tag,
+                &self.file,
+                false,
+                expected_commit,
+                &keys,
+                fetch,
+            )
+            .map(|(proof, _)| proof)
+            .map_err(Into::into)
         }
     }
 
+    #[cfg(test)]
     fn prove_with(
         &self,
         tag: &str,
@@ -331,6 +320,27 @@ impl GameDownload {
             keys,
             fetch,
         )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn prove_with_commit(
+        &self,
+        tag: &str,
+        expected_commit: Option<&str>,
+        keys: &[PublicKey],
+        fetch: impl Fn(&str) -> Result<Option<Vec<u8>>, String>,
+    ) -> Result<GameProof, String> {
+        prove_release_files_verified(
+            &self.source,
+            tag,
+            &self.file,
+            self.file == INDEX,
+            expected_commit,
+            keys,
+            fetch,
+        )
+        .map(|(proof, _)| proof)
+        .map_err(Into::into)
     }
 
     pub(crate) fn install(
@@ -641,6 +651,37 @@ impl From<ProveError> for String {
     }
 }
 
+fn check_release_commit(
+    source: &str,
+    tag: &str,
+    target_commitish: Option<&str>,
+) -> Result<(), ProveError> {
+    let invalid = || {
+        ProveError(crate::i18n::trf(
+            "No exact download matches the saved build {version}.",
+            &[("version", tag)],
+        ))
+    };
+    let required = requires_release_file(source, tag);
+    match target_commitish {
+        Some(tc) => {
+            if let Some(channel) = Channel::of(source) {
+                let ok = parse_build(channel, tag).is_some_and(|build| {
+                    release_selection::full_commit(tc) && tc.starts_with(build.commit)
+                });
+                if !ok {
+                    return Err(invalid());
+                }
+            } else if required && !release_selection::full_commit(tc) {
+                return Err(invalid());
+            }
+        }
+        None if required => return Err(invalid()),
+        None => {}
+    }
+    Ok(())
+}
+
 /// Verifies signed `SHA256SUMS` digests and S3 `sunrise-release.json` facts when required or listed.
 pub(crate) fn prove_release_files_verified<E: Into<String>>(
     source: &str,
@@ -652,6 +693,13 @@ pub(crate) fn prove_release_files_verified<E: Into<String>>(
     fetch: impl Fn(&str) -> Result<Option<Vec<u8>>, E>,
 ) -> Result<(GameProof, Option<release_selection::VerifiedReleaseFacts>), ProveError> {
     use sunrise_launcher_release_verify as verify;
+    if requires_release_file(source, tag)
+        && !expected_commit.is_some_and(release_selection::full_commit)
+    {
+        return Err(ProveError(format!(
+            "{tag} is missing its full release commit, so it can't be verified."
+        )));
+    }
     let channel = Channel::of(source);
     let sums = fetch(SUMS).map_err(|e| ProveError(e.into()))?;
     let signature = fetch(if channel.is_some() {
@@ -707,6 +755,7 @@ pub(crate) fn prove_release_files_verified<E: Into<String>>(
 }
 
 /// Verify the signed `SHA256SUMS` digest for `file` and `sunrise-release.json` when required or listed.
+#[cfg(test)]
 pub(crate) fn prove_release_files(
     source: &str,
     tag: &str,

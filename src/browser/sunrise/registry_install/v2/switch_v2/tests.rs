@@ -441,3 +441,244 @@ fn world_upgrade_question_formats_warning_and_keep_every_mod_still_asks_user() {
         ["Survival: will be irreversibly upgraded for a newer Minecraft version."]
     );
 }
+
+fn setup_isolated_build(tag: &str, data_version: i32) {
+    let base = backend::version_dir(tag);
+    fs::create_dir_all(&base).unwrap();
+    let mc = GameLine::of_tag(tag)
+        .map(|line| line.as_str().to_owned())
+        .unwrap_or_else(|| backend::PINNED_GAME.to_owned());
+    fs::write(
+        base.join("research-lock.json"),
+        serde_json::json!({"minecraft": {"version": mc, "client_sha1": "c", "server_sha1": "s"}})
+            .to_string(),
+    )
+    .unwrap();
+    fs::write(base.join(".installed"), []).unwrap();
+    fs::write(base.join(backend::CLIENT), format!("fixture client {tag}")).unwrap();
+    let resources = backend::resources(tag);
+    fs::create_dir_all(&resources).unwrap();
+    fs::write(
+        resources.join("sunrise-resources.json"),
+        serde_json::json!({"data_version": data_version}).to_string(),
+    )
+    .unwrap();
+}
+
+fn empty_v2_index(tag: &str) -> Arc<Index> {
+    Arc::new(
+        serde_json::from_value(serde_json::json!({
+            "schema": 2,
+            "serial": 1,
+            "generated": "2026-12-20T00:00:00Z",
+            "builds": [{ "id": tag, "commit": "a".repeat(40) }],
+            "categories": [],
+            "collections": [],
+            "projects": [],
+            "revoked": []
+        }))
+        .unwrap(),
+    )
+}
+
+fn write_test_world(home: &Path, name: &str, data_version: Option<i32>) -> PathBuf {
+    use sunrise_launcher_nbt::{write_named, Limits, NamedTag, Tag};
+    let dir = home.join("saves").join(name);
+    fs::create_dir_all(&dir).unwrap();
+    let mut fields = vec![("LevelName", Tag::String(name.into()))];
+    if let Some(dv) = data_version {
+        fields.push(("DataVersion", Tag::Int(dv)));
+    }
+    let raw = write_named(
+        &NamedTag {
+            name: "".into(),
+            tag: Tag::compound([("Data", Tag::compound(fields))]),
+        },
+        Limits::saved(),
+    )
+    .unwrap();
+    let path = dir.join("level.dat");
+    fs::write(&path, raw).unwrap();
+    path
+}
+
+fn run_isolated_child(env_key: &str, test_name: &str) -> bool {
+    if std::env::var_os(env_key).is_some() {
+        return true;
+    }
+    let root = tempfile::tempdir().unwrap();
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", test_name, "--nocapture"])
+        .env(env_key, "1")
+        .env("SUNRISE_LAUNCHER_HOME", root.path().join("launcher"))
+        .env("SUNRISE_HOME", root.path().join("game"))
+        .env(
+            "SUNRISE_LAUNCHER_LOCATION_FILE",
+            root.path().join("location"),
+        )
+        .env("SUNRISE_NO_KEYCHAIN", "1")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && stdout.contains("test result: ok. 1 passed;"),
+        "{stdout}\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    false
+}
+
+#[test]
+fn unplayed_imported_26_3_profile_switch_flags_upgrade_with_equal_or_missing_data_version() {
+    const TEST: &str = "browser::sunrise::registry_install::v2::switch_v2::tests::unplayed_imported_26_3_profile_switch_flags_upgrade_with_equal_or_missing_data_version";
+    if !run_isolated_child("SUNRISE_TEST_UNPLAYED_IMPORTED_SWITCH", TEST) {
+        return;
+    }
+    setup_isolated_build("26.4-0.1.0", 4800);
+    let profile = crate::instances::create("Imported", None).unwrap();
+    crate::instances::edit(&profile.id, |meta| {
+        meta.game_line = GameLine::parse("26.3");
+    })
+    .unwrap();
+    let equal_path = write_test_world(&profile.home, "EqualWorld", Some(4800));
+    let missing_path = write_test_world(&profile.home, "MissingWorld", None);
+    let equal_before = fs::read(&equal_path).unwrap();
+    let missing_before = fs::read(&missing_path).unwrap();
+    assert!(crate::managed_play::Active::read_pointer(&profile.home)
+        .unwrap()
+        .is_none());
+
+    let run_switch = |decision: SwitchDecision| {
+        let inst = crate::instances::find(&profile.id).unwrap();
+        let target = Target::of(&inst).unwrap();
+        let cancel = Cancellation::default();
+        switch_profile_build_v2_with(
+            &target,
+            target.identity(),
+            "26.4-0.1.0",
+            Some(BuildChoice::Follow(Channel::Stable)),
+            V2SwitchHooks {
+                switch: SwitchHooks {
+                    cancellation: &cancel,
+                    progress: &|_| {},
+                    approve: &|question| {
+                        assert_eq!(question.worlds.upgrade, ["EqualWorld", "MissingWorld"]);
+                        assert!(question.worlds.unknown_order.is_empty(), "{question:?}");
+                        Ok(decision)
+                    },
+                    at_cutoff: &|| Ok(()),
+                },
+                confirm_publisher_change: None,
+                pin_dir: None,
+                recover_held: false,
+            },
+            || Ok(empty_v2_index("26.4-0.1.0")),
+            &fetch_release_bytes,
+            &attestation::verify_release,
+        )
+    };
+
+    assert!(matches!(
+        run_switch(SwitchDecision::Cancel).unwrap(),
+        Switched::Stayed
+    ));
+    assert!(crate::managed_play::Active::read_pointer(&profile.home)
+        .unwrap()
+        .is_none());
+    assert_eq!(
+        crate::instances::find(&profile.id)
+            .unwrap()
+            .game_line
+            .as_str(),
+        "26.3"
+    );
+    assert_eq!(fs::read(&equal_path).unwrap(), equal_before);
+    assert_eq!(fs::read(&missing_path).unwrap(), missing_before);
+
+    let Switched::Changed(active) = run_switch(SwitchDecision::TurnOff).unwrap() else {
+        panic!("expected confirmed switch to 26.4-0.1.0");
+    };
+    assert_eq!(active.base(), "26.4-0.1.0");
+    assert_eq!(
+        crate::instances::find(&profile.id)
+            .unwrap()
+            .game_line
+            .as_str(),
+        "26.4"
+    );
+    assert_eq!(fs::read(&equal_path).unwrap(), equal_before);
+    assert_eq!(fs::read(&missing_path).unwrap(), missing_before);
+}
+
+#[test]
+fn already_selected_choice_save_refreshes_stale_explicit_game_line() {
+    const TEST: &str = "browser::sunrise::registry_install::v2::switch_v2::tests::already_selected_choice_save_refreshes_stale_explicit_game_line";
+    if !run_isolated_child("SUNRISE_TEST_ALREADY_SELECTED_LINE", TEST) {
+        return;
+    }
+    setup_isolated_build("26.4-0.1.0", 4800);
+    let profile = crate::instances::create("Active264", None).unwrap();
+    let cancel = Cancellation::default();
+    let mut managed = Profile::open_selected(&profile).unwrap();
+    managed
+        .begin_first(
+            || crate::managed_play::FirstBuild::installed("26.4-0.1.0"),
+            |_| {},
+        )
+        .unwrap()
+        .commit("26.4-0.1.0", &cancel)
+        .unwrap();
+    drop(managed);
+
+    crate::instances::edit(&profile.id, |meta| {
+        meta.game_line = GameLine::parse("26.3");
+        meta.channel = Some(Channel::Nightly);
+        meta.version = Some("26.4-0.1.0".into());
+    })
+    .unwrap();
+    let stale = crate::instances::find(&profile.id).unwrap();
+    assert_eq!(stale.game_line.as_str(), "26.3");
+
+    let target = Target::of(&stale).unwrap();
+    let outcome = switch_profile_build_v2_with(
+        &target,
+        target.identity(),
+        "26.4-0.1.0",
+        Some(BuildChoice::Follow(Channel::Stable)),
+        V2SwitchHooks {
+            switch: SwitchHooks {
+                cancellation: &cancel,
+                progress: &|_| {},
+                approve: &|_| unreachable!("already selected needs no prompt"),
+                at_cutoff: &|| Ok(()),
+            },
+            confirm_publisher_change: None,
+            pin_dir: None,
+            recover_held: false,
+        },
+        || unreachable!("already selected skips index fetch"),
+        &fetch_release_bytes,
+        &attestation::verify_release,
+    )
+    .unwrap();
+    assert!(matches!(outcome, Switched::AlreadySelected));
+    let refreshed = crate::instances::find(&profile.id).unwrap();
+    assert_eq!(refreshed.game_line.as_str(), "26.4");
+    assert_eq!(refreshed.channel, Channel::Stable);
+    assert_eq!(refreshed.version, None);
+
+    // The free helper shares the same writer and refreshes a stale line too.
+    crate::instances::edit(&profile.id, |meta| {
+        meta.game_line = GameLine::parse("26.3");
+    })
+    .unwrap();
+    crate::browser::sunrise::registry_install::save_build_choice(
+        &profile.id,
+        "26.4-0.1.0",
+        BuildChoice::Keep,
+    )
+    .unwrap();
+    let kept = crate::instances::find(&profile.id).unwrap();
+    assert_eq!(kept.game_line.as_str(), "26.4");
+    assert_eq!(kept.version.as_deref(), Some("26.4-0.1.0"));
+}

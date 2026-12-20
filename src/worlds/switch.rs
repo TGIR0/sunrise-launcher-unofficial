@@ -380,6 +380,36 @@ mod tests {
             ),
             Age::Newer
         );
+        assert_eq!(
+            age(
+                None,
+                Some(4800),
+                Some(&line_26_3),
+                Some(&line_26_4),
+                || unreachable!()
+            ),
+            Age::Upgrade
+        );
+        assert_eq!(
+            age(
+                Some(4800),
+                None,
+                Some(&line_26_4),
+                Some(&line_26_3),
+                || unreachable!()
+            ),
+            Age::Newer
+        );
+        assert_eq!(
+            age(
+                None,
+                None,
+                Some(&line_26_3),
+                Some(&line_26_3),
+                || unreachable!()
+            ),
+            Age::Unknown
+        );
 
         let (_, same_line) = Fence::hold(
             home.path(),

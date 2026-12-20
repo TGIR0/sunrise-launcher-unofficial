@@ -289,6 +289,7 @@ mod tests {
         index.build.nightly = Some("nightly-26.4-2026-12-20".into());
         let facts = serde_json::to_vec(&serde_json::json!({
             "contract": 1,
+            "launcher_min": "1.0.0",
             "channel": "nightly",
             "build": VERSION,
             "commit": COMMIT_264,
@@ -351,5 +352,129 @@ mod tests {
         assert!(check_game_offer(VERSION, SOURCE, Some(COMMIT_264), TRIPLE, &base, &keys).is_err());
         let kept_bad = tempfile::tempdir().unwrap();
         assert!(build_of_in(kept_bad.path(), VERSION, &base, &keys).is_err());
+    }
+
+    #[test]
+    fn signed_game_index_enforces_required_release_facts_and_index_for_line_checks_game_line() {
+        const COMMIT_264: &str = "1a2b3c4000000000000000000000000000000002";
+        const COMMIT_ALT: &str = "1a2b3c4000000000000000000000000000009999";
+        const NIGHTLY_TAG: &str = "nightly-26.4-2026-12-20";
+        const NIGHTLY_VER: &str = "nightly-26.4-2026-12-20-1a2b3c4";
+        const STABLE_264: &str = "26.4-0.1.0";
+        let mirror = tempfile::tempdir().unwrap();
+        let base = Base::Folder(mirror.path().to_owned());
+        let (key, _) = SigningKey::generate().unwrap();
+        let keys = [key.public()];
+        let mut index = index_of(&[], crate::rust_toolchain::VERSION);
+        index.build.commit = COMMIT_264.into();
+        index.build.game = "26.4".into();
+        index.build.date = "2026-12-19".into();
+
+        // Missing sunrise-release.json is rejected for versioned Nightly and non-26.3 Stable.
+        publish(
+            mirror.path(),
+            NIGHTLY_TAG,
+            NIGHTLY_VER,
+            &key,
+            index.to_json().as_bytes(),
+            &[],
+        );
+        publish(
+            mirror.path(),
+            STABLE_264,
+            STABLE_264,
+            &key,
+            index.to_json().as_bytes(),
+            &[],
+        );
+        assert!(build_of_in(
+            tempfile::tempdir().unwrap().path(),
+            NIGHTLY_VER,
+            &base,
+            &keys
+        )
+        .is_err());
+        assert!(build_of_in(
+            tempfile::tempdir().unwrap().path(),
+            STABLE_264,
+            &base,
+            &keys
+        )
+        .is_err());
+
+        // Mismatched commit in sunrise-release.json (even with same 7-char prefix) is rejected.
+        let bad_commit_facts = serde_json::to_vec(&serde_json::json!({
+            "contract": 1,
+            "launcher_min": "1.0.0",
+            "channel": "nightly",
+            "build": NIGHTLY_VER,
+            "commit": COMMIT_ALT,
+            "version_id": "26.4",
+            "branch": "nightly/26.4"
+        }))
+        .unwrap();
+        publish(
+            mirror.path(),
+            NIGHTLY_TAG,
+            NIGHTLY_VER,
+            &key,
+            index.to_json().as_bytes(),
+            &[(RELEASE_FILE, bad_commit_facts.as_slice())],
+        );
+        assert!(build_of_in(
+            tempfile::tempdir().unwrap().path(),
+            NIGHTLY_VER,
+            &base,
+            &keys
+        )
+        .is_err());
+
+        // Valid dated-only S3 release facts succeed for build_of_in (commit date != release date).
+        let good_facts = serde_json::to_vec(&serde_json::json!({
+            "contract": 1,
+            "launcher_min": "1.0.0",
+            "channel": "nightly",
+            "build": NIGHTLY_VER,
+            "commit": COMMIT_264,
+            "version_id": "26.4",
+            "branch": "nightly/26.4"
+        }))
+        .unwrap();
+        publish(
+            mirror.path(),
+            NIGHTLY_TAG,
+            NIGHTLY_VER,
+            &key,
+            index.to_json().as_bytes(),
+            &[(RELEASE_FILE, good_facts.as_slice())],
+        );
+        assert_eq!(
+            build_of_in(
+                tempfile::tempdir().unwrap().path(),
+                NIGHTLY_VER,
+                &base,
+                &keys
+            )
+            .unwrap(),
+            COMMIT_264
+        );
+
+        // Downstream SDK-by-commit lookup enforces expected game line.
+        let sdk_tag = format!("sdk-{COMMIT_264}");
+        publish(
+            mirror.path(),
+            &sdk_tag,
+            &sdk_tag,
+            &key,
+            index.to_json().as_bytes(),
+            &[],
+        );
+        let sdk_root = tempfile::tempdir().unwrap();
+        assert!(
+            index_in_for_line(sdk_root.path(), &base, COMMIT_264, Some("26.3"), &keys).is_err()
+        );
+        let sdk =
+            index_in_for_line(sdk_root.path(), &base, COMMIT_264, Some("26.4"), &keys).unwrap();
+        assert_eq!(sdk.index.build.game, "26.4");
     }
 }

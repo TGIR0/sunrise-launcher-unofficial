@@ -301,7 +301,9 @@ pub use version_storage::remove_version;
 
 mod release_selection;
 pub use release_selection::build_revision;
-pub(crate) use release_selection::WorldBuildOrder;
+pub(crate) use release_selection::{
+    exact_commit_for, verify_release_facts, VerifiedReleaseFacts, WorldBuildOrder,
+};
 
 /// One release's notes: the tag given, or the newest.
 pub fn release_notes(tag: Option<&str>) -> Result<Release, String> {
@@ -468,6 +470,10 @@ fn install_explicit_tag_from(
     let (candidates, target) = game_releases_candidates(list, settings);
     let mut release = release_selection::by_tag(&candidates, tag)
         .cloned()
+        .or_else(|| {
+            let (exact, _) = exact_game_releases_candidates(list, settings);
+            release_selection::by_tag(&exact, tag).cloned()
+        })
         .ok_or_else(|| crate::i18n::trf("No Sunrise release is tagged {tag}.", &[("tag", tag)]))?;
     if let Some(target) = target {
         check_sdk_offer_strict(&mut release, target, base, keys)?;
@@ -480,6 +486,20 @@ fn install_explicit_tag_from(
     install_selected_release(&release, catalog, as_update, install)
 }
 
+fn latest_line_for(
+    instance: &crate::instances::Instance,
+    selected: Option<&str>,
+) -> sunrise_launcher_domain::GameLine {
+    if instance.game_line != sunrise_launcher_domain::GameLine::legacy()
+        || instance.version.is_some()
+    {
+        return instance.game_line.clone();
+    }
+    selected
+        .and_then(sunrise_launcher_domain::GameLine::of_tag)
+        .unwrap_or_else(|| instance.game_line.clone())
+}
+
 fn install_offered_tag(
     releases: &[Release],
     tag: &str,
@@ -487,14 +507,11 @@ fn install_offered_tag(
     install: impl FnOnce(&Release) -> Result<InstallOutcome, String>,
 ) -> Result<String, String> {
     let release = if tag == "latest" {
-        crate::instances::selected()
-            .channel
-            .following(releases)
-            .builds(releases)
-            .next()
-            .ok_or_else(|| {
-                crate::i18n::tr("No release has a build for this platform yet.").to_string()
-            })?
+        let instance = crate::instances::selected();
+        let line = latest_line_for(&instance, Settings::load().selected.as_deref());
+        latest_for_line(&line, instance.channel, releases).ok_or_else(|| {
+            crate::i18n::tr("No release has a build for this platform yet.").to_string()
+        })?
     } else {
         release_selection::by_tag(releases, tag).ok_or_else(|| {
             crate::i18n::trf("No Sunrise release is tagged {tag}.", &[("tag", tag)])

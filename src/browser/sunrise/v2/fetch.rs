@@ -1,6 +1,6 @@
 use crate::i18n::{tr, trf};
 use std::fs;
-use std::io::{ErrorKind, Read, Write};
+use std::io::{ErrorKind, Read};
 use std::path::Path;
 use std::time::Duration;
 use sunrise_launcher_smod::index_v2;
@@ -158,18 +158,14 @@ pub(super) fn read_bounded_file(
 }
 
 pub(super) fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    let dir = path.parent().unwrap_or(Path::new("."));
-    fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    let mut temp = tempfile::Builder::new()
-        .prefix(".sunrise-v2-")
-        .tempfile_in(dir)
-        .map_err(|e| format!("{}: {e}", dir.display()))?;
-    temp.write_all(bytes)
-        .map_err(|e| format!("{}: {e}", path.display()))?;
-    temp.as_file()
-        .sync_all()
-        .map_err(|e| format!("{}: {e}", path.display()))?;
-    temp.persist(path)
-        .map_err(|e| format!("{}: {}", path.display(), e.error))?;
-    Ok(())
+    let dir = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let home = dir
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(dir);
+    crate::profile_txn::durable::replace(home, path, bytes)
+        .map_err(|e| format!("{}: {e}", path.display()))
 }

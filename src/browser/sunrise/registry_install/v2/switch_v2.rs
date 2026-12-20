@@ -244,6 +244,11 @@ pub(crate) fn switch_profile_build_v2_with(
         if let Some(choice) = choice {
             cancellation.begin_publication()?;
             target.save_build_choice(tag, choice)?;
+        } else if let Some(line) = GameLine::of_tag(tag).filter(|line| line != target.game_line()) {
+            cancellation.begin_publication()?;
+            crate::instances::edit(target.id(), |meta| {
+                meta.game_line = Some(line);
+            })?;
         }
         return Ok(Switched::AlreadySelected);
     };
@@ -260,12 +265,9 @@ pub(crate) fn switch_profile_build_v2_with(
         verify_release,
     )?;
     if let Switched::Changed(active) = &result {
-        if choice.is_some() {
-            if let Some(committed) = active.build_choice() {
-                target.sync_build_choice(committed);
-            }
-        }
-        if let Some(line) = GameLine::of_tag(active.base()) {
+        if let Some(committed) = active.build_choice() {
+            target.sync_build_choice(committed);
+        } else if let Some(line) = GameLine::of_tag(active.base()) {
             if let Err(error) = crate::instances::edit(target.id(), |meta| {
                 meta.game_line = Some(line);
             }) {
@@ -650,7 +652,8 @@ fn switch_build_v2_edit(
     let resources = edit.switch_resources()?;
     let current_line = edit
         .current()
-        .and_then(|active| GameLine::of_tag(active.base()));
+        .and_then(|active| GameLine::of_tag(active.base()))
+        .or_else(|| Some(target.game_line().clone()));
     let target_line = GameLine::of_tag(tag);
     let mut order = None;
     let mut compare = |commit: &str| {
@@ -668,8 +671,8 @@ fn switch_build_v2_edit(
         },
         Some(TargetAge {
             data_version: backend::prepared_world_version(&resources),
-            current_line,
-            target_line,
+            current_line: current_line.clone(),
+            target_line: target_line.clone(),
             compare_saved: &mut compare,
         }),
     )?;
@@ -758,7 +761,17 @@ fn switch_build_v2_edit(
             (proof, holds, removed)
         };
 
-    let committed_choice = choice.map(|choice| choice.commit(tag)).transpose()?;
+    let needs_line_choice = target_line
+        .as_ref()
+        .is_some_and(|line| Some(line) != current_line.as_ref() || line != target.game_line());
+    let committed_choice = match choice {
+        Some(choice) => Some(choice.commit(tag)?),
+        None if needs_line_choice => Some(crate::managed_play::CommittedBuildChoice::new(
+            Some(target.channel()),
+            target.version().map(str::to_owned),
+        )?),
+        None => None,
+    };
 
     let retired = retired_holds(rechecked, previous_holds, &final_holds);
     let active = edit.publish_switch(

@@ -2,7 +2,11 @@
 //! each build installs under its own `nightly-<date>-<commit>` name after version-bound signature
 //! verification. Updating that channel is explicit; an exact profile pin remains exact.
 use crate::backend::{self, Release};
-use std::{fs, path::Path};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs,
+    path::Path,
+};
 pub use sunrise_launcher_domain::date_of;
 use sunrise_launcher_domain::nightly::is_date;
 use sunrise_launcher_domain::GameLine;
@@ -203,6 +207,29 @@ pub fn known_install_for_line<'a>(
     selected: Option<&'a String>,
 ) -> Option<&'a String> {
     known_install_on_line(versions, line, installed, selected.map(String::as_str))
+}
+
+/// Newest identifiable installed Nightly per game line without ordering commit hashes.
+pub fn known_installs_by_line(
+    versions: &Path,
+    installed: &[String],
+    selected: Option<&str>,
+) -> BTreeMap<GameLine, String> {
+    let mut lines = BTreeSet::new();
+    for tag in installed {
+        if date_of(tag).is_some() {
+            if let Some(line) = GameLine::of_tag(tag) {
+                lines.insert(line);
+            }
+        }
+    }
+    let mut by_line = BTreeMap::new();
+    for line in lines {
+        if let Some(tag) = known_install_on_line(versions, &line, installed, selected) {
+            by_line.insert(line, tag.clone());
+        }
+    }
+    by_line
 }
 
 /// The newest installed Nightly we can identify without assuming that commit hashes are ordered.
@@ -831,5 +858,28 @@ mod tests {
             known_install_for_line(versions, &l2641, &installed, None),
             None
         );
+    }
+
+    #[test]
+    fn known_installs_by_line_keeps_every_lines_nightly_when_another_line_is_selected() {
+        let dir = tempfile::tempdir().unwrap();
+        let versions = dir.path();
+        let l263 = GameLine::parse("26.3").unwrap();
+        let l264 = GameLine::parse("26.4").unwrap();
+        let b263 = "nightly-2026-12-19-aaaaaaa".to_owned();
+        let b264 = "nightly-26.4-2026-12-20-bbbbbbb".to_owned();
+        let installed = vec![b264.clone(), b263.clone(), "26.4-0.1.0".to_owned()];
+
+        let by_line = known_installs_by_line(versions, &installed, Some(&b264));
+        assert_eq!(by_line.get(&l263), Some(&b263));
+        assert_eq!(by_line.get(&l264), Some(&b264));
+        assert_eq!(by_line.len(), 2);
+
+        let b263_same_day = "nightly-2026-12-19-ccccccc".to_owned();
+        record_current(versions, &b263_same_day).unwrap();
+        let tied = vec![b264.clone(), b263.clone(), b263_same_day.clone()];
+        let resolved = known_installs_by_line(versions, &tied, Some(&b264));
+        assert_eq!(resolved.get(&l263), Some(&b263_same_day));
+        assert_eq!(resolved.get(&l264), Some(&b264));
     }
 }
