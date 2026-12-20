@@ -77,8 +77,9 @@ impl Launcher {
         let bound = d
             .copy
             .as_ref()
-            .and_then(instances::CopyPreview::base)
+            .and_then(crate::instances_page::CopySource::base)
             .map(|tag| self.version_label(tag));
+        let copy_line = d.copy.as_ref().map(|c| c.instance.game_line.clone());
         let (busy, copy, icon, channel, pin, error) = (
             d.busy,
             d.copy.is_some(),
@@ -249,10 +250,18 @@ impl Launcher {
                     "This copy keeps {build} from the selected profile.",
                     &[("build", build)],
                 )));
+        } else if let Some(line) = copy_line.as_ref() {
+            form = form
+                .child(tr("Game build"))
+                .child(div().text_color(rgb(p.muted)).child(trf(
+                    "This copy keeps Minecraft {version} from the selected profile. Switch builds after creating it.",
+                    &[("version", line.as_str())],
+                )));
         } else {
-            let lines = backend::available_game_lines(
+            let lines = backend::available_game_lines_with(
                 self.game_releases(),
                 &self.installed,
+                &self.installed_lines,
                 Some(&game_line),
             );
             let stable_available = self.stable_available_for_line(&game_line);
@@ -368,45 +377,47 @@ impl Launcher {
                         .tab_stop(false)
                         .cursor_default()
                         .tooltip(crate::glass_ui::tip(why)),
-                    None => {
-                        option.on_click(cx.listener(move |this, _, _, cx| {
-                            let selected_line = duplicate
-                                .then(|| this.selected_instance().map(|i| i.game_line.clone()))
-                                .flatten();
-                            let preview = if duplicate {
-                                this.selected_instance()
-                                    .ok_or_else(|| {
-                                        tr("Select a Sunrise profile first.").to_string()
+                    None => option.on_click(cx.listener(move |this, _, _, cx| {
+                        let preview = if duplicate {
+                            this.selected_instance()
+                                .cloned()
+                                .ok_or_else(|| tr("Select a Sunrise profile first.").to_string())
+                                .and_then(|instance| {
+                                    instances::CopyPreview::read(&instance).map(|preview| {
+                                        Some(crate::instances_page::CopySource {
+                                            preview,
+                                            instance,
+                                        })
                                     })
-                                    .and_then(instances::CopyPreview::read)
-                                    .map(Some)
-                            } else {
-                                Ok(None)
-                            };
-                            if let Some(d) = this.instances.dialog.as_mut().filter(|d| !d.busy) {
-                                match preview {
-                                    Ok(copy) => {
+                                })
+                        } else {
+                            Ok(None)
+                        };
+                        if let Some(d) = this.instances.dialog.as_mut().filter(|d| !d.busy) {
+                            match preview {
+                                Ok(copy) => {
+                                    if let Some(source) = copy.as_ref() {
                                         if let Some(line) =
                                             crate::instances_page::resolve_new_game_line(
-                                                copy.as_ref()
-                                                    .and_then(instances::CopyPreview::base),
-                                                selected_line,
+                                                source.base(),
+                                                Some(source.instance.game_line.clone()),
                                             )
                                         {
                                             d.game_line = line;
                                         }
-                                        if duplicate || d.copy.is_some() {
-                                            d.pin = None;
-                                        }
-                                        d.copy = copy;
-                                        d.error = None;
+                                        d.channel = source.instance.channel;
+                                        d.pin = source.instance.version.clone();
+                                    } else if d.copy.is_some() {
+                                        d.pin = None;
                                     }
-                                    Err(error) => d.error = Some(error),
+                                    d.copy = copy;
+                                    d.error = None;
                                 }
+                                Err(error) => d.error = Some(error),
                             }
-                            cx.notify();
-                        }))
-                    }
+                        }
+                        cx.notify();
+                    })),
                 });
         }
         let mut icons = row().flex_wrap().child(
@@ -462,7 +473,7 @@ impl Launcher {
             ))
             .child(div().text_color(rgb(p.muted)).child(if editing {
                 tr("Rename it, move it to a group or pick another icon.")
-            } else if bound.is_some() {
+            } else if copy {
                 tr("Name the copy and pick an icon.")
             } else {
                 tr("Name it, pick what it plays, then an icon.")

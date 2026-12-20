@@ -61,8 +61,12 @@ impl Launcher {
                 let _ = sunrise_launcher::desktop::repair(backend::exe_path());
             });
         }
-        let (installed, known_nightly, known_installs_by_line) =
-            backend::play_installations_by_line(settings.selected.as_deref());
+        let backend::PlaySnapshot {
+            installed,
+            known_nightly,
+            known_installs_by_line,
+            installed_lines,
+        } = backend::play_snapshot(settings.selected.as_deref());
         if settings
             .selected
             .as_ref()
@@ -106,6 +110,7 @@ impl Launcher {
             releases: Load::Loading,
             installed,
             known_installs_by_line,
+            installed_lines,
             installing: None,
             install_stop: None,
             jobs: Default::default(),

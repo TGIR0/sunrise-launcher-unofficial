@@ -2795,5 +2795,13 @@
   "Minecraft version": "Minecraft version",
   "MINECRAFT VERSION": "MINECRAFT VERSION",
   "{game} · {channel} {version}": "{game} · {channel} {version}",
-  "{game} · {channel} · {month}": "{game} · {channel} · {month}"
+  "{game} · {channel} · {month}": "{game} · {channel} · {month}",
+  "Invalid build version {version}.": "Invalid build version {version}.",
+  "Cannot set --version {version} when copying {profile}. Switch builds after creating the copy.": "Cannot set --version {version} when copying {profile}. Switch builds after creating the copy.",
+  "Cannot set --game {game} when copying {profile}: it uses Minecraft {actual}. Switch builds after creating the copy.": "Cannot set --game {game} when copying {profile}: it uses Minecraft {actual}. Switch builds after creating the copy.",
+  "Cannot set --channel {channel} when copying {profile}: it follows {actual}. Switch builds after creating the copy.": "Cannot set --channel {channel} when copying {profile}: it follows {actual}. Switch builds after creating the copy.",
+  "{game} · Dev · finding builds…": "{game} · Dev · finding builds…",
+  "{game} · Dev · builds didn't load": "{game} · Dev · builds didn't load",
+  "{game} · Dev · no build yet": "{game} · Dev · no build yet",
+  "This copy keeps Minecraft {version} from the selected profile. Switch builds after creating it.": "This copy keeps Minecraft {version} from the selected profile. Switch builds after creating it."
 }

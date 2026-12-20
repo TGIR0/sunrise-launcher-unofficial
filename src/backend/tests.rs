@@ -4217,6 +4217,25 @@ fn available_game_lines_collects_sorts_newest_first_and_falls_back_to_legacy() {
 }
 
 #[test]
+fn available_game_lines_with_surfaces_imported_and_opaque_installed_builds() {
+    use crate::instances::GameLine;
+    let l263 = GameLine::parse("26.3").unwrap();
+    let l264 = GameLine::parse("26.4").unwrap();
+    let imported = "imported-2026-12-20-1a2b3c4".to_owned();
+    let installed = [imported.clone()];
+    let installed_lines = std::collections::BTreeMap::from([(imported, l264.clone())]);
+
+    assert_eq!(
+        available_game_lines_with(&[], &installed, &installed_lines, Some(&l263)),
+        vec![l264.clone(), l263]
+    );
+    assert_eq!(
+        available_game_lines_with(&[], &installed, &installed_lines, None),
+        vec![l264]
+    );
+}
+
+#[test]
 fn played_version_id_for_line_in_reads_disk_or_tag_or_fallback_without_global_bleed() {
     use crate::instances::GameLine;
     let root = tempfile::tempdir().unwrap();

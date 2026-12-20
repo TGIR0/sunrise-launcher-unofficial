@@ -315,10 +315,22 @@ pub(crate) fn played_version_id_for_line_in(
     fallback_line.as_str().to_owned()
 }
 
-/// Known Minecraft game lines from published releases, installed builds, and an optional active line, newest first.
-pub fn available_game_lines(
+/// Resolves an installed build's Minecraft game line from cached snapshot metadata, else its tag.
+pub fn installed_tag_line(
+    tag: &str,
+    installed_lines: &std::collections::BTreeMap<String, crate::instances::GameLine>,
+) -> Option<crate::instances::GameLine> {
+    installed_lines
+        .get(tag)
+        .cloned()
+        .or_else(|| crate::instances::GameLine::of_tag(tag))
+}
+
+/// Known Minecraft game lines from releases, installed builds with snapshot lines, and an active line.
+pub fn available_game_lines_with(
     releases: &[Release],
     installed: &[String],
+    installed_lines: &std::collections::BTreeMap<String, crate::instances::GameLine>,
     extra: Option<&crate::instances::GameLine>,
 ) -> Vec<crate::instances::GameLine> {
     let mut lines: std::collections::BTreeSet<crate::instances::GameLine> = releases
@@ -327,7 +339,7 @@ pub fn available_game_lines(
         .chain(
             installed
                 .iter()
-                .filter_map(|tag| crate::instances::GameLine::of_tag(tag)),
+                .filter_map(|tag| installed_tag_line(tag, installed_lines)),
         )
         .chain(extra.cloned())
         .collect();
@@ -335,6 +347,20 @@ pub fn available_game_lines(
         lines.insert(crate::instances::GameLine::legacy());
     }
     lines.into_iter().rev().collect()
+}
+
+/// Known Minecraft game lines from published releases, installed builds, and an optional active line, newest first.
+pub fn available_game_lines(
+    releases: &[Release],
+    installed: &[String],
+    extra: Option<&crate::instances::GameLine>,
+) -> Vec<crate::instances::GameLine> {
+    available_game_lines_with(
+        releases,
+        installed,
+        &std::collections::BTreeMap::new(),
+        extra,
+    )
 }
 
 fn played_by(tag: Option<&str>, field: &str) -> String {

@@ -121,12 +121,27 @@ impl Launcher {
         lines(
             releases,
             &self.installed,
+            &self.installed_lines,
             plays,
             instance.channel,
-            self.ui.sheets.versions.find.text(),
-            self.ui.sheets.versions.line_filter.as_ref(),
-            self.ui.sheets.versions.show_dev,
+            ListFilter {
+                query: self.ui.sheets.versions.find.text(),
+                line: self.ui.sheets.versions.line_filter.as_ref(),
+                show_dev: self.ui.sheets.versions.show_dev,
+            },
         )
+    }
+
+    fn reconcile_versions_pick(&mut self) {
+        let Some(instance) = self.selected_instance() else {
+            self.ui.sheets.versions.pick = None;
+            self.ui.sheets.versions.preview = None;
+            return;
+        };
+        let plays = self.profile_target(instance);
+        let rows = self.version_lines(instance, plays.as_deref());
+        let v = &mut self.ui.sheets.versions;
+        reconcile_pick(&mut v.pick, &mut v.preview, &rows);
     }
 
     /// Every build `instance` could switch to besides `plays` (the picker's list), to find one
@@ -144,6 +159,7 @@ impl Launcher {
         line_switch_candidates(
             releases,
             &self.installed,
+            &self.installed_lines,
             plays,
             instance.channel,
             &instance.game_line,
@@ -157,9 +173,10 @@ impl Launcher {
     }
 
     fn versions_filter_bar(&self, instance: &instances::Instance, cx: &mut Context<Self>) -> Div {
-        let lines = backend::available_game_lines(
+        let lines = backend::available_game_lines_with(
             self.game_releases(),
             &self.installed,
+            &self.installed_lines,
             Some(&instance.game_line),
         );
         let active_line = self.ui.sheets.versions.line_filter.as_ref();
@@ -175,6 +192,7 @@ impl Launcher {
                 let v = &mut this.ui.sheets.versions;
                 v.line_filter = None;
                 v.rows.clear();
+                this.reconcile_versions_pick();
                 cx.notify();
             })),
         );
@@ -188,6 +206,7 @@ impl Launcher {
                         let v = &mut this.ui.sheets.versions;
                         v.line_filter = Some(pick.clone());
                         v.rows.clear();
+                        this.reconcile_versions_pick();
                         cx.notify();
                     }),
                 ),
@@ -204,6 +223,7 @@ impl Launcher {
                 let v = &mut this.ui.sheets.versions;
                 v.show_dev = !v.show_dev;
                 v.rows.clear();
+                this.reconcile_versions_pick();
                 cx.notify();
             }))
         });
@@ -225,13 +245,17 @@ impl Launcher {
         let is_pack = instance.kind == instances::Kind::Pack;
         let home = instance.home.clone();
         let current = plays.as_deref();
+        let already_kept = instance.version.as_deref() == current;
         let query = self.ui.sheets.versions.find.text().to_owned();
         let filter_bar = self.versions_filter_bar(instance, cx);
         let list = Rc::new(self.version_lines(instance, current));
+        {
+            let v = &mut self.ui.sheets.versions;
+            reconcile_pick(&mut v.pick, &mut v.preview, &list);
+        }
         let list_height = self.versions_list_height(list.len());
         let pick = self.ui.sheets.versions.pick.clone();
         let choice = Some(BuildChoice::Keep);
-        let already_kept = instance.version.as_deref() == current;
 
         let focus = self
             .ui
@@ -592,9 +616,21 @@ impl Launcher {
     }
 }
 
+fn reconcile_pick(pick: &mut Option<String>, preview: &mut Option<FitPreview>, rows: &[Line]) {
+    let visible = pick.as_deref().is_some_and(|tag| {
+        rows.iter()
+            .any(|row| matches!(row, Line::Build(b) if b.tag == tag))
+    });
+    if !visible {
+        *pick = None;
+        *preview = None;
+    }
+}
+
 fn line_switch_candidates(
     releases: &[Release],
     installed: &[String],
+    installed_lines: &std::collections::BTreeMap<String, instances::GameLine>,
     plays: Option<&str>,
     channel: Channel,
     profile_line: &instances::GameLine,
@@ -602,15 +638,21 @@ fn line_switch_candidates(
     let mut tags: Vec<String> = lines(
         releases,
         installed,
+        installed_lines,
         plays,
         channel,
-        "",
-        Some(profile_line),
-        false,
+        ListFilter {
+            query: "",
+            line: Some(profile_line),
+            show_dev: false,
+        },
     )
     .into_iter()
     .filter_map(|line| match line {
-        Line::Build(b) if instances::GameLine::of_tag(&b.tag).as_ref() == Some(profile_line) => {
+        Line::Build(b)
+            if backend::installed_tag_line(&b.tag, installed_lines).as_ref()
+                == Some(profile_line) =>
+        {
             Some(b.tag)
         }
         _ => None,
@@ -664,8 +706,9 @@ mod candidate_tests {
             "nightly-2026-12-18-bbbbbbb".to_owned(),
         ];
 
+        let empty = std::collections::BTreeMap::new();
         assert_eq!(
-            line_switch_candidates(&releases, &installed, None, Channel::Nightly, &l263),
+            line_switch_candidates(&releases, &installed, &empty, None, Channel::Nightly, &l263),
             [
                 "nightly-2026-12-19-0c02067",
                 "nightly-2026-12-18-bbbbbbb",
@@ -673,7 +716,7 @@ mod candidate_tests {
             ]
         );
         assert_eq!(
-            line_switch_candidates(&releases, &installed, None, Channel::Stable, &l264),
+            line_switch_candidates(&releases, &installed, &empty, None, Channel::Stable, &l264),
             [
                 "26.4-0.1.0",
                 "nightly-26.4-2026-12-20-1a2b3c4",

@@ -83,17 +83,6 @@ fn build_size(build: &Build) -> String {
     }
 }
 
-fn storage_build_line(tag: &str) -> Option<instances::GameLine> {
-    if native_mods::is_native(tag) {
-        return crate::profile_builds::native_base(tag)
-            .and_then(|base| instances::GameLine::of_tag(&base));
-    }
-    if build_import::is_imported(tag) {
-        return build_import::about(tag).and_then(|about| instances::GameLine::of_tag(&about.base));
-    }
-    instances::GameLine::of_tag(tag)
-}
-
 fn group_storage_builds_with<'a>(
     rows: &'a [Build],
     line_of: impl Fn(&str) -> Option<instances::GameLine>,
@@ -118,8 +107,13 @@ fn group_storage_builds_with<'a>(
     groups
 }
 
-fn group_storage_builds(rows: &[Build]) -> Vec<(Option<instances::GameLine>, Vec<&Build>)> {
-    group_storage_builds_with(rows, storage_build_line)
+fn group_storage_builds<'a>(
+    rows: &'a [Build],
+    installed_lines: &std::collections::BTreeMap<String, instances::GameLine>,
+) -> Vec<(Option<instances::GameLine>, Vec<&'a Build>)> {
+    group_storage_builds_with(rows, |tag| {
+        backend::installed_tag_line(tag, installed_lines)
+    })
 }
 
 fn storage_group_heading(line: Option<&instances::GameLine>) -> Div {
@@ -602,7 +596,7 @@ impl Launcher {
                 cx,
             ));
         }
-        for (line, builds) in group_storage_builds(rows) {
+        for (line, builds) in group_storage_builds(rows, &self.installed_lines) {
             card.push(storage_group_heading(line.as_ref()));
             for build in builds {
                 self.push_storage_build_card(&mut card, build, available, cx);
@@ -804,8 +798,9 @@ mod tests {
                 })
                 .collect()
         }
+        let empty = std::collections::BTreeMap::new();
         assert_eq!(
-            summary(group_storage_builds(&rows)),
+            summary(group_storage_builds(&rows, &empty)),
             vec![
                 (Some("26.4.1".into()), vec!["dev-26.4.1-2026-12-20-2b3c4d5"]),
                 (Some("26.4".into()), vec!["nightly-26.4-2026-12-20-1a2b3c4"]),
@@ -816,17 +811,24 @@ mod tests {
                 (None, vec!["v1.0.0", "native-unknown"]),
             ]
         );
-        let mapped = group_storage_builds_with(&rows, |tag| match tag {
-            "native-unknown" => instances::GameLine::parse("26.4"),
-            other => storage_build_line(other),
-        });
+        let mut with_imported = rows.clone();
+        with_imported.push(row("imported-2026-12-20-1a2b3c4"));
+        let l264 = instances::GameLine::parse("26.4").unwrap();
+        let cached = std::collections::BTreeMap::from([
+            ("native-unknown".to_owned(), l264.clone()),
+            ("imported-2026-12-20-1a2b3c4".to_owned(), l264),
+        ]);
         assert_eq!(
-            summary(mapped),
+            summary(group_storage_builds(&with_imported, &cached)),
             vec![
                 (Some("26.4.1".into()), vec!["dev-26.4.1-2026-12-20-2b3c4d5"]),
                 (
                     Some("26.4".into()),
-                    vec!["nightly-26.4-2026-12-20-1a2b3c4", "native-unknown"],
+                    vec![
+                        "nightly-26.4-2026-12-20-1a2b3c4",
+                        "native-unknown",
+                        "imported-2026-12-20-1a2b3c4",
+                    ],
                 ),
                 (
                     Some("26.3".into()),

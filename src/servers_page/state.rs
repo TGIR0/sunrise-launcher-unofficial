@@ -80,6 +80,8 @@ pub(crate) struct Servers {
     pub(super) public_lookup: PublicLookup,
     public_lookup_request: u64,
     pub(super) public_lookup_in_flight: Option<u64>,
+    pub(super) faces_resources: Option<PathBuf>,
+    pub(super) faces_key: Option<String>,
     pub(super) faces: HashMap<String, Option<Vec<[u8; 4]>>>,
     pub(super) tx: Sender<Event>,
     pub(super) rx: Receiver<Event>,
@@ -181,6 +183,8 @@ impl Servers {
             public_lookup: PublicLookup::Idle,
             public_lookup_request: 0,
             public_lookup_in_flight: None,
+            faces_resources: None,
+            faces_key: None,
             faces: HashMap::new(),
             tx,
             rx,
@@ -417,6 +421,35 @@ impl Servers {
         true
     }
 
+    pub(super) fn invalidate_faces(&mut self) {
+        self.faces.clear();
+        self.faces_resources = None;
+        self.faces_key = None;
+    }
+
+    pub(super) fn cached_face(
+        &mut self,
+        key: String,
+        uuid: &str,
+        resolve_resources: impl FnOnce() -> Option<PathBuf>,
+        load_face: impl FnOnce(&Path, &str) -> Option<Vec<[u8; 4]>>,
+    ) -> Option<Vec<[u8; 4]>> {
+        if self.faces_key.as_deref() != Some(key.as_str()) {
+            self.faces_resources = resolve_resources();
+            self.faces_key = Some(key);
+            self.faces.clear();
+        }
+        if let Some(cached) = self.faces.get(uuid) {
+            return cached.clone();
+        }
+        let loaded = self
+            .faces_resources
+            .as_deref()
+            .and_then(|dir| load_face(dir, uuid));
+        self.faces.insert(uuid.to_string(), loaded.clone());
+        loaded
+    }
+
     pub(super) fn dismiss_problem(&mut self, settings_for: Option<&Path>) {
         if let Some(dir) = settings_for {
             if let Some(outcome) = self.settings_outcomes.get_mut(dir) {
@@ -459,5 +492,95 @@ impl Launcher {
     /// `config` (and `backups --json`).
     pub(super) fn older_sunrise(&self) -> bool {
         self.servers.service.is_some() && self.servers.config.is_none()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn face_cache_caches_hits_and_misses_and_refreshes_on_key_change_or_invalidation() {
+        let mut servers = Servers::new();
+        let mut resolves = 0usize;
+        let mut loads = 0usize;
+        let px_263 = vec![[1, 2, 3, 255]; 64];
+        let px_264 = vec![[9, 8, 7, 255]; 64];
+
+        // A missing runtime is cached as a miss without re-probing disk on redraws.
+        let key_263 = "server:/srv/a|26.3|000";
+        for _ in 0..3 {
+            let face = servers.cached_face(
+                key_263.into(),
+                "u1",
+                || {
+                    resolves += 1;
+                    None
+                },
+                |_, _| {
+                    loads += 1;
+                    None
+                },
+            );
+            assert_eq!(face, None);
+        }
+        assert_eq!((resolves, loads), (1, 0));
+
+        // After invalidation, both hits and per-UUID misses stay cached for the same key.
+        servers.invalidate_faces();
+        for _ in 0..3 {
+            let miss = servers.cached_face(
+                key_263.into(),
+                "u1",
+                || {
+                    resolves += 1;
+                    Some(PathBuf::from("/res/26.3"))
+                },
+                |_, _| {
+                    loads += 1;
+                    None
+                },
+            );
+            assert_eq!(miss, None);
+        }
+        assert_eq!((resolves, loads), (2, 1));
+
+        for _ in 0..3 {
+            let hit = servers.cached_face(
+                key_263.into(),
+                "u2",
+                || {
+                    resolves += 1;
+                    Some(PathBuf::from("/res/26.3"))
+                },
+                |dir, _| {
+                    loads += 1;
+                    assert_eq!(dir, Path::new("/res/26.3"));
+                    Some(px_263.clone())
+                },
+            );
+            assert_eq!(hit, Some(px_263.clone()));
+        }
+        assert_eq!((resolves, loads), (2, 2));
+
+        // Switching to a different server/runtime key re-resolves once and drops stale faces.
+        let key_264 = "server:/srv/b|26.4|000";
+        for _ in 0..3 {
+            let hit = servers.cached_face(
+                key_264.into(),
+                "u2",
+                || {
+                    resolves += 1;
+                    Some(PathBuf::from("/res/26.4"))
+                },
+                |dir, _| {
+                    loads += 1;
+                    assert_eq!(dir, Path::new("/res/26.4"));
+                    Some(px_264.clone())
+                },
+            );
+            assert_eq!(hit, Some(px_264.clone()));
+        }
+        assert_eq!((resolves, loads), (3, 3));
     }
 }

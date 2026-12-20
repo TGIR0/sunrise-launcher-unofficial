@@ -80,7 +80,13 @@ impl Launcher {
         line: &instances::GameLine,
         channel: instances::Channel,
     ) -> Vec<String> {
-        profile_build_choices(line, channel, self.game_releases(), &self.installed)
+        profile_build_choices(
+            line,
+            channel,
+            self.game_releases(),
+            &self.installed,
+            &self.installed_lines,
+        )
     }
 
     /// The release to download for the Sunrise version `tag`, when it isn't installed.
@@ -195,14 +201,14 @@ fn profile_build_choices(
     channel: Channel,
     releases: &[Release],
     installed: &[String],
+    installed_lines: &std::collections::BTreeMap<String, GameLine>,
 ) -> Vec<String> {
     let published = channel.builds_for_line(line, releases).map(|r| &r.tag);
     let games = installed.iter().filter(|tag| {
         let installed_channel = Channel::of_build(tag);
-        let derived_base = native_mods::base_of(tag);
-        let tag_for_line = derived_base.as_deref().unwrap_or(tag);
-        let line_matches = GameLine::of_tag(tag_for_line).as_ref() == Some(line)
-            || (GameLine::of_tag(tag_for_line).is_none() && *line == GameLine::legacy());
+        let resolved = backend::installed_tag_line(tag, installed_lines);
+        let line_matches =
+            resolved.as_ref() == Some(line) || (resolved.is_none() && *line == GameLine::legacy());
         if !line_matches {
             return false;
         }
@@ -689,8 +695,9 @@ mod tests {
         // A build made with mods, even one left on disk after the permission went, is not
         // offered.
         let line = GameLine::legacy();
+        let empty = std::collections::BTreeMap::new();
         let choices = |releases: &[Release], installed: &[String]| {
-            profile_build_choices(&line, Channel::Nightly, releases, installed)
+            profile_build_choices(&line, Channel::Nightly, releases, installed, &empty)
         };
         let mut with_native = installed.to_vec();
         with_native.insert(0, "native-aaaaaaa-0123456789abcdef".to_string());
@@ -762,7 +769,13 @@ mod tests {
             Some(&pruned)
         );
         assert_eq!(
-            profile_build_choices(&line, Channel::Dev, &releases, &installed),
+            profile_build_choices(
+                &line,
+                Channel::Dev,
+                &releases,
+                &installed,
+                &std::collections::BTreeMap::new()
+            ),
             [newest, pruned]
         );
     }
@@ -793,41 +806,15 @@ mod tests {
         };
 
         // 26.3 profiles never see 26.4 or 26.4.1 updates on any channel.
-        assert_eq!(
-            offer(Channel::Stable, "26.3", "26.3-0.1.0", &newer_lines),
-            None
-        );
-        assert_eq!(
-            offer(
-                Channel::Nightly,
-                "26.3",
-                "nightly-2026-12-19-aaaaaaa",
-                &newer_lines
-            ),
-            None
-        );
-        assert_eq!(
-            offer(
-                Channel::Nightly,
-                "26.3",
-                "nightly-26.3-2026-12-19-aaaaaaa",
-                &newer_lines
-            ),
-            None
-        );
-        assert_eq!(
-            offer(Channel::Dev, "26.3", "dev-2026-12-19-aaaaaaa", &newer_lines),
-            None
-        );
-        assert_eq!(
-            offer(
-                Channel::Dev,
-                "26.3",
-                "dev-26.3-2026-12-19-aaaaaaa",
-                &newer_lines
-            ),
-            None
-        );
+        for (channel, base) in [
+            (Channel::Stable, "26.3-0.1.0"),
+            (Channel::Nightly, "nightly-2026-12-19-aaaaaaa"),
+            (Channel::Nightly, "nightly-26.3-2026-12-19-aaaaaaa"),
+            (Channel::Dev, "dev-2026-12-19-aaaaaaa"),
+            (Channel::Dev, "dev-26.3-2026-12-19-aaaaaaa"),
+        ] {
+            assert_eq!(offer(channel, "26.3", base, &newer_lines), None);
+        }
 
         // 26.3 profiles do see newer 26.3 updates when published alongside 26.4/26.4.1.
         let mut with_263 = newer_lines.to_vec();
@@ -837,24 +824,24 @@ mod tests {
             "nightly-26.3",
         ));
         with_263.push(tagged_dev("dev-26.3-2026-12-20-ccccccc"));
-        assert_eq!(
-            offer(Channel::Stable, "26.3", "26.3-0.1.0", &with_263).as_deref(),
-            Some("26.3-0.2.0")
-        );
-        assert_eq!(
-            offer(
+        for (channel, base, expected) in [
+            (Channel::Stable, "26.3-0.1.0", "26.3-0.2.0"),
+            (
                 Channel::Nightly,
-                "26.3",
                 "nightly-2026-12-19-aaaaaaa",
-                &with_263
-            )
-            .as_deref(),
-            Some("nightly-26.3-2026-12-20-ccccccc")
-        );
-        assert_eq!(
-            offer(Channel::Dev, "26.3", "dev-2026-12-19-aaaaaaa", &with_263).as_deref(),
-            Some("dev-26.3-2026-12-20-ccccccc")
-        );
+                "nightly-26.3-2026-12-20-ccccccc",
+            ),
+            (
+                Channel::Dev,
+                "dev-2026-12-19-aaaaaaa",
+                "dev-26.3-2026-12-20-ccccccc",
+            ),
+        ] {
+            assert_eq!(
+                offer(channel, "26.3", base, &with_263).as_deref(),
+                Some(expected)
+            );
+        }
 
         // 26.4 profiles see 26.4 updates and never 26.4.1 updates.
         let with_264_and_2641 = [
@@ -865,52 +852,27 @@ mod tests {
             tagged_dev("dev-26.4.1-2026-12-21-2b3c4d5"),
             tagged_dev("dev-26.4-2026-12-21-1a2b3c4"),
         ];
-        assert_eq!(
-            offer(Channel::Stable, "26.4", "26.4-0.1.0", &with_264_and_2641).as_deref(),
-            Some("26.4-0.2.0")
-        );
-        assert_eq!(
-            offer(Channel::Stable, "26.4", "26.4-0.2.0", &with_264_and_2641),
-            None
-        );
-        assert_eq!(
-            offer(
+        for (channel, base, expected) in [
+            (Channel::Stable, "26.4-0.1.0", Some("26.4-0.2.0")),
+            (Channel::Stable, "26.4-0.2.0", None),
+            (
                 Channel::Nightly,
-                "26.4",
                 "nightly-26.4-2026-12-20-0000000",
-                &with_264_and_2641
-            )
-            .as_deref(),
-            Some("nightly-26.4-2026-12-21-1a2b3c4")
-        );
-        assert_eq!(
-            offer(
-                Channel::Nightly,
-                "26.4",
-                "nightly-26.4-2026-12-21-1a2b3c4",
-                &with_264_and_2641
+                Some("nightly-26.4-2026-12-21-1a2b3c4"),
             ),
-            None
-        );
-        assert_eq!(
-            offer(
+            (Channel::Nightly, "nightly-26.4-2026-12-21-1a2b3c4", None),
+            (
                 Channel::Dev,
-                "26.4",
                 "dev-26.4-2026-12-20-0000000",
-                &with_264_and_2641
-            )
-            .as_deref(),
-            Some("dev-26.4-2026-12-21-1a2b3c4")
-        );
-        assert_eq!(
-            offer(
-                Channel::Dev,
-                "26.4",
-                "dev-26.4-2026-12-21-1a2b3c4",
-                &with_264_and_2641
+                Some("dev-26.4-2026-12-21-1a2b3c4"),
             ),
-            None
-        );
+            (Channel::Dev, "dev-26.4-2026-12-21-1a2b3c4", None),
+        ] {
+            assert_eq!(
+                offer(channel, "26.4", base, &with_264_and_2641).as_deref(),
+                expected
+            );
+        }
     }
 
     #[test]
@@ -975,5 +937,18 @@ mod tests {
             let target = profile_target(line, None, Channel::Nightly, &[], &installed, n, None);
             assert_eq!(target, Some(expected));
         }
+    }
+
+    #[test]
+    fn imported_26_4_build_appears_in_26_4_choices_and_never_26_3() {
+        let (l263, l264) = (GameLine::legacy(), GameLine::parse("26.4").unwrap());
+        let imported = "imported-2026-12-20-1a2b3c4".to_owned();
+        let installed = [imported.clone()];
+        let lines = std::collections::BTreeMap::from([(imported.clone(), l264.clone())]);
+        assert_eq!(
+            profile_build_choices(&l264, Channel::Nightly, &[], &installed, &lines),
+            [imported]
+        );
+        assert!(profile_build_choices(&l263, Channel::Nightly, &[], &installed, &lines).is_empty());
     }
 }

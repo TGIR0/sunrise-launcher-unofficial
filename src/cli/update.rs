@@ -25,21 +25,13 @@ pub(super) fn update(args: UpdateArgs, as_json: bool) -> Result<(), Error> {
     let requested_line = args.game.as_deref().map(parse_game_line).transpose()?;
     let instance = instances::read_profile(args.profile.as_deref())?;
     let target_line = requested_line.unwrap_or_else(|| instance.game_line.clone());
-    if target_line != instance.game_line {
-        return cross_line_update(
-            &instance,
-            &target_line,
-            args.check,
-            args.confirm_world_loss,
-            as_json,
-        );
-    }
-    let updates = backend::check_updates_for_line(
+    scoped_update(
+        &instance,
         &target_line,
-        instance.channel,
-        instance.version.as_deref(),
-    );
-    apply_updates(&updates, args.check, as_json)
+        args.check,
+        args.confirm_world_loss,
+        as_json,
+    )
 }
 
 pub(super) fn resolve_cross_line_target(
@@ -47,83 +39,222 @@ pub(super) fn resolve_cross_line_target(
     channel: instances::Channel,
     releases: &[Release],
     installed: &[String],
+    known_nightly: Option<&str>,
 ) -> Option<(String, bool)> {
     if let Some(release) = backend::latest_for_line(line, channel, releases) {
         let needs_install = !installed.iter().any(|tag| tag == &release.tag);
         return Some((release.tag.clone(), needs_install));
     }
-    installed_target_for_line(line, channel, installed).map(|tag| (tag, false))
+    installed_target_for_line(line, channel, installed, known_nightly).map(|tag| (tag, false))
 }
 
 fn installed_target_for_line(
     line: &instances::GameLine,
     channel: instances::Channel,
     installed: &[String],
+    known_nightly: Option<&str>,
 ) -> Option<String> {
-    instances::newest_installed_for_line(line, channel, installed)
-        .or_else(|| {
-            (channel == instances::Channel::Stable).then(|| {
+    let nightly = || {
+        known_nightly
+            .filter(|tag| installed.iter().any(|t| t == tag))
+            .map(str::to_owned)
+            .or_else(|| {
                 instances::newest_installed_for_line(line, instances::Channel::Nightly, installed)
-            })?
-        })
-        .cloned()
+                    .cloned()
+            })
+    };
+    match channel {
+        instances::Channel::Nightly => nightly(),
+        instances::Channel::Stable => {
+            instances::newest_installed_for_line(line, channel, installed)
+                .cloned()
+                .or_else(nightly)
+        }
+        instances::Channel::Dev => {
+            instances::newest_installed_for_line(line, channel, installed).cloned()
+        }
+    }
 }
 
-fn cross_line_update(
+fn current_profile_build(instance: &instances::Instance) -> Option<String> {
+    sunrise_launcher::managed_play::display_active(&instance.home)
+        .ok()
+        .flatten()
+        .map(|active| active.base().to_owned())
+        .or_else(|| instance.version.clone())
+        .or_else(|| instance.resolve_version(None).ok())
+}
+
+fn is_newer_candidate(
+    candidate: &str,
+    current: &str,
+    channel: instances::Channel,
+    from_remote: bool,
+    from_known_nightly: bool,
+) -> bool {
+    if candidate == current {
+        return false;
+    }
+    let current_ch = instances::Channel::of_build(current);
+    let candidate_ch = instances::Channel::of_build(candidate);
+    if current_ch == Some(channel) && candidate_ch != Some(channel) {
+        return false;
+    }
+    if current_ch != Some(channel) && candidate_ch == Some(channel) {
+        return true;
+    }
+    let effective = candidate_ch.unwrap_or(channel);
+    let order = backend::compare_game_versions(candidate, current);
+    match effective {
+        instances::Channel::Stable => order.is_gt(),
+        instances::Channel::Nightly => {
+            order.is_gt() || (order.is_eq() && (from_remote || from_known_nightly))
+        }
+        instances::Channel::Dev => order.is_gt() || (order.is_eq() && from_remote),
+    }
+}
+
+pub(super) fn resolve_same_line_update(
+    line: &instances::GameLine,
+    channel: instances::Channel,
+    current_build: Option<&str>,
+    releases: &[Release],
+    installed: &[String],
+    known_nightly: Option<&str>,
+) -> Option<(String, bool)> {
+    let remote = backend::latest_for_line(line, channel, releases);
+    let local = installed_target_for_line(line, channel, installed, known_nightly);
+    let (candidate, needs_install, from_remote, from_known_nightly) = match (remote, local) {
+        (Some(release), Some(local_tag))
+            if instances::Channel::of_build(&local_tag)
+                == instances::Channel::of_release(release)
+                && backend::compare_game_versions(&local_tag, &release.tag).is_gt() =>
+        {
+            let from_known = known_nightly == Some(local_tag.as_str());
+            (local_tag, false, false, from_known)
+        }
+        (Some(release), _) => {
+            let needs_install = !installed.iter().any(|tag| tag == &release.tag);
+            (release.tag.clone(), needs_install, true, false)
+        }
+        (None, Some(local_tag)) => {
+            let from_known = known_nightly == Some(local_tag.as_str());
+            (local_tag, false, false, from_known)
+        }
+        (None, None) => return None,
+    };
+    let newer = match current_build {
+        None => true,
+        Some(current) => is_newer_candidate(
+            &candidate,
+            current,
+            channel,
+            from_remote,
+            from_known_nightly,
+        ),
+    };
+    newer.then_some((candidate, needs_install))
+}
+
+fn scoped_update(
     instance: &instances::Instance,
     target_line: &instances::GameLine,
     check: bool,
     confirm_world_loss: bool,
     as_json: bool,
 ) -> Result<(), Error> {
-    let installed = backend::installed();
-    let (target, sunrise_error) = match backend::releases() {
-        Ok(releases) => (
-            resolve_cross_line_target(target_line, instance.channel, &releases, &installed),
-            None,
-        ),
-        Err(error) => (
-            installed_target_for_line(target_line, instance.channel, &installed)
-                .map(|tag| (tag, false)),
-            Some(error),
-        ),
+    let switching_line = *target_line != instance.game_line;
+    let current_build = (!switching_line)
+        .then(|| current_profile_build(instance))
+        .flatten();
+    let selected = backend::Settings::load().selected;
+    let (installed, _, known_by_line) = backend::play_installations_by_line(selected.as_deref());
+    let known_nightly = known_by_line.get(target_line).map(String::as_str);
+    let (releases, sunrise_error) = match backend::releases() {
+        Ok(releases) => (releases, None),
+        Err(error) => (Vec::new(), Some(error)),
+    };
+    let target = if switching_line {
+        resolve_cross_line_target(
+            target_line,
+            instance.channel,
+            &releases,
+            &installed,
+            known_nightly,
+        )
+    } else {
+        resolve_same_line_update(
+            target_line,
+            instance.channel,
+            current_build.as_deref(),
+            &releases,
+            &installed,
+            known_nightly,
+        )
     };
     if check {
-        return cross_line_check(
+        return scoped_check(
             instance,
             target_line,
+            switching_line,
             target.as_ref(),
             sunrise_error.as_deref(),
             as_json,
         );
     }
     let Some((tag, needs_install)) = target else {
-        return Err(sunrise_error
-            .map(|e| format!("Sunrise's update check failed: {e}"))
-            .unwrap_or_else(|| {
-                trf(
-                    "No Sunrise build is available for Minecraft {game}.",
-                    &[("game", target_line.as_str())],
-                )
-            })
-            .into());
+        return handle_no_scoped_target(
+            instance,
+            target_line,
+            switching_line,
+            current_build.as_deref(),
+            sunrise_error.as_deref(),
+            as_json,
+        );
     };
-    let target_tag = if needs_install {
-        let installed_tag =
-            backend::install_tag(&tag, true, progress(format!("Installing {tag}")))?;
+    apply_profile_target(
+        instance,
+        (&tag, needs_install),
+        confirm_world_loss,
+        as_json,
+        install_for_update,
+        switch::run_with_choice,
+    )
+}
+
+fn install_for_update(tag: &str, as_json: bool) -> Result<String, Error> {
+    let installed_tag = backend::install_tag(tag, true, progress(format!("Installing {tag}")))?;
+    if !as_json {
+        println!("Sunrise: installed {installed_tag}.");
+    }
+    for (reused, from) in backend::reuse_prepared_everywhere() {
         if !as_json {
-            println!("Sunrise: installed {installed_tag}.");
+            eprintln!("Prepared {reused} with the resources of {from}.");
         }
-        for (reused, from) in backend::reuse_prepared_everywhere() {
-            if !as_json {
-                eprintln!("Prepared {reused} with the resources of {from}.");
-            }
-        }
-        installed_tag
+    }
+    Ok(installed_tag)
+}
+
+fn apply_profile_target(
+    instance: &instances::Instance,
+    (tag, needs_install): (&str, bool),
+    confirm_world_loss: bool,
+    as_json: bool,
+    install: impl FnOnce(&str, bool) -> Result<String, Error>,
+    switch_profile: impl FnOnce(
+        &instances::Instance,
+        &str,
+        Option<BuildChoice>,
+        bool,
+        bool,
+    ) -> Result<(), Error>,
+) -> Result<(), Error> {
+    let target_tag = if needs_install {
+        install(tag, as_json)?
     } else {
-        tag
+        tag.to_owned()
     };
-    switch::run_with_choice(
+    switch_profile(
         instance,
         &target_tag,
         Some(BuildChoice::Follow(instance.channel)),
@@ -132,9 +263,41 @@ fn cross_line_update(
     )
 }
 
-fn cross_line_check(
+fn handle_no_scoped_target(
     instance: &instances::Instance,
     target_line: &instances::GameLine,
+    switching_line: bool,
+    current_build: Option<&str>,
+    sunrise_error: Option<&str>,
+    as_json: bool,
+) -> Result<(), Error> {
+    if let Some(error) = sunrise_error {
+        return Err(format!("Sunrise's update check failed: {error}").into());
+    }
+    if switching_line {
+        return Err(trf(
+            "No Sunrise build is available for Minecraft {game}.",
+            &[("game", target_line.as_str())],
+        )
+        .into());
+    }
+    if as_json {
+        json(serde_json::json!({
+            "profile": instance.id,
+            "game_line": target_line.as_str(),
+            "build": current_build,
+            "changed": false,
+        }));
+    } else {
+        println!("Sunrise: up to date.");
+    }
+    Ok(())
+}
+
+fn scoped_check(
+    instance: &instances::Instance,
+    target_line: &instances::GameLine,
+    switching_line: bool,
     target: Option<&(String, bool)>,
     sunrise_error: Option<&str>,
     as_json: bool,
@@ -158,13 +321,14 @@ fn cross_line_check(
     }
     match target {
         None if sunrise_error.is_some() => println!("Sunrise: not checked."),
-        None => println!(
+        None if switching_line => println!(
             "{}",
             trf(
                 "Sunrise: no build is available for Minecraft {game}.",
                 &[("game", target_line.as_str())],
             )
         ),
+        None => println!("Sunrise: up to date."),
         Some((tag, true)) => println!("Sunrise: {tag} is available."),
         Some((tag, false)) => println!(
             "{}",
@@ -193,6 +357,36 @@ fn check_error(
     }
 }
 
+fn apply_updates_json(updates: &backend::Updates) -> Result<(), Error> {
+    let installed_tag = updates
+        .sunrise
+        .as_ref()
+        .map(|r| backend::install_tag(&r.tag, true, progress(format!("Installing {}", r.tag))))
+        .transpose()?;
+    let updated_launcher = match updates.launcher.as_ref() {
+        Some(r) if backend::self_update_allowed() => {
+            let version = backend::launcher_version(&r.tag)
+                .unwrap_or_default()
+                .to_owned();
+            backend::self_update(r, progress(format!("Updating the launcher to {version}")))?;
+            Some(version)
+        }
+        _ => None,
+    };
+    json(serde_json::json!({
+        "sunrise": installed_tag,
+        "changed": installed_tag.is_some() || updated_launcher.is_some(),
+        "launcher": updated_launcher,
+        "launcher_current": backend::VERSION,
+        "sunrise_error": updates.sunrise_error,
+        "launcher_error": updates.launcher_error,
+    }));
+    check_error(
+        updates.sunrise_error.as_deref(),
+        updates.launcher_error.as_ref(),
+    )
+}
+
 fn apply_updates(updates: &backend::Updates, check: bool, as_json: bool) -> Result<(), Error> {
     if as_json && check {
         json(serde_json::json!({
@@ -206,6 +400,9 @@ fn apply_updates(updates: &backend::Updates, check: bool, as_json: bool) -> Resu
             updates.sunrise_error.as_deref(),
             updates.launcher_error.as_ref(),
         );
+    }
+    if as_json {
+        return apply_updates_json(updates);
     }
     match &updates.sunrise {
         None if updates.sunrise_error.is_some() => println!("Sunrise: not checked."),
@@ -252,4 +449,226 @@ fn apply_launcher_update(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::Parser;
+    use std::collections::BTreeMap;
+    use sunrise_launcher::browser::sunrise::{SwitchDecision, SwitchQuestion};
+
+    fn release(tag: &str, prerelease: bool, nightly: Option<&str>) -> Release {
+        Release {
+            tag: tag.to_owned(),
+            name: String::new(),
+            body: String::new(),
+            date: String::new(),
+            time: String::new(),
+            published_at: String::new(),
+            asset: Some(("asset".to_owned(), 1)),
+            prerelease,
+            nightly: nightly.map(str::to_owned),
+            target_commitish: None,
+        }
+    }
+
+    fn played_profile(home: PathBuf, line: &str, active_base: &str) -> instances::Instance {
+        std::fs::create_dir_all(home.join("mod-browser")).unwrap();
+        let mut active: serde_json::Value = serde_json::from_str(include_str!(
+            "../../tests/fixtures/active-build-v1.2.0.json"
+        ))
+        .unwrap();
+        active["base"]["tag"] = serde_json::json!(active_base);
+        active["executable"]["tag"] = serde_json::json!(active_base);
+        std::fs::write(
+            home.join("mod-browser/active-build.json"),
+            serde_json::to_vec(&active).unwrap(),
+        )
+        .unwrap();
+        instances::Instance {
+            id: "main".into(),
+            name: "Main".into(),
+            kind: instances::Kind::Own,
+            work: home.clone(),
+            home,
+            incarnation: None,
+            icon: None,
+            group: None,
+            version: None,
+            channel: instances::Channel::Stable,
+            game_line: instances::GameLine::parse(line).unwrap(),
+            native_profile: native_mods::Profile::Optimized,
+            played: std::time::Duration::ZERO,
+            last_played: None,
+            launch: Default::default(),
+        }
+    }
+
+    #[test]
+    fn same_line_scoped_update_compares_against_committed_profile_build() {
+        let root = tempfile::tempdir().unwrap();
+        let profile = played_profile(root.path().join("p"), "26.3", "26.3-0.1.0");
+        let current = current_profile_build(&profile);
+        assert_eq!(current.as_deref(), Some("26.3-0.1.0"));
+
+        let l263 = instances::GameLine::legacy();
+        let installed = vec!["26.3-0.2.0".to_owned(), "26.3-0.1.0".to_owned()];
+        let catalogue = vec![
+            release("26.3-0.2.0", false, None),
+            release("26.3-0.1.0", false, None),
+        ];
+
+        assert_eq!(
+            resolve_same_line_update(
+                &l263,
+                instances::Channel::Stable,
+                current.as_deref(),
+                &catalogue,
+                &installed,
+                None,
+            ),
+            Some(("26.3-0.2.0".to_owned(), false))
+        );
+        assert_eq!(
+            resolve_same_line_update(
+                &l263,
+                instances::Channel::Stable,
+                current.as_deref(),
+                &[],
+                &installed,
+                None,
+            ),
+            Some(("26.3-0.2.0".to_owned(), false))
+        );
+        assert_eq!(
+            resolve_same_line_update(
+                &l263,
+                instances::Channel::Stable,
+                Some("26.3-0.2.0"),
+                &catalogue,
+                &installed,
+                None,
+            ),
+            None
+        );
+        assert_eq!(
+            resolve_same_line_update(
+                &l263,
+                instances::Channel::Stable,
+                current.as_deref(),
+                &[release("26.3-0.3.0", false, None)],
+                &installed,
+                None,
+            ),
+            Some(("26.3-0.3.0".to_owned(), true))
+        );
+        assert_eq!(
+            resolve_same_line_update(
+                &l263,
+                instances::Channel::Stable,
+                current.as_deref(),
+                &[release(
+                    "nightly-26.3-2026-12-20-aaaaaaa",
+                    true,
+                    Some("nightly"),
+                )],
+                &["26.3-0.1.0".to_owned()],
+                None,
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn offline_cross_line_nightly_tie_prefers_per_line_receipt_then_falls_back() {
+        let root = tempfile::tempdir().unwrap();
+        let l264 = instances::GameLine::parse("26.4").unwrap();
+        let installed = vec![
+            "nightly-26.4-2026-12-20-fffffff".to_owned(),
+            "nightly-26.4-2026-12-20-1111111".to_owned(),
+        ];
+        std::fs::write(
+            root.path().join(".nightly-current-26.4"),
+            "nightly-26.4-2026-12-20-1111111",
+        )
+        .unwrap();
+        let known =
+            sunrise_launcher::nightly::known_install_for_line(root.path(), &l264, &installed, None)
+                .map(String::as_str);
+        assert_eq!(known, Some("nightly-26.4-2026-12-20-1111111"));
+
+        assert_eq!(
+            resolve_cross_line_target(&l264, instances::Channel::Nightly, &[], &installed, known),
+            Some(("nightly-26.4-2026-12-20-1111111".to_owned(), false))
+        );
+        assert_eq!(
+            resolve_cross_line_target(&l264, instances::Channel::Nightly, &[], &installed, None),
+            Some(("nightly-26.4-2026-12-20-fffffff".to_owned(), false))
+        );
+    }
+
+    #[test]
+    fn update_confirm_world_loss_still_cancels_revoked_only_mod_removal_non_tty() {
+        let cli = Cli::try_parse_from([
+            "sunrise-launcher",
+            "update",
+            "--game",
+            "26.4",
+            "--confirm-world-loss",
+        ])
+        .unwrap();
+        let Some(Cmd::Update(args)) = cli.command else {
+            panic!("expected update");
+        };
+        assert!(args.confirm_world_loss);
+
+        let root = tempfile::tempdir().unwrap();
+        let profile = played_profile(root.path().join("p"), "26.3", "26.3-0.1.0");
+        let mut question = SwitchQuestion {
+            build: "26.4-0.1.0".into(),
+            worlds: Default::default(),
+            held: Vec::new(),
+            unproved: Vec::new(),
+            reasons: BTreeMap::new(),
+            removed: vec![("Revoked263".into(), "taken down by registry".into())],
+            wanted_left_out: Vec::new(),
+        };
+        question.worlds.upgrade.push("Survival".into());
+
+        let mut stderr = Vec::new();
+        let outcome = apply_profile_target(
+            &profile,
+            ("26.4-0.1.0", false),
+            args.confirm_world_loss,
+            false,
+            |_, _| panic!("already installed"),
+            |_inst, _tag, choice, confirm_world_loss, _json| {
+                assert!(matches!(
+                    choice,
+                    Some(BuildChoice::Follow(instances::Channel::Stable))
+                ));
+                let decision = switch::approve_question(
+                    &question,
+                    false,
+                    confirm_world_loss,
+                    &[][..],
+                    &mut stderr,
+                )
+                .unwrap();
+                assert_eq!(decision, SwitchDecision::Cancel);
+                Err(Error::from("cancelled"))
+            },
+        );
+        assert!(outcome.is_err());
+        let text = String::from_utf8(stderr).unwrap();
+        assert!(
+            text.contains("Revoked263 was taken down: taken down by registry"),
+            "{text}"
+        );
+        assert!(
+            text.contains("To decide, run Switch in a terminal."),
+            "{text}"
+        );
+    }
 }

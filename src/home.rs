@@ -1054,9 +1054,18 @@ fn build_picker_label(
 ) -> String {
     match shown {
         None => match (channel, releases) {
-            (instances::Channel::Dev, Load::Loading) => tr("Dev · finding builds…").into(),
-            (instances::Channel::Dev, Load::Failed(_)) => tr("Dev · builds didn't load").into(),
-            (instances::Channel::Dev, Load::Ready(_)) => tr("Dev · no build yet").into(),
+            (instances::Channel::Dev, Load::Loading) => trf(
+                "{game} · Dev · finding builds…",
+                &[("game", profile_line.as_str())],
+            ),
+            (instances::Channel::Dev, Load::Failed(_)) => trf(
+                "{game} · Dev · builds didn't load",
+                &[("game", profile_line.as_str())],
+            ),
+            (instances::Channel::Dev, Load::Ready(_)) => trf(
+                "{game} · Dev · no build yet",
+                &[("game", profile_line.as_str())],
+            ),
             _ => trf("{game} · Sunrise", &[("game", profile_line.as_str())]),
         },
         Some(shown) => {

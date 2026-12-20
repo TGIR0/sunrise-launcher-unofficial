@@ -108,7 +108,7 @@ fn build_picker_label_shows_game_line_channel_and_age() {
             None,
             fallback
         ),
-        "Dev · finding builds…"
+        "26.4 · Dev · finding builds…"
     );
     assert_eq!(
         build_picker_label(
@@ -119,11 +119,11 @@ fn build_picker_label_shows_game_line_channel_and_age() {
             None,
             fallback,
         ),
-        "Dev · builds didn't load"
+        "26.4 · Dev · builds didn't load"
     );
     assert_eq!(
         build_picker_label(None, &l264, instances::Channel::Dev, &ready, None, fallback),
-        "Dev · no build yet"
+        "26.4 · Dev · no build yet"
     );
 }
 

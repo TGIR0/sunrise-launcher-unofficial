@@ -233,6 +233,24 @@ fn parse_channel(value: &str) -> Result<instances::Channel, Error> {
     }
 }
 
+pub(super) fn is_valid_version_pin(ver: &str) -> bool {
+    if sunrise_launcher::browser::safe_name(ver).is_none() {
+        return false;
+    }
+    backend::is_game_tag(ver)
+        || sunrise_launcher::nightly::date_of(ver).is_some()
+        || backend::dev_date(ver).is_some()
+        || sunrise_launcher::developer_install::is_developer(ver)
+        || sunrise_launcher::build_import::is_imported(ver)
+        || sunrise_launcher::native_mods::is_native(ver)
+        || ver.strip_prefix('v').is_some_and(|rest| {
+            rest.starts_with(|c: char| c.is_ascii_digit())
+                && rest
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+        })
+}
+
 pub(super) fn parse_create_choice(
     game: Option<&str>,
     channel: Option<&str>,
@@ -245,6 +263,11 @@ pub(super) fn parse_create_choice(
         .map(|value| {
             if value.is_empty() {
                 Err(Error::from(tr("Build version cannot be empty.")))
+            } else if !is_valid_version_pin(value) {
+                Err(Error::from(trf(
+                    "Invalid build version {version}.",
+                    &[("version", value)],
+                )))
             } else {
                 Ok(value.to_owned())
             }
@@ -297,46 +320,74 @@ pub(super) fn parse_create_choice(
 }
 
 pub(super) fn validate_copy_choice(
-    source_name: &str,
-    base: &str,
-    source_line: &instances::GameLine,
+    source: &instances::Instance,
+    base: Option<&str>,
     choice: &CreateChoice,
 ) -> Result<(), Error> {
+    let effective_version = base.or(source.version.as_deref());
     if let Some(ref version) = choice.version {
-        if version != base {
-            return Err(trf(
-                "Cannot set --version {version} when copying {profile}: it is already on {build}. Switch builds after creating the copy.",
-                &[("version", version), ("profile", source_name), ("build", base)],
-            )
-            .into());
+        if effective_version != Some(version.as_str()) {
+            let msg = match effective_version {
+                Some(build) => trf(
+                    "Cannot set --version {version} when copying {profile}: it is already on {build}. Switch builds after creating the copy.",
+                    &[("version", version), ("profile", &source.name), ("build", build)],
+                ),
+                None => trf(
+                    "Cannot set --version {version} when copying {profile}. Switch builds after creating the copy.",
+                    &[("version", version), ("profile", &source.name)],
+                ),
+            };
+            return Err(msg.into());
         }
     }
+    let effective_line = base
+        .and_then(instances::GameLine::of_tag)
+        .unwrap_or_else(|| source.game_line.clone());
     if let Some(ref game) = choice.game_line {
-        let base_line = instances::GameLine::of_tag(base).unwrap_or_else(|| source_line.clone());
-        if *game != base_line {
-            return Err(trf(
-                "Cannot set --game {game} when copying {profile}: it is already on {build} (Minecraft {actual}). Switch builds after creating the copy.",
-                &[
-                    ("game", game.as_str()),
-                    ("profile", source_name),
-                    ("build", base),
-                    ("actual", base_line.as_str()),
-                ],
-            )
-            .into());
+        if *game != effective_line {
+            let msg = match base {
+                Some(build) => trf(
+                    "Cannot set --game {game} when copying {profile}: it is already on {build} (Minecraft {actual}). Switch builds after creating the copy.",
+                    &[
+                        ("game", game.as_str()),
+                        ("profile", &source.name),
+                        ("build", build),
+                        ("actual", effective_line.as_str()),
+                    ],
+                ),
+                None => trf(
+                    "Cannot set --game {game} when copying {profile}: it uses Minecraft {actual}. Switch builds after creating the copy.",
+                    &[
+                        ("game", game.as_str()),
+                        ("profile", &source.name),
+                        ("actual", effective_line.as_str()),
+                    ],
+                ),
+            };
+            return Err(msg.into());
         }
     }
     if let Some(channel) = choice.channel {
-        if instances::Channel::of_build(base) != Some(channel) {
-            return Err(trf(
-                "Cannot set --channel {channel} when copying {profile}: it is already on {build}. Switch builds after creating the copy.",
-                &[
-                    ("channel", channel_name(channel)),
-                    ("profile", source_name),
-                    ("build", base),
-                ],
-            )
-            .into());
+        let mismatch = match base {
+            Some(build) => instances::Channel::of_build(build) != Some(channel),
+            None => channel != source.channel,
+        };
+        if mismatch {
+            let msg = match base {
+                Some(build) => trf(
+                    "Cannot set --channel {channel} when copying {profile}: it is already on {build}. Switch builds after creating the copy.",
+                    &[("channel", channel_name(channel)), ("profile", &source.name), ("build", build)],
+                ),
+                None => trf(
+                    "Cannot set --channel {channel} when copying {profile}: it follows {actual}. Switch builds after creating the copy.",
+                    &[
+                        ("channel", channel_name(channel)),
+                        ("profile", &source.name),
+                        ("actual", channel_name(source.channel)),
+                    ],
+                ),
+            };
+            return Err(msg.into());
         }
     }
     Ok(())
@@ -354,21 +405,21 @@ fn create_instance(
         Some(from) => {
             let source = instances::read_profile(Some(&from))?;
             let preview = instances::CopyPreview::read(&source)?;
-            if let Some(base) = preview.base() {
-                validate_copy_choice(&source.name, base, &source.game_line, &choice)?;
-            }
+            validate_copy_choice(&source, preview.base(), &choice)?;
             Some(preview)
         }
         None => None,
     };
     let created = instances::create_with(&name, preview.as_ref(), None, |m| {
-        if let Some(line) = choice.game_line {
-            m.game_line = Some(line);
+        if preview.is_none() {
+            if let Some(line) = choice.game_line {
+                m.game_line = Some(line);
+            }
+            if let Some(ch) = choice.channel {
+                m.channel = Some(ch);
+            }
+            m.version = choice.version;
         }
-        if let Some(ch) = choice.channel {
-            m.channel = Some(ch);
-        }
-        m.version = choice.version;
     })?;
     Ok(created)
 }
@@ -683,6 +734,87 @@ fn print_launch(i: &instances::Instance, found: &launch::Found, as_json: bool) {
         ] {
             let note = if has { "" } else { " (not on this computer)" };
             println!("  {name:<11} {}{note}", yes(on));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn profile(
+        line: &str,
+        channel: instances::Channel,
+        version: Option<&str>,
+    ) -> instances::Instance {
+        instances::Instance {
+            id: "source".into(),
+            name: "Unplayed 26.3".into(),
+            kind: instances::Kind::Own,
+            work: PathBuf::from("/tmp/source"),
+            home: PathBuf::from("/tmp/source"),
+            incarnation: None,
+            icon: None,
+            group: None,
+            version: version.map(str::to_owned),
+            channel,
+            game_line: instances::GameLine::parse(line).unwrap(),
+            native_profile: native_mods::Profile::Optimized,
+            played: std::time::Duration::ZERO,
+            last_played: None,
+            launch: Default::default(),
+        }
+    }
+
+    #[test]
+    fn copy_of_unplayed_profile_rejects_cross_line_and_build_overrides() {
+        let unplayed = profile("26.3", instances::Channel::Stable, None);
+
+        let to_264 = parse_create_choice(Some("26.4"), None, None).unwrap();
+        assert!(validate_copy_choice(&unplayed, None, &to_264).is_err());
+
+        let to_nightly = parse_create_choice(None, Some("nightly"), None).unwrap();
+        assert!(validate_copy_choice(&unplayed, None, &to_nightly).is_err());
+
+        let to_pin = parse_create_choice(None, None, Some("26.3-0.1.0")).unwrap();
+        assert!(validate_copy_choice(&unplayed, None, &to_pin).is_err());
+
+        let matching = parse_create_choice(Some("26.3"), Some("stable"), None).unwrap();
+        assert!(validate_copy_choice(&unplayed, None, &matching).is_ok());
+
+        let unplayed_pinned = profile("26.3", instances::Channel::Stable, Some("26.3-0.1.0"));
+        let diff_pin = parse_create_choice(None, None, Some("26.3-0.2.0")).unwrap();
+        assert!(validate_copy_choice(&unplayed_pinned, None, &diff_pin).is_err());
+        assert!(validate_copy_choice(&unplayed_pinned, None, &to_pin).is_ok());
+    }
+
+    #[test]
+    fn parse_create_choice_validates_version_pin_grammar_without_game_flag() {
+        for bad in [
+            "026.4-0.1.0",
+            "dev-26.4.1.2-2026-12-20-abcdef0",
+            "nightly-026.4-2026-12-20-abcdef0",
+            "../26.4",
+            "not-a-build",
+            "",
+        ] {
+            assert!(
+                parse_create_choice(None, None, Some(bad)).is_err(),
+                "{bad:?}"
+            );
+        }
+
+        for good in [
+            "26.4-0.1.0",
+            "dev-26.4.1-2026-12-20-2b3c4d5",
+            "nightly-26.4-2026-12-20-1a2b3c4",
+            "developer-local",
+            "imported-2026-12-20-1a2b3c4",
+            "native-2b03c1",
+            "v1.0.0",
+        ] {
+            let parsed = parse_create_choice(None, None, Some(good)).unwrap();
+            assert_eq!(parsed.version.as_deref(), Some(good), "{good:?}");
         }
     }
 }

@@ -658,24 +658,53 @@ fn parse_create_choice_validates_game_lines_channels_and_tag_consistency() {
     )
     .is_err());
 
-    let l263 = GameLine::legacy();
+    let source = instances::Instance {
+        id: "main".into(),
+        name: "Main".into(),
+        kind: instances::Kind::Own,
+        work: PathBuf::from("/tmp/main"),
+        home: PathBuf::from("/tmp/main"),
+        incarnation: None,
+        icon: None,
+        group: None,
+        version: None,
+        channel: Channel::Stable,
+        game_line: GameLine::legacy(),
+        native_profile: native_mods::Profile::Optimized,
+        played: std::time::Duration::ZERO,
+        last_played: None,
+        launch: Default::default(),
+    };
     let conflict_game = instance::parse_create_choice(Some("26.4"), None, None).unwrap();
-    assert!(instance::validate_copy_choice("Main", "26.3-0.1.0", &l263, &conflict_game).is_err());
+    assert!(instance::validate_copy_choice(&source, Some("26.3-0.1.0"), &conflict_game).is_err());
+    assert!(instance::validate_copy_choice(&source, None, &conflict_game).is_err());
     let conflict_ver = instance::parse_create_choice(None, None, Some("26.3-0.2.0")).unwrap();
-    assert!(instance::validate_copy_choice("Main", "26.3-0.1.0", &l263, &conflict_ver).is_err());
+    assert!(instance::validate_copy_choice(&source, Some("26.3-0.1.0"), &conflict_ver).is_err());
     let conflict_ch = instance::parse_create_choice(None, Some("nightly"), None).unwrap();
-    assert!(instance::validate_copy_choice("Main", "26.3-0.1.0", &l263, &conflict_ch).is_err());
+    assert!(instance::validate_copy_choice(&source, Some("26.3-0.1.0"), &conflict_ch).is_err());
     let compatible = instance::parse_create_choice(Some("26.3"), Some("stable"), None).unwrap();
-    assert!(instance::validate_copy_choice("Main", "26.3-0.1.0", &l263, &compatible).is_ok());
+    assert!(instance::validate_copy_choice(&source, Some("26.3-0.1.0"), &compatible).is_ok());
 }
 
 #[test]
 fn switch_approve_enforces_confirm_world_loss_and_omission_gates() {
-    use sunrise_launcher::browser::sunrise::SwitchDecision;
+    use std::collections::BTreeMap;
+    use sunrise_launcher::browser::sunrise::{SwitchDecision, SwitchQuestion};
+
+    let mut world_only = SwitchQuestion {
+        build: "26.4-0.1.0".into(),
+        worlds: Default::default(),
+        held: Vec::new(),
+        unproved: Vec::new(),
+        reasons: BTreeMap::new(),
+        removed: Vec::new(),
+        wanted_left_out: Vec::new(),
+    };
+    world_only.worlds.upgrade.push("Survival".into());
 
     let mut guidance = Vec::new();
     assert_eq!(
-        switch::approve(false, true, false, false, &[][..], &mut guidance).unwrap(),
+        switch::approve(&world_only, false, false, &[][..], &mut guidance).unwrap(),
         SwitchDecision::Cancel
     );
     assert!(String::from_utf8(guidance)
@@ -684,17 +713,32 @@ fn switch_approve_enforces_confirm_world_loss_and_omission_gates() {
 
     let mut confirmed_out = Vec::new();
     assert_eq!(
-        switch::approve(false, true, false, true, &[][..], &mut confirmed_out).unwrap(),
+        switch::approve(&world_only, false, true, &[][..], &mut confirmed_out).unwrap(),
         SwitchDecision::TurnOff
     );
     assert!(confirmed_out.is_empty());
 
+    let mut omitted = world_only.clone();
+    omitted.held.push("Zoom263".into());
     let mut omitted_out = Vec::new();
     assert_eq!(
-        switch::approve(false, true, true, true, &[][..], &mut omitted_out).unwrap(),
+        switch::approve(&omitted, false, true, &[][..], &mut omitted_out).unwrap(),
         SwitchDecision::Cancel
     );
     assert!(String::from_utf8(omitted_out)
+        .unwrap()
+        .contains("To decide, run Switch in a terminal."));
+
+    let mut revoked = world_only;
+    revoked
+        .removed
+        .push(("Revoked263".into(), "taken down".into()));
+    let mut revoked_out = Vec::new();
+    assert_eq!(
+        switch::approve(&revoked, false, true, &[][..], &mut revoked_out).unwrap(),
+        SwitchDecision::Cancel
+    );
+    assert!(String::from_utf8(revoked_out)
         .unwrap()
         .contains("To decide, run Switch in a terminal."));
 }
@@ -722,7 +766,7 @@ fn resolve_cross_line_target_handles_installed_remote_and_offline_targets() {
     ];
 
     assert_eq!(
-        update::resolve_cross_line_target(&l264, Channel::Stable, &catalogue, &[]),
+        update::resolve_cross_line_target(&l264, Channel::Stable, &catalogue, &[], None),
         Some(("26.4-0.1.0".to_owned(), true))
     );
     assert_eq!(
@@ -730,7 +774,8 @@ fn resolve_cross_line_target_handles_installed_remote_and_offline_targets() {
             &l264,
             Channel::Stable,
             &catalogue,
-            &["26.4-0.1.0".to_owned()]
+            &["26.4-0.1.0".to_owned()],
+            None,
         ),
         Some(("26.4-0.1.0".to_owned(), false))
     );
@@ -739,7 +784,8 @@ fn resolve_cross_line_target_handles_installed_remote_and_offline_targets() {
             &l264,
             Channel::Stable,
             &[],
-            &["nightly-26.4-2026-12-20-1a2b3c4".to_owned()]
+            &["nightly-26.4-2026-12-20-1a2b3c4".to_owned()],
+            None,
         ),
         Some(("nightly-26.4-2026-12-20-1a2b3c4".to_owned(), false))
     );

@@ -96,15 +96,6 @@ fn build(tag: &str, day: &str, installed: bool) -> Build {
     }
 }
 
-fn tag_line(tag: &str) -> Option<instances::GameLine> {
-    if native_mods::is_native(tag) {
-        if let Some(base) = crate::profile_builds::native_base(tag) {
-            return instances::GameLine::of_tag(&base);
-        }
-    }
-    instances::GameLine::of_tag(tag)
-}
-
 fn channel_rank(channel: Channel) -> u8 {
     match channel {
         Channel::Nightly => 0,
@@ -208,18 +199,28 @@ fn downloadable_lines(
     out
 }
 
-/// The list for `query`: the installed builds (`current` first), then downloadable builds of
+#[derive(Clone, Copy)]
+pub(super) struct ListFilter<'a> {
+    pub(super) query: &'a str,
+    pub(super) line: Option<&'a instances::GameLine>,
+    pub(super) show_dev: bool,
+}
+
+/// The list for `filter.query`: the installed builds (`current` first), then downloadable builds of
 /// `releases` grouped by game line (newest first), channel, and month.
 pub(super) fn lines(
     releases: &[Release],
     installed: &[String],
+    installed_lines: &std::collections::BTreeMap<String, instances::GameLine>,
     current: Option<&str>,
     channel: Channel,
-    query: &str,
-    line_filter: Option<&instances::GameLine>,
-    show_dev: bool,
+    filter: ListFilter<'_>,
 ) -> Vec<Line> {
-    let words: Vec<String> = query.split_whitespace().map(str::to_lowercase).collect();
+    let words: Vec<String> = filter
+        .query
+        .split_whitespace()
+        .map(str::to_lowercase)
+        .collect();
     let day_of = |tag: &str| {
         sunrise_launcher::nightly::date_of(tag)
             .or_else(|| backend::dev_date(tag))
@@ -236,10 +237,12 @@ pub(super) fn lines(
         let hay = format!("{} {} {} {day}", b.tag, b.name, b.about).to_lowercase();
         words.iter().all(|w| hay.contains(w.as_str()))
     };
-    let include_dev = show_dev || channel == Channel::Dev;
+    let include_dev = filter.show_dev || channel == Channel::Dev;
     let game = |tag: &str| {
         !native_mods::is_native(tag)
-            && line_filter.is_none_or(|filter| tag_line(tag).as_ref() == Some(filter))
+            && filter.line.is_none_or(|line| {
+                backend::installed_tag_line(tag, installed_lines).as_ref() == Some(line)
+            })
             && (include_dev || Some(tag) == current || backend::dev_date(tag).is_none())
     };
     let mut out = Vec::new();
@@ -262,7 +265,7 @@ pub(super) fn lines(
     out.extend(downloadable_lines(
         releases,
         installed,
-        line_filter,
+        filter.line,
         include_dev,
         day_of,
         wanted,

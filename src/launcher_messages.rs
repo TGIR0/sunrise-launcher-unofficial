@@ -80,11 +80,11 @@ pub(crate) fn route_active_play_build_error(
 }
 
 impl Launcher {
-    pub(super) fn refresh_installed(&mut self) {
-        let (installed, _, known_installs_by_line) =
-            backend::play_installations_by_line(self.settings.selected.as_deref());
-        self.installed = installed;
-        self.known_installs_by_line = known_installs_by_line;
+    pub(crate) fn refresh_installed(&mut self) {
+        let snapshot = backend::play_snapshot(self.settings.selected.as_deref());
+        self.installed = snapshot.installed;
+        self.known_installs_by_line = snapshot.known_installs_by_line;
+        self.installed_lines = snapshot.installed_lines;
         self.refresh_open_storage_builds();
     }
 

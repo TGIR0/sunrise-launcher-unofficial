@@ -32,6 +32,7 @@ impl Launcher {
         let s = &mut self.servers;
         s.statuses.remove(&dir);
         s.open = Some(dir);
+        s.invalidate_faces();
         s.internet_address = false;
         s.reset_public_lookup();
         // Its settings may have changed while it was open.
@@ -143,31 +144,35 @@ impl Launcher {
                     &[("port", &port.to_string())],
                 ));
             }
-            Fix::Prepare => match self.selected().cloned() {
-                Some(tag) if backend::is_prepared(&tag) => {
-                    self.servers.start_job(
-                        crate::i18n::tr_key("Copying the game files"),
-                        move |log| {
-                            log(trf(
-                                "Copying the game files prepared for Sunrise {tag}",
-                                &[("tag", &tag)],
-                            ));
-                            servers::set_up(&tag)
-                                .map(|_| {
-                                    tr("The game files are ready. Press Start again.").to_string()
-                                })
-                                .map_err(Problem::plain)
-                        },
-                    );
-                }
-                _ => {
-                    self.servers.create = None;
-                    self.go(Page::Play);
-                    if !self.preparing {
-                        self.prepare();
+            Fix::Prepare => {
+                self.servers.invalidate_faces();
+                match self.selected().cloned() {
+                    Some(tag) if backend::is_prepared(&tag) => {
+                        self.servers.start_job(
+                            crate::i18n::tr_key("Copying the game files"),
+                            move |log| {
+                                log(trf(
+                                    "Copying the game files prepared for Sunrise {tag}",
+                                    &[("tag", &tag)],
+                                ));
+                                servers::set_up(&tag)
+                                    .map(|_| {
+                                        tr("The game files are ready. Press Start again.")
+                                            .to_string()
+                                    })
+                                    .map_err(Problem::plain)
+                            },
+                        );
+                    }
+                    _ => {
+                        self.servers.create = None;
+                        self.go(Page::Play);
+                        if !self.preparing {
+                            self.prepare();
+                        }
                     }
                 }
-            },
+            }
             Fix::AgreeEula => {
                 if let Some(c) = &mut self.servers.create {
                     c.eula = true;
@@ -284,6 +289,7 @@ impl Launcher {
         let tag = self.selected().cloned();
         let tx = self.servers.tx.clone();
         self.servers.creating = true;
+        self.servers.invalidate_faces();
         self.servers.problem = None;
         self.servers.job_log.clear();
         std::thread::spawn(move || {
@@ -325,17 +331,11 @@ impl Launcher {
         let tag = self.selected().cloned();
         let tx = self.servers.tx.clone();
         self.servers.creating = true;
+        self.servers.invalidate_faces();
         self.servers.problem = None;
         std::thread::spawn(move || {
             let result = (|| {
-                if servers::program().is_none() {
-                    let tag =
-                        tag.ok_or_else(|| Problem::plain(tr("Install a Sunrise version first.")))?;
-                    servers::set_up(&tag).map_err(Problem::plain)?;
-                }
-                if !dir.join("server.toml").is_file() {
-                    servers::run(&dir, &["init", "--yes"])?;
-                }
+                prepare_existing_server(&dir, tag.as_deref())?;
                 let entry = Entry {
                     name,
                     dir,
@@ -347,4 +347,32 @@ impl Launcher {
             let _ = tx.send(Event::Created(result));
         });
     }
+}
+
+fn prepare_existing_server(dir: &Path, tag: Option<&str>) -> Result<(), Problem> {
+    let need_init = !dir.join("server.toml").is_file();
+    if need_init && servers::server_game_version(dir).is_none() {
+        if let Some(tag) = tag {
+            let game_version = servers::tag_game_version(tag).map_err(Problem::plain)?;
+            if !servers::game_files_ready_for(&game_version) {
+                servers::set_up(tag).map_err(Problem::plain)?;
+            }
+            servers::write_server_game_version(dir, &game_version)
+                .map_err(|e| Problem::plain(e.to_string()))?;
+            servers::run(dir, &["init", "--yes"])?;
+            return Ok(());
+        }
+    }
+    let has_runtime = match servers::server_game_version(dir) {
+        Some(game_version) => servers::program_for(&game_version).is_some(),
+        None => servers::program().is_some(),
+    };
+    if !has_runtime {
+        let tag = tag.ok_or_else(|| Problem::plain(tr("Install a Sunrise version first.")))?;
+        servers::set_up(tag).map_err(Problem::plain)?;
+    }
+    if need_init {
+        servers::run(dir, &["init", "--yes"])?;
+    }
+    Ok(())
 }

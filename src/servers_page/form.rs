@@ -235,27 +235,36 @@ impl Launcher {
 
     /// A player's face, from the default skin their UUID picks (the server knows no other).
     pub(super) fn head(&mut self, uuid: &str, size: f32) -> Div {
-        let cached = self
-            .servers
-            .faces
-            .get(uuid)
-            .and_then(Option::as_ref)
-            .cloned();
-        let face = if cached.is_some() {
-            cached
-        } else {
-            let resources = {
-                let preferred = self
-                    .selected_instance()
-                    .map(|instance| instance.game_line.as_str());
-                servers::runtime_game_files(preferred)
-            };
-            let loaded = resources.and_then(|dir| heads::default_face(&dir, uuid));
-            if loaded.is_some() {
-                self.servers.faces.insert(uuid.to_string(), loaded.clone());
-            }
-            loaded
+        let line = self
+            .selected_instance()
+            .map(|instance| instance.game_line.as_str().to_owned());
+        let open = self.servers.open.clone();
+        let state_bits = format!(
+            "{}{}{}",
+            u8::from(self.servers.busy.is_some()),
+            u8::from(self.servers.creating),
+            u8::from(self.preparing),
+        );
+        let key = match open.as_deref() {
+            Some(dir) => format!(
+                "server:{}|{}|{state_bits}",
+                dir.display(),
+                line.as_deref().unwrap_or("")
+            ),
+            None => format!("line:{}|{state_bits}", line.as_deref().unwrap_or("")),
         };
+        let face = self.servers.cached_face(
+            key,
+            uuid,
+            || {
+                let preferred = open
+                    .as_deref()
+                    .and_then(servers::server_game_version)
+                    .or(line);
+                servers::runtime_game_files(preferred.as_deref())
+            },
+            heads::default_face,
+        );
         let cell = size / 8.;
         let mut d = div()
             .flex_none()

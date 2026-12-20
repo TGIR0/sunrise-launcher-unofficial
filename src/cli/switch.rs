@@ -74,13 +74,28 @@ fn catch_interrupt() -> io::Result<()> {
     Ok(())
 }
 
+pub(super) fn exact_switch_choice(
+    instance: &instances::Instance,
+    tag: &str,
+) -> Option<BuildChoice> {
+    let crossing_line =
+        instances::GameLine::of_tag(tag).is_some_and(|line| line != instance.game_line);
+    (crossing_line || instance.version.is_some()).then_some(BuildChoice::Keep)
+}
+
 pub(super) fn run(
     instance: &instances::Instance,
     tag: &str,
     confirm_world_loss: bool,
     as_json: bool,
 ) -> Result<(), Error> {
-    run_with_choice(instance, tag, None, confirm_world_loss, as_json)
+    run_with_choice(
+        instance,
+        tag,
+        exact_switch_choice(instance, tag),
+        confirm_world_loss,
+        as_json,
+    )
 }
 
 pub(super) fn run_with_choice(
@@ -100,15 +115,12 @@ pub(super) fn run_with_choice(
         progress: &|_| {},
         approve: &|question| {
             let ask = || -> io::Result<SwitchDecision> {
-                let mut out = io::stderr().lock();
-                write_question(question, &mut out)?;
-                approve(
+                approve_question(
+                    question,
                     tty,
-                    question.worlds.needed(),
-                    question.has_omissions(),
                     confirm_world_loss,
                     io::stdin().lock(),
-                    out,
+                    io::stderr().lock(),
                 )
             };
             ask().map_err(|error| error.to_string())
@@ -236,19 +248,36 @@ fn cancelled() -> String {
     tr("Switch cancelled. Nothing was switched.").into()
 }
 
-pub(super) fn approve(
+fn has_mod_impact(question: &SwitchQuestion) -> bool {
+    question.has_omissions() || !question.removed.is_empty() || !question.wanted_left_out.is_empty()
+}
+
+pub(super) fn approve_question(
+    question: &SwitchQuestion,
     tty: bool,
-    worlds_risk: bool,
-    omissions: bool,
+    confirm_world_loss: bool,
+    input: impl BufRead,
+    mut output: impl Write,
+) -> io::Result<SwitchDecision> {
+    write_question(question, &mut output)?;
+    approve(question, tty, confirm_world_loss, input, output)
+}
+
+pub(super) fn approve(
+    question: &SwitchQuestion,
+    tty: bool,
     confirm_world_loss: bool,
     mut input: impl BufRead,
     mut output: impl Write,
 ) -> io::Result<SwitchDecision> {
-    if confirm_world_loss && worlds_risk && !omissions {
+    let worlds_risk = question.worlds.needed();
+    let omissions = question.has_omissions();
+    let mod_impact = has_mod_impact(question);
+    if confirm_world_loss && worlds_risk && !mod_impact {
         return Ok(SwitchDecision::TurnOff);
     }
     if !tty {
-        if worlds_risk && !omissions {
+        if worlds_risk && !mod_impact {
             writeln!(
                 output,
                 "{}",
@@ -289,10 +318,48 @@ pub(super) fn profile(args: SwitchArgs, as_json: bool) -> Result<(), Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::BTreeMap;
+
+    fn blank_question(build: &str) -> SwitchQuestion {
+        SwitchQuestion {
+            build: build.into(),
+            worlds: Default::default(),
+            held: Vec::new(),
+            unproved: Vec::new(),
+            reasons: BTreeMap::new(),
+            removed: Vec::new(),
+            wanted_left_out: Vec::new(),
+        }
+    }
+
+    fn sample_instance(line: &str, version: Option<&str>) -> instances::Instance {
+        instances::Instance {
+            id: "main".into(),
+            name: "Main".into(),
+            kind: instances::Kind::Own,
+            work: PathBuf::from("/tmp/main"),
+            home: PathBuf::from("/tmp/main"),
+            incarnation: None,
+            icon: None,
+            group: None,
+            version: version.map(str::to_owned),
+            channel: instances::Channel::Stable,
+            game_line: instances::GameLine::parse(line).unwrap(),
+            native_profile: native_mods::Profile::Optimized,
+            played: std::time::Duration::ZERO,
+            last_played: None,
+            launch: Default::default(),
+        }
+    }
+
     #[test]
     fn only_an_explicit_terminal_answer_accepts_the_sealed_decision() {
         let decide = |tty, omissions, reply: &str| {
-            approve(tty, false, omissions, false, reply.as_bytes(), Vec::new()).unwrap()
+            let mut q = blank_question("26.4-0.1.0");
+            if omissions {
+                q.held.push("Zoom263".into());
+            }
+            approve(&q, tty, false, reply.as_bytes(), Vec::new()).unwrap()
         };
         assert_eq!(decide(true, false, "y\n"), SwitchDecision::TurnOff);
         assert_eq!(decide(true, true, "r\n"), SwitchDecision::Remove);
@@ -304,10 +371,13 @@ mod tests {
     }
 
     #[test]
-    fn confirm_world_loss_controls_non_tty_world_upgrade_without_bypassing_omissions() {
+    fn confirm_world_loss_blocks_revoked_only_and_wanted_mod_impacts_non_tty() {
+        let mut world_only = blank_question("26.4-0.1.0");
+        world_only.worlds.upgrade.push("Survival".into());
+
         let mut out = Vec::new();
         assert_eq!(
-            approve(false, true, false, false, &[][..], &mut out).unwrap(),
+            approve(&world_only, false, false, &[][..], &mut out).unwrap(),
             SwitchDecision::Cancel
         );
         assert!(String::from_utf8(out)
@@ -316,18 +386,104 @@ mod tests {
 
         let mut out = Vec::new();
         assert_eq!(
-            approve(false, true, false, true, &[][..], &mut out).unwrap(),
+            approve(&world_only, false, true, &[][..], &mut out).unwrap(),
             SwitchDecision::TurnOff
         );
         assert!(out.is_empty());
 
+        let mut with_omissions = world_only.clone();
+        with_omissions.held.push("Zoom263".into());
         let mut out = Vec::new();
         assert_eq!(
-            approve(false, true, true, true, &[][..], &mut out).unwrap(),
+            approve(&with_omissions, false, true, &[][..], &mut out).unwrap(),
             SwitchDecision::Cancel
         );
         assert!(String::from_utf8(out)
             .unwrap()
             .contains("To decide, run Switch in a terminal."));
+
+        let mut revoked_only = world_only.clone();
+        revoked_only
+            .removed
+            .push(("Revoked263".into(), "taken down by registry".into()));
+        let mut out = Vec::new();
+        assert_eq!(
+            approve_question(&revoked_only, false, true, &[][..], &mut out).unwrap(),
+            SwitchDecision::Cancel
+        );
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("Revoked263 was taken down: taken down by registry"));
+        assert!(text.contains("To decide, run Switch in a terminal."));
+
+        let mut wanted_only = world_only;
+        wanted_only.wanted_left_out.push("Needed263".into());
+        let mut out = Vec::new();
+        assert_eq!(
+            approve(&wanted_only, false, true, &[][..], &mut out).unwrap(),
+            SwitchDecision::Cancel
+        );
+        assert!(String::from_utf8(out)
+            .unwrap()
+            .contains("To decide, run Switch in a terminal."));
+    }
+
+    #[test]
+    fn write_question_prints_incompatible_26_3_mods_and_26_4_world_upgrade_warning() {
+        let mut q = blank_question("26.4-0.1.0");
+        q.held.push("Zoom263".into());
+        q.unproved.push("ShaderBridge263".into());
+        q.reasons
+            .insert("Zoom263".into(), "built for Minecraft 26.3".into());
+        q.removed
+            .push(("Revoked263".into(), "taken down by registry".into()));
+        q.wanted_left_out.extend([
+            "Zoom263".into(),
+            "ShaderBridge263".into(),
+            "Revoked263".into(),
+        ]);
+        q.worlds.upgrade.push("Survival".into());
+
+        let mut out = Vec::new();
+        assert_eq!(
+            approve_question(&q, false, true, &[][..], &mut out).unwrap(),
+            SwitchDecision::Cancel
+        );
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("Switch to 26.4-0.1.0?"), "{text}");
+        assert!(text.contains(&q.omission_summary()), "{text}");
+        assert!(text.contains("Zoom263"), "{text}");
+        assert!(text.contains("built for Minecraft 26.3"), "{text}");
+        assert!(text.contains("ShaderBridge263"), "{text}");
+        assert!(
+            text.contains("Revoked263 was taken down: taken down by registry"),
+            "{text}"
+        );
+        for line in q.world_lines() {
+            assert!(text.contains(&line), "{text}");
+        }
+        assert!(text.contains("irreversibly upgraded"), "{text}");
+        assert!(
+            text.contains("To decide, run Switch in a terminal."),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn exact_switch_choice_updates_pin_on_cross_line_and_pinned_moves() {
+        let pinned_263 = sample_instance("26.3", Some("26.3-0.1.0"));
+        let cross_pinned = exact_switch_choice(&pinned_263, "26.4-0.1.0");
+        assert!(matches!(cross_pinned, Some(BuildChoice::Keep)));
+        assert!(cross_pinned.unwrap().commit("26.4-0.1.0").is_ok());
+
+        let unpinned_263 = sample_instance("26.3", None);
+        assert!(matches!(
+            exact_switch_choice(&unpinned_263, "26.4-0.1.0"),
+            Some(BuildChoice::Keep)
+        ));
+        assert!(matches!(
+            exact_switch_choice(&pinned_263, "26.3-0.2.0"),
+            Some(BuildChoice::Keep)
+        ));
+        assert!(exact_switch_choice(&unpinned_263, "26.3-0.2.0").is_none());
     }
 }

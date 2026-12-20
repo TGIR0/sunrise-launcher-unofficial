@@ -2,6 +2,8 @@
 
 use super::*;
 
+const GAME_VERSION_FILE: &str = ".sunrise-game-version";
+
 pub fn runtime_root() -> PathBuf {
     backend::data_dir().join("server-runtime")
 }
@@ -153,17 +155,72 @@ fn compare_game_dir(a: &str, b: &str) -> std::cmp::Ordering {
     }
 }
 
+/// The Minecraft version that an installed Sunrise build targets.
+pub fn tag_game_version(tag: &str) -> Result<String, SetUpError> {
+    let (_, base) = backend::installed_resources_root(tag)?;
+    backend::hosting_game_version(&base).map_err(SetUpError::from)
+}
+
+pub(super) fn check_host_resources(tag: &str) -> Result<(), SetUpError> {
+    host_resources(tag).map(|_| ())
+}
+
+pub fn write_server_game_version(dir: &Path, game_version: &str) -> std::io::Result<()> {
+    let valid = crate::browser::safe_name(game_version.trim()).ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("Invalid Minecraft version: {game_version}"),
+        )
+    })?;
+    fs::write(dir.join(GAME_VERSION_FILE), valid)
+}
+
+pub fn server_game_version(dir: &Path) -> Option<String> {
+    let text = fs::read_to_string(dir.join(GAME_VERSION_FILE)).ok()?;
+    crate::browser::safe_name(text.trim()).map(str::to_owned)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct ResolvedRuntime {
+    pub(super) program: PathBuf,
+    pub(super) release_link: PathBuf,
+}
+
+fn release_link_for_in(root: &Path, game_version: &str) -> Option<PathBuf> {
+    let version_current = current_for_version(root, game_version)?;
+    if version_current.join(PROGRAM).is_file() {
+        return Some(version_current);
+    }
+    let legacy = legacy_current_for(root, game_version)?;
+    legacy.join(PROGRAM).is_file().then_some(legacy)
+}
+
+pub(super) fn runtime_for_dir(dir: &Path) -> Option<ResolvedRuntime> {
+    runtime_for_dir_in(&runtime_root(), dir)
+}
+
+pub(super) fn runtime_for_dir_in(root: &Path, dir: &Path) -> Option<ResolvedRuntime> {
+    let release_link = match fs::read_to_string(dir.join(GAME_VERSION_FILE)) {
+        Ok(text) => release_link_for_in(root, crate::browser::safe_name(text.trim())?)?,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            let legacy = root.join("current");
+            legacy.join(PROGRAM).is_file().then_some(legacy)?
+        }
+        Err(_) => return None,
+    };
+    Some(ResolvedRuntime {
+        program: release_link.join(PROGRAM),
+        release_link,
+    })
+}
+
 /// `sunrise-server` for `game_version`, falling back to legacy `current` when it matches.
 pub fn program_for(game_version: &str) -> Option<PathBuf> {
     program_for_in(&runtime_root(), game_version)
 }
 
 pub(super) fn program_for_in(root: &Path, game_version: &str) -> Option<PathBuf> {
-    let version_current = current_for_version(root, game_version)?;
-    if let Some(path) = Some(version_current.join(PROGRAM)).filter(|p| p.is_file()) {
-        return Some(path);
-    }
-    Some(legacy_current_for(root, game_version)?.join(PROGRAM)).filter(|p| p.is_file())
+    Some(release_link_for_in(root, game_version)?.join(PROGRAM))
 }
 
 /// The release folder name serving `game_version`, falling back to legacy `current`.
@@ -339,15 +396,35 @@ fn copy_dir(from: &Path, to: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+#[cfg(unix)]
+fn staging_link_path(link: &Path) -> std::io::Result<PathBuf> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let name = link
+        .file_name()
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "missing link name"))?
+        .to_string_lossy();
+    let seq = NEXT.fetch_add(1, Ordering::Relaxed);
+    let staged = format!(".{name}.switching.{}.{seq}", std::process::id());
+    Ok(match link.parent() {
+        Some(parent) => parent.join(staged),
+        None => PathBuf::from(staged),
+    })
+}
+
 /// Makes `link` point at the folder `target`, as install.sh (a symbolic link) and install.ps1 (a
 /// junction, which needs no admin rights) do.
 pub(super) fn point(link: &Path, target: &Path) -> std::io::Result<()> {
-    let fresh = link.with_extension("switching");
-    let _ = fs::remove_file(&fresh);
     #[cfg(unix)]
     {
+        let fresh = staging_link_path(link)?;
+        let _ = fs::remove_file(&fresh);
         std::os::unix::fs::symlink(target, &fresh)?;
-        fs::rename(&fresh, link)
+        if let Err(err) = fs::rename(&fresh, link) {
+            let _ = fs::remove_file(&fresh);
+            return Err(err);
+        }
+        Ok(())
     }
     #[cfg(windows)]
     {
@@ -481,5 +558,127 @@ mod tests {
         fs::write(gf263.join("sunrise-resources.json"), "{}").unwrap();
         assert!(game_files_ready_for_in(&rt, "26.3"));
         assert!(!game_files_ready_for_in(&rt, "26.4"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn point_uses_unique_sibling_staging_paths_and_cleans_up() {
+        let scratch = tempfile::tempdir().unwrap();
+        let root = scratch.path();
+        let link_263 = root.join("current-26.3");
+        let link_264 = root.join("current-26.4");
+        let staged_263 = staging_link_path(&link_263).unwrap();
+        let staged_264 = staging_link_path(&link_264).unwrap();
+        assert_ne!(staged_263, staged_264);
+        assert_eq!(staged_263.parent(), Some(root));
+        assert_eq!(staged_264.parent(), Some(root));
+        let name_263 = staged_263.file_name().unwrap().to_string_lossy();
+        let name_264 = staged_264.file_name().unwrap().to_string_lossy();
+        assert!(name_263.starts_with(".current-26.3.switching."));
+        assert!(name_264.starts_with(".current-26.4.switching."));
+
+        let target_263 = root.join("releases/v263");
+        let target_264 = root.join("releases/v264");
+        fs::create_dir_all(&target_263).unwrap();
+        fs::create_dir_all(&target_264).unwrap();
+        point(&link_263, &target_263).unwrap();
+        point(&link_264, &target_264).unwrap();
+        assert_eq!(
+            fs::canonicalize(&link_263).unwrap(),
+            fs::canonicalize(&target_263).unwrap()
+        );
+        assert_eq!(
+            fs::canonicalize(&link_264).unwrap(),
+            fs::canonicalize(&target_264).unwrap()
+        );
+
+        let blocked = root.join("current-26.5");
+        fs::create_dir_all(blocked.join("keep")).unwrap();
+        assert!(point(&blocked, &target_264).is_err());
+
+        let leftovers: Vec<_> = fs::read_dir(root)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().contains("switching"))
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "leftover staging links: {leftovers:?}"
+        );
+    }
+
+    #[test]
+    fn runtime_for_dir_resolves_persisted_game_version_without_cross_line_fallback() {
+        let scratch = tempfile::tempdir().unwrap();
+        let root = scratch.path();
+        let rt = root.join("runtime");
+        let make_build = |tag: &str, mc: &str| {
+            let version = root.join("versions").join(tag);
+            let resources = version.join(".local/sunrise-client").join(mc);
+            fs::create_dir_all(&resources).unwrap();
+            fs::write(version.join(PROGRAM), format!("server-{tag}")).unwrap();
+            fs::write(
+                version.join("research-lock.json"),
+                json!({"minecraft": {"version": mc}}).to_string(),
+            )
+            .unwrap();
+            fs::write(resources.join("sunrise-resources.json"), "{}").unwrap();
+            (version, resources)
+        };
+        let (v1, r1) = make_build("v263", "26.3");
+        let (v2, r2) = make_build("v264", "26.4");
+        set_up_in(&rt, &v1, "v263", "26.3", &r1).unwrap();
+        set_up_in(&rt, &v2, "v264", "26.4", &r2).unwrap();
+
+        let dir_264 = root.join("servers/mc264");
+        let dir_2641 = root.join("servers/mc2641");
+        let dir_legacy = root.join("servers/legacy");
+        let dir_corrupt = root.join("servers/corrupt");
+        for dir in [&dir_264, &dir_2641, &dir_legacy, &dir_corrupt] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        write_server_game_version(&dir_264, " 26.4\n").unwrap();
+        write_server_game_version(&dir_2641, "26.4.1").unwrap();
+        assert!(write_server_game_version(&dir_corrupt, "../26.3").is_err());
+        fs::write(dir_corrupt.join(GAME_VERSION_FILE), "../26.3").unwrap();
+
+        assert_eq!(server_game_version(&dir_264).as_deref(), Some("26.4"));
+        assert_eq!(server_game_version(&dir_legacy), None);
+        assert_eq!(server_game_version(&dir_corrupt), None);
+
+        let rt_264 = runtime_for_dir_in(&rt, &dir_264).unwrap();
+        assert_eq!(rt_264.release_link, rt.join("current-26.4"));
+        assert_eq!(rt_264.program, rt.join("current-26.4").join(PROGRAM));
+        assert_eq!(
+            fs::canonicalize(&rt_264.release_link).unwrap(),
+            fs::canonicalize(rt.join("releases/v264")).unwrap()
+        );
+
+        assert_eq!(runtime_for_dir_in(&rt, &dir_2641), None);
+        assert_eq!(runtime_for_dir_in(&rt, &dir_corrupt), None);
+
+        let rt_legacy = runtime_for_dir_in(&rt, &dir_legacy).unwrap();
+        assert_eq!(rt_legacy.release_link, rt.join("current"));
+        assert_eq!(
+            fs::canonicalize(&rt_legacy.release_link).unwrap(),
+            fs::canonicalize(rt.join("releases/v263")).unwrap()
+        );
+
+        // A legacy-only runtime (no current-26.3 link) still serves 26.3, never 26.4.
+        let legacy_rt = root.join("legacy-runtime");
+        let legacy_rel = legacy_rt.join("releases/old");
+        fs::create_dir_all(&legacy_rel).unwrap();
+        fs::write(legacy_rel.join(PROGRAM), "old-server").unwrap();
+        point(&legacy_rt.join("current"), &legacy_rel).unwrap();
+        let dir_263 = root.join("servers/mc263");
+        fs::create_dir_all(&dir_263).unwrap();
+        write_server_game_version(&dir_263, "26.3").unwrap();
+        assert_eq!(
+            runtime_for_dir_in(&legacy_rt, &dir_263)
+                .unwrap()
+                .release_link,
+            legacy_rt.join("current")
+        );
+        assert_eq!(runtime_for_dir_in(&legacy_rt, &dir_264), None);
     }
 }

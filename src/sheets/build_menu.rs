@@ -103,9 +103,10 @@ impl Launcher {
             None
         };
         let profile_line = instance.game_line.clone();
-        let lines = backend::available_game_lines(
+        let lines = backend::available_game_lines_with(
             self.game_releases(),
             &self.installed,
+            &self.installed_lines,
             Some(&profile_line),
         );
         let browsed_line = self

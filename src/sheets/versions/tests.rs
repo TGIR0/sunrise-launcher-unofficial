@@ -238,6 +238,18 @@ fn shape(lines: &[Line]) -> Vec<String> {
         .collect()
 }
 
+fn filter<'a>(
+    query: &'a str,
+    line: Option<&'a instances::GameLine>,
+    show_dev: bool,
+) -> ListFilter<'a> {
+    ListFilter {
+        query,
+        line,
+        show_dev,
+    }
+}
+
 #[test]
 fn only_current_nightly_and_stable_builds_have_published_rows() {
     let mut releases = vec![
@@ -247,15 +259,15 @@ fn only_current_nightly_and_stable_builds_have_published_rows() {
             ..release("26.3-0.1.1", "2026-11-16", false)
         },
     ];
+    let empty = std::collections::BTreeMap::new();
     assert_eq!(
         shape(&lines(
             &releases,
             &[],
+            &empty,
             None,
             Channel::Nightly,
-            "",
-            None,
-            false
+            filter("", None, false),
         )),
         [
             "# 26.3 · Nightly · November 2026",
@@ -267,11 +279,10 @@ fn only_current_nightly_and_stable_builds_have_published_rows() {
         shape(&lines(
             &releases,
             &[],
+            &empty,
             None,
             Channel::Nightly,
-            "26.3-0.1.0",
-            None,
-            false,
+            filter("26.3-0.1.0", None, false),
         )),
         ["# 26.3 · Stable · October 2026", "26.3-0.1.0"]
     );
@@ -286,26 +297,25 @@ fn dev_versions_are_listed_only_after_opt_in() {
         nightly: Some(tag.into()),
         ..release(tag, "2026-11-22", false)
     }];
+    let empty = std::collections::BTreeMap::new();
     let installed = [pruned.to_owned()];
     assert!(lines(
         &releases,
         &installed,
+        &empty,
         None,
         Channel::Stable,
-        "",
-        None,
-        false
+        filter("", None, false),
     )
     .is_empty());
     assert_eq!(
         shape(&lines(
             &releases,
             &installed,
+            &empty,
             None,
             Channel::Dev,
-            "",
-            None,
-            false
+            filter("", None, false),
         )),
         ["# Installed", pruned, "# 26.3 · Dev · November 2026", tag]
     );
@@ -313,11 +323,10 @@ fn dev_versions_are_listed_only_after_opt_in() {
         shape(&lines(
             &releases,
             &installed,
+            &empty,
             None,
             Channel::Stable,
-            "",
-            None,
-            true
+            filter("", None, true),
         )),
         ["# Installed", pruned, "# 26.3 · Dev · November 2026", tag]
     );
@@ -334,14 +343,14 @@ fn installed_builds_lead_then_the_rest_by_channel_and_month() {
         "nightly-2026-11-17-aaaaaaa".to_owned(),
         "nightly-2026-11-16-bbbbbbb".to_owned(),
     ];
+    let empty = std::collections::BTreeMap::new();
     let all = lines(
         &releases,
         &installed,
+        &empty,
         Some("nightly-2026-11-16-bbbbbbb"),
         Channel::Nightly,
-        "",
-        None,
-        false,
+        filter("", None, false),
     );
     assert_eq!(
         shape(&all),
@@ -360,11 +369,10 @@ fn installed_builds_lead_then_the_rest_by_channel_and_month() {
     let found = lines(
         &releases,
         &installed,
+        &empty,
         None,
         Channel::Nightly,
-        "ccccccc",
-        None,
-        false,
+        filter("ccccccc", None, false),
     );
     assert_eq!(
         shape(&found),
@@ -377,11 +385,10 @@ fn installed_builds_lead_then_the_rest_by_channel_and_month() {
         shape(&lines(
             &releases,
             &installed,
+            &empty,
             None,
             Channel::Nightly,
-            "nov 17",
-            None,
-            false,
+            filter("nov 17", None, false),
         ))
         .len(),
         2
@@ -419,7 +426,15 @@ fn multiline_filtering_grouping_commit_extraction_and_dev_toggle() {
         "nightly-2026-12-16-8888888".to_owned(),
     ];
 
-    let all_with_dev = lines(&releases, &installed, None, Channel::Stable, "", None, true);
+    let empty = std::collections::BTreeMap::new();
+    let all_with_dev = lines(
+        &releases,
+        &installed,
+        &empty,
+        None,
+        Channel::Stable,
+        filter("", None, true),
+    );
     assert_eq!(
         shape(&all_with_dev),
         [
@@ -463,11 +478,10 @@ fn multiline_filtering_grouping_commit_extraction_and_dev_toggle() {
     let only_264 = lines(
         &releases,
         &installed,
+        &empty,
         None,
         Channel::Stable,
-        "",
-        Some(&l264),
-        false,
+        filter("", Some(&l264), false),
     );
     assert_eq!(
         shape(&only_264),
@@ -485,11 +499,10 @@ fn multiline_filtering_grouping_commit_extraction_and_dev_toggle() {
     let only_2641_no_dev = lines(
         &releases,
         &installed,
+        &empty,
         None,
         Channel::Stable,
-        "",
-        Some(&l2641),
-        false,
+        filter("", Some(&l2641), false),
     );
     assert_eq!(
         shape(&only_2641_no_dev),
@@ -503,11 +516,10 @@ fn multiline_filtering_grouping_commit_extraction_and_dev_toggle() {
     let only_2641_dev = lines(
         &releases,
         &installed,
+        &empty,
         None,
         Channel::Stable,
-        "",
-        Some(&l2641),
-        true,
+        filter("", Some(&l2641), true),
     );
     assert_eq!(
         shape(&only_2641_dev),
@@ -520,4 +532,100 @@ fn multiline_filtering_grouping_commit_extraction_and_dev_toggle() {
             "dev-26.4.1-2026-12-20-2b3c4d5",
         ]
     );
+}
+
+#[test]
+fn imported_26_4_build_uses_snapshot_line_in_picker_list() {
+    let l263 = instances::GameLine::parse("26.3").unwrap();
+    let l264 = instances::GameLine::parse("26.4").unwrap();
+    let imported = "imported-2026-12-20-1a2b3c4".to_owned();
+    let installed = [imported.clone()];
+    let installed_lines = std::collections::BTreeMap::from([(imported.clone(), l264.clone())]);
+
+    assert_eq!(
+        shape(&lines(
+            &[],
+            &installed,
+            &installed_lines,
+            None,
+            Channel::Stable,
+            filter("", Some(&l264), false),
+        )),
+        ["# Installed", &imported]
+    );
+    assert!(lines(
+        &[],
+        &installed,
+        &installed_lines,
+        None,
+        Channel::Stable,
+        filter("", Some(&l263), false),
+    )
+    .is_empty());
+}
+
+#[test]
+fn reconcile_pick_clears_hidden_selection_and_preview_on_filter_change() {
+    let l263 = instances::GameLine::parse("26.3").unwrap();
+    let l264 = instances::GameLine::parse("26.4").unwrap();
+    let empty = std::collections::BTreeMap::new();
+    let dev_264 = "dev-26.4-2026-12-20-1a2b3c4";
+    let releases = [
+        release("26.3-0.1.0", "2026-12-18", false),
+        release("26.4-0.1.0", "2026-12-20", false),
+        Release {
+            prerelease: true,
+            nightly: Some(dev_264.into()),
+            ..release(dev_264, "2026-12-20", false)
+        },
+    ];
+    let make_preview = |tag: &str| FitPreview {
+        home: PathBuf::from("profile"),
+        tag: tag.to_owned(),
+        checked: Arc::new(OnceLock::new()),
+    };
+
+    // Switching from 26.4 to 26.3 hides a 26.4 pick and clears both pick and preview.
+    let rows_264 = lines(
+        &releases,
+        &[],
+        &empty,
+        None,
+        Channel::Stable,
+        filter("", Some(&l264), false),
+    );
+    let rows_263 = lines(
+        &releases,
+        &[],
+        &empty,
+        None,
+        Channel::Stable,
+        filter("", Some(&l263), false),
+    );
+    let mut pick = Some("26.4-0.1.0".to_owned());
+    let mut preview = Some(make_preview("26.4-0.1.0"));
+    reconcile_pick(&mut pick, &mut preview, &rows_264);
+    assert_eq!(pick.as_deref(), Some("26.4-0.1.0"));
+    assert!(preview.is_some());
+    reconcile_pick(&mut pick, &mut preview, &rows_263);
+    assert!(pick.is_none());
+    assert!(preview.is_none());
+
+    // Toggling Dev off hides a Dev pick and clears both pick and preview.
+    let rows_with_dev = lines(
+        &releases,
+        &[],
+        &empty,
+        None,
+        Channel::Stable,
+        filter("", Some(&l264), true),
+    );
+    let mut dev_pick = Some(dev_264.to_owned());
+    let mut dev_preview = Some(make_preview(dev_264));
+    reconcile_pick(&mut dev_pick, &mut dev_preview, &rows_with_dev);
+    assert_eq!(dev_pick.as_deref(), Some(dev_264));
+    assert!(dev_preview.is_some());
+    reconcile_pick(&mut dev_pick, &mut dev_preview, &rows_264);
+    assert!(dev_pick.is_none());
+    assert!(dev_preview.is_none());
 }
