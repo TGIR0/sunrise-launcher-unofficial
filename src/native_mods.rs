@@ -740,6 +740,19 @@ fn mismatch(mods: &[Bundle], revision: &str) -> Option<String> {
     })
 }
 
+pub(super) fn expected_game_line(origin: &str, developer: bool) -> Option<String> {
+    if developer {
+        return None;
+    }
+    let origin_base = crate::build_import::about(origin).map(|a| a.base);
+    let tagged_origin = origin_base.as_deref().unwrap_or(origin);
+    crate::managed_play::FirstBuild::installed_game_line(tagged_origin)
+        .map(|line| line.as_str().to_owned())
+        .or_else(|| {
+            sunrise_launcher_release_verify::tag_game_line(tagged_origin).map(str::to_owned)
+        })
+}
+
 fn build_revision(base: &str, built_on: Option<&About>) -> Result<String, Failed> {
     built_on.map_or_else(
         || revision_evidence(base),
@@ -1926,11 +1939,7 @@ fn build_stages(
     let revision = build_revision(base, built_on.as_ref())?;
     let sdk_base = sdk_cache::Base::from_env();
     let keys = sunrise_launcher_release_verify::sdk_keys_for(backend::GAME_REPO);
-    let origin_base = crate::build_import::about(origin).map(|a| a.base);
-    let tagged_origin = origin_base.as_deref().unwrap_or(origin);
-    let expected_line = (!developer)
-        .then(|| sunrise_launcher_release_verify::tag_game_line(tagged_origin))
-        .flatten();
+    let expected_line = expected_game_line(origin, developer);
     // A developer install's checkout has no published surface to test against: its mods are
     // made for it exactly. Any other build tests each mod made for another build (SDK design §10).
     let sdk = if developer {
@@ -1964,7 +1973,7 @@ fn build_stages(
         None
     } else {
         let reading = std::time::Instant::now();
-        let sdk = sdk_cache::index_for_line(&sdk_base, &revision, expected_line, &keys)?;
+        let sdk = sdk_cache::index_for_line(&sdk_base, &revision, expected_line.as_deref(), &keys)?;
         timed(tr("Reading the SDK index"), reading)?;
         Some(sdk)
     };
@@ -1983,7 +1992,7 @@ fn build_stages(
         Ok(sdk_cache::index_for_line(
             &sdk_base,
             &revision,
-            expected_line,
+            expected_line.as_deref(),
             &keys,
         )?)
     })?;

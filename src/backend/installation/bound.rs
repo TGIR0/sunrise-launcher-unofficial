@@ -146,6 +146,36 @@ impl GameDownload {
         &self.source
     }
 
+    pub(crate) fn file(&self) -> &str {
+        &self.file
+    }
+
+    pub(crate) fn requested(&self) -> Option<GameArchitecture> {
+        self.requested
+    }
+
+    pub(crate) fn with_dated_source(
+        &self,
+        dated_source: &str,
+        tag: &str,
+    ) -> Result<Self, ProveError> {
+        let valid_pair = parse_nightly_tag(&self.source)
+            .zip(parse_nightly_tag(dated_source))
+            .is_some_and(|(src, dated)| {
+                src.date.is_none() && dated.date.is_some() && src.game == dated.game
+            });
+        if !valid_pair {
+            return Err(ProveError(crate::i18n::trf(
+                "No exact download matches the saved build {version}.",
+                &[("version", tag)],
+            )));
+        }
+        let mut updated = self.clone();
+        updated.source = dated_source.into();
+        updated.validate(tag).map_err(ProveError)?;
+        Ok(updated)
+    }
+
     fn architecture(&self) -> Option<InstalledGameArchitecture> {
         let requested = self.requested?;
         let binary = if self.file == INDEX {
@@ -803,3 +833,46 @@ fn sdk_target_for(
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod dated_recovery_tests {
+    use super::*;
+
+    #[test]
+    fn with_dated_source_preserves_file_and_requested_arch_and_rejects_mismatches() {
+        let requested = if cfg!(windows) {
+            Some(GameArchitecture::Arm64)
+        } else {
+            None
+        };
+        let saved = GameDownload {
+            source: "nightly-26.4".into(),
+            file: INDEX.into(),
+            size: 1234,
+            requested,
+            time: "2026-12-20T00:00:00Z".into(),
+            published_at: "2026-12-20T00:00:00Z".into(),
+        };
+        let tag = "nightly-26.4-2026-12-20-1a2b3c4";
+        let recovered = saved
+            .with_dated_source("nightly-26.4-2026-12-20", tag)
+            .unwrap();
+        assert_eq!(recovered.source(), "nightly-26.4-2026-12-20");
+        assert_eq!(recovered.file(), saved.file());
+        assert_eq!(recovered.requested(), saved.requested());
+        assert_eq!(recovered.size, saved.size);
+        assert_eq!(recovered.time, saved.time);
+        assert_eq!(recovered.published_at, saved.published_at);
+
+        assert!(saved
+            .with_dated_source("nightly-26.3-2026-12-20", tag)
+            .is_err());
+        assert!(saved
+            .with_dated_source("nightly-26.4-2026-12-19", tag)
+            .is_err());
+        assert!(saved.with_dated_source("nightly-26.4", tag).is_err());
+        assert!(saved
+            .with_dated_source("nightly-26.4-2026-12-20", "nightly-26.3-2026-12-20-1a2b3c4")
+            .is_err());
+    }
+}

@@ -82,7 +82,7 @@ pub(crate) fn switch_provider_v2_with(
     (hooks.install.install.progress)(InstallProgress::Checking);
     let mut profile =
         Profile::open_for(target.home(), None, Some(identity)).map_err(String::from)?;
-    let edit = profile.begin_edit(choose, |f| {
+    let mut edit = profile.begin_edit(choose, |f| {
         (hooks.install.install.progress)(InstallProgress::Downloading(f))
     })?;
     // The game build is in: say the checks that follow, not its last percentage.
@@ -317,10 +317,17 @@ pub(crate) fn switch_provider_v2_with(
         return Err(InstallError::Cancelled);
     }
 
+    edit.authorize_initial_worlds(target.game_line())
+        .map_err(|error| InstallError::Refused(error.into()))?;
+
     (hooks.install.install.progress)(InstallProgress::Publishing);
     cancelled.check().map_err(|_| InstallError::Cancelled)?;
     commit_pending_pins(&pin_dir, &pending_pins).map_err(InstallError::Unproved)?;
-    let authorize = || mutations::bind_worlds(target.home(), &suspect, &worlds);
+    let initial_fence_held = edit.holds_world_locks_on_publish();
+    let authorize = || {
+        mutations::authorize_worlds(target.home(), initial_fence_held, &suspect, &worlds)
+            .map_err(String::from)
+    };
     edit.publish_install(proof, cancelled, &BTreeSet::new(), authorize)?;
 
     let mut result = InstalledBatch::default();

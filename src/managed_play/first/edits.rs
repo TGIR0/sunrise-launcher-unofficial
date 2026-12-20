@@ -326,8 +326,8 @@ impl Edit<'_> {
         Ok(())
     }
 
-    pub(crate) fn has_initial_world_fence(&self) -> bool {
-        self.initial_fence.is_some()
+    pub(crate) fn holds_world_locks_on_publish(&self) -> bool {
+        self.initial_fence.is_some() || matches!(self.basis, Basis::First(_))
     }
 
     pub(crate) fn publish_pending<G>(

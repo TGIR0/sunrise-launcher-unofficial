@@ -302,16 +302,22 @@ pub(crate) fn exact_commit_for(source: &str, tag: &str) -> Option<String> {
     exact_commit_in(&list, source, tag)
 }
 
-/// Resolves the authenticated dated Nightly copy matching a rotated rolling Nightly source.
-pub(crate) fn exact_dated_nightly(source: &str, tag: &str) -> Option<Release> {
+/// Resolves the authenticated dated Nightly copy carrying `file` for a rotated rolling source.
+pub(crate) fn exact_dated_nightly(
+    source: &str,
+    tag: &str,
+    file: &str,
+    requested: Option<super::GameArchitecture>,
+) -> Option<Release> {
     let dated = dated_source_for_rolling(source, tag)?;
     let list = super::release_list().ok()?;
-    let (mut releases, target) =
-        super::exact_game_releases_candidates(&list, &super::Settings::load());
-    let mut release = releases.drain(..).find(|r| {
-        r.tag == tag && r.nightly.as_deref() == Some(dated.as_str()) && r.asset.is_some()
-    })?;
-    if let Some(target) = target {
+    let mut release = super::exact_game_releases_with(&list, &[Some(file)])
+        .into_iter()
+        .find(|r| {
+            r.tag == tag && r.nightly.as_deref() == Some(dated.as_str()) && r.asset.is_some()
+        })?;
+    if file == sunrise_launcher_sdk::INDEX {
+        let target = super::installation::sdk_target(requested)?;
         super::check_sdk_offer_strict(
             &mut release,
             target,
@@ -425,14 +431,68 @@ pub(super) fn full_commit(commit: &str) -> bool {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
+enum TargetOrder {
+    Channel(SignedIdentity),
+    Stable {
+        tag: String,
+        commit: String,
+        line: GameLine,
+    },
+    Unknown,
+}
+
+fn read_installed_stable(versions_dir: &std::path::Path, tag: &str) -> Option<(String, GameLine)> {
+    if !super::is_game_tag(tag) {
+        return None;
+    }
+    let bytes = std::fs::read(versions_dir.join(tag).join(RELEASE_FILE)).ok()?;
+    let facts = verify_release_facts(tag, tag, &bytes, None).ok()?;
+    let line = GameLine::parse(&facts.version_id)?;
+    Some((facts.commit, line))
+}
+
+fn compare_installed_stable(
+    versions_dir: &std::path::Path,
+    target_tag: &str,
+    target_line: &GameLine,
+    saved_commit: &str,
+) -> Option<Ordering> {
+    let mut found: Option<Ordering> = None;
+    for entry in std::fs::read_dir(versions_dir).ok()?.flatten() {
+        let Ok(name) = entry.file_name().into_string() else {
+            continue;
+        };
+        let Some((commit, line)) = read_installed_stable(versions_dir, &name) else {
+            continue;
+        };
+        if line != *target_line || !commit.eq_ignore_ascii_case(saved_commit) {
+            continue;
+        }
+        let order = super::compare_game_versions(&name, target_tag);
+        if let Some(prev) = found {
+            if prev != order {
+                return None;
+            }
+        } else {
+            found = Some(order);
+        }
+    }
+    found
+}
+
 pub(crate) struct WorldBuildOrder {
-    target: Option<SignedIdentity>,
+    target: TargetOrder,
+    versions_dir: std::path::PathBuf,
     releases: Vec<Release>,
     comparisons: BTreeMap<String, Option<Ordering>>,
 }
 
 impl WorldBuildOrder {
     pub(crate) fn for_target(tag: &str) -> Self {
+        let versions_dir = super::versions_dir();
+        if super::is_game_tag(tag) {
+            return Self::for_stable_in(versions_dir, tag);
+        }
         let mut releases = super::release_list()
             .map(|list| world_order_releases(&list))
             .unwrap_or_default();
@@ -442,10 +502,29 @@ impl WorldBuildOrder {
         let target = releases
             .iter()
             .filter(|r| r.tag == tag)
-            .find_map(SignedIdentity::read);
+            .find_map(SignedIdentity::read)
+            .map_or(TargetOrder::Unknown, TargetOrder::Channel);
         Self {
             target,
+            versions_dir,
             releases,
+            comparisons: BTreeMap::new(),
+        }
+    }
+
+    fn for_stable_in(versions_dir: std::path::PathBuf, tag: &str) -> Self {
+        let target = match read_installed_stable(&versions_dir, tag) {
+            Some((commit, line)) => TargetOrder::Stable {
+                tag: tag.to_owned(),
+                commit,
+                line,
+            },
+            None => TargetOrder::Unknown,
+        };
+        Self {
+            target,
+            versions_dir,
+            releases: Vec::new(),
             comparisons: BTreeMap::new(),
         }
     }
@@ -460,31 +539,67 @@ impl WorldBuildOrder {
         commit: &str,
         read_signed: impl FnMut(&Release) -> Option<SignedIdentity>,
     ) -> Option<Ordering> {
-        let target = self.target.as_ref()?;
-        if commit == target.commit {
-            return Some(Ordering::Equal);
-        }
-        if !full_commit(commit) {
-            return None;
-        }
-        *self.comparisons.entry(commit.into()).or_insert_with(|| {
-            let mut signed = self
-                .releases
-                .iter()
-                .filter(|r| {
-                    r.nightly.is_some()
-                        && Channel::of(&r.tag)
-                            .and_then(|c| parse_build(c, &r.tag))
-                            .is_some_and(|b| commit.starts_with(b.commit))
-                })
-                .filter_map(read_signed)
-                .filter(|identity| identity.commit == commit);
-            let saved = signed.next()?;
-            if signed.any(|identity| identity.day != saved.day || identity.line != saved.line) {
-                return None;
+        let normalized = commit.to_ascii_lowercase();
+        match &self.target {
+            TargetOrder::Unknown => None,
+            TargetOrder::Stable {
+                tag,
+                commit: target_commit,
+                line,
+            } => {
+                if commit.eq_ignore_ascii_case(target_commit) {
+                    return Some(Ordering::Equal);
+                }
+                if !full_commit(&normalized) {
+                    return None;
+                }
+                let versions_dir = self.versions_dir.clone();
+                let target_tag = tag.clone();
+                let target_line = line.clone();
+                *self
+                    .comparisons
+                    .entry(normalized.clone())
+                    .or_insert_with(|| {
+                        compare_installed_stable(
+                            &versions_dir,
+                            &target_tag,
+                            &target_line,
+                            &normalized,
+                        )
+                    })
             }
-            saved.compare(target)
-        })
+            TargetOrder::Channel(target) => {
+                if commit.eq_ignore_ascii_case(&target.commit) {
+                    return Some(Ordering::Equal);
+                }
+                if !full_commit(&normalized) {
+                    return None;
+                }
+                *self
+                    .comparisons
+                    .entry(normalized.clone())
+                    .or_insert_with(|| {
+                        let mut signed = self
+                            .releases
+                            .iter()
+                            .filter(|r| {
+                                r.nightly.is_some()
+                                    && Channel::of(&r.tag)
+                                        .and_then(|c| parse_build(c, &r.tag))
+                                        .is_some_and(|b| normalized.starts_with(b.commit))
+                            })
+                            .filter_map(read_signed)
+                            .filter(|identity| identity.commit == normalized);
+                        let saved = signed.next()?;
+                        if signed.any(|identity| {
+                            identity.day != saved.day || identity.line != saved.line
+                        }) {
+                            return None;
+                        }
+                        saved.compare(target)
+                    })
+            }
+        }
     }
 }
 
@@ -561,11 +676,12 @@ mod tests {
         })]);
         assert_eq!(releases.len(), 1);
         let mut order = WorldBuildOrder {
-            target: Some(SignedIdentity {
+            target: TargetOrder::Channel(SignedIdentity {
                 commit: "a".repeat(40),
                 day: NaiveDate::from_ymd_opt(2026, 11, 18).unwrap(),
                 line: GameLine::legacy(),
             }),
+            versions_dir: std::path::PathBuf::new(),
             releases,
             comparisons: BTreeMap::new(),
         };
@@ -725,11 +841,12 @@ mod tests {
         assert_eq!(releases[0].tag, build_id);
         assert_eq!(releases[0].nightly.as_deref(), Some(dated_tag));
         let mut order = WorldBuildOrder {
-            target: Some(SignedIdentity {
+            target: TargetOrder::Channel(SignedIdentity {
                 commit: target_commit.into(),
                 day: NaiveDate::from_ymd_opt(2026, 12, 21).unwrap(),
                 line: GameLine::parse("26.4").unwrap(),
             }),
+            versions_dir: std::path::PathBuf::new(),
             releases,
             comparisons: BTreeMap::new(),
         };
@@ -997,5 +1114,52 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn stable_world_order_matches_authenticated_commit_and_same_line_versions() {
+        let versions = tempfile::tempdir().unwrap();
+        let write_facts = |tag: &str, commit: &str, version_id: &str, channel: &str| {
+            let dir = versions.path().join(tag);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(
+                dir.join(RELEASE_FILE),
+                serde_json::json!({
+                    "contract": 1,
+                    "launcher_min": "1.0.0",
+                    "channel": channel,
+                    "build": tag,
+                    "commit": commit,
+                    "version_id": version_id
+                })
+                .to_string(),
+            )
+            .unwrap();
+        };
+        let c1 = "1".repeat(40);
+        let c2 = "2".repeat(40);
+        let c3 = "3".repeat(40);
+        let c264 = "4".repeat(40);
+        let unknown = "9".repeat(40);
+        write_facts("26.3-0.1.0", &c1, "26.3", "stable");
+        write_facts("26.3-0.2.0", &c2, "26.3", "stable");
+        write_facts("26.3-0.3.0", &c3, "26.3", "stable");
+        write_facts("26.4-0.1.0", &c264, "26.4", "stable");
+
+        let mut order = WorldBuildOrder::for_stable_in(versions.path().to_owned(), "26.3-0.2.0");
+        assert_eq!(order.compare_saved(&c2), Some(Ordering::Equal));
+        assert_eq!(
+            order.compare_saved(&c2.to_uppercase()),
+            Some(Ordering::Equal)
+        );
+        assert_eq!(order.compare_saved(&c1), Some(Ordering::Less));
+        assert_eq!(order.compare_saved(&c3), Some(Ordering::Greater));
+        assert_eq!(order.compare_saved(&c264), None);
+        assert_eq!(order.compare_saved(&unknown), None);
+
+        // Tampered or invalid Stable release facts fail closed to Unknown.
+        write_facts("26.3-0.4.0", &c3, "26.3", "nightly");
+        let mut tampered = WorldBuildOrder::for_stable_in(versions.path().to_owned(), "26.3-0.4.0");
+        assert_eq!(tampered.compare_saved(&c3), None);
     }
 }

@@ -508,7 +508,15 @@ mod tests {
             COMMIT_264
         );
 
-        // Cached version -> commit mapping is refused when paired SDK build.game disagrees.
+        // Unpinned mirror lookup never writes an unauthenticated mapping into versions/<version>.
+        let unpinned_versions = tempfile::tempdir().unwrap();
+        assert_eq!(
+            build_of_in(unpinned_versions.path(), NIGHTLY_VER, &base, &keys).unwrap(),
+            COMMIT_264
+        );
+        assert!(!unpinned_versions.path().join(NIGHTLY_VER).exists());
+
+        // Bare SHA in versions/<version> cannot bypass expected_commit on an S3 release.
         let mut wrong_sdk = index.clone();
         wrong_sdk.build.commit = COMMIT_ALT.into();
         wrong_sdk.build.game = "26.3".into();
@@ -527,9 +535,50 @@ mod tests {
         fs::write(versions.join(STABLE_264), COMMIT_ALT).unwrap();
         assert!(build_of_in(&versions, STABLE_264, &base, &keys).is_err());
         fs::write(versions.join(STABLE_264), COMMIT_264).unwrap();
+        assert!(build_of_in(&versions, STABLE_264, &base, &keys).is_err());
+        assert!(kept_build_of_in(&versions, STABLE_264, &base).is_none());
+
+        // Pinned mirror writes authenticated metadata bound to its base and verified commit.
+        let pinned_root = tempfile::tempdir().unwrap();
+        let pinned_versions = pinned_root.path().join("versions");
         assert_eq!(
-            build_of_in(&versions, STABLE_264, &base, &keys).unwrap(),
+            build_of_in_with_commit(
+                &pinned_versions,
+                NIGHTLY_VER,
+                Some(COMMIT_264),
+                &base,
+                &keys
+            )
+            .unwrap(),
             COMMIT_264
         );
+        assert_eq!(
+            kept_build_of_in(&pinned_versions, NIGHTLY_VER, &base).as_deref(),
+            Some(COMMIT_264)
+        );
+        let github_base = Base::Url(DEFAULT_BASE.into());
+        assert!(kept_build_of_in(&pinned_versions, NIGHTLY_VER, &github_base).is_none());
+        assert!(build_of_in_with_commit(
+            &pinned_versions,
+            NIGHTLY_VER,
+            Some(COMMIT_ALT),
+            &base,
+            &keys
+        )
+        .is_err());
+
+        // Mirror-written bare SHA cannot satisfy live GitHub lookup for an S3 build.
+        let gh_versions = tempfile::tempdir().unwrap();
+        fs::write(gh_versions.path().join(NIGHTLY_VER), COMMIT_264).unwrap();
+        assert!(kept_build_of_in(gh_versions.path(), NIGHTLY_VER, &github_base).is_none());
+        assert!(cached_build_of(
+            gh_versions.path(),
+            NIGHTLY_VER,
+            Some(COMMIT_264),
+            &github_base,
+            &keys
+        )
+        .unwrap()
+        .is_none());
     }
 }

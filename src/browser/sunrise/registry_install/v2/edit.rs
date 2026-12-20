@@ -333,21 +333,15 @@ fn v2_edit_with(
     cancelled.check().map_err(|_| InstallError::Cancelled)?;
     // Persist verified publisher pins before publishing so a pin-store failure aborts cleanly.
     commit_pending_pins(&pin_dir, &pending_pins).map_err(InstallError::Unproved)?;
-    let has_initial_fence = edit.has_initial_world_fence();
+    let initial_fence_held = edit.holds_world_locks_on_publish();
     let authorize = || {
-        if has_initial_fence {
-            if !suspect.is_empty()
-                && mutations::world_evidence(target.home(), &suspect)? != reviewed_worlds
-            {
-                return Err(tr(
-                    "The affected worlds changed after review. Nothing was changed; try again.",
-                )
-                .into());
-            }
-            Ok(None)
-        } else {
-            mutations::bind_worlds(target.home(), &suspect, &reviewed_worlds).map(Some)
-        }
+        mutations::authorize_worlds(
+            target.home(),
+            initial_fence_held,
+            &suspect,
+            &reviewed_worlds,
+        )
+        .map_err(String::from)
     };
     edit.publish_install(proof, cancelled, &retired_holds, authorize)?;
 
@@ -627,6 +621,179 @@ mod initial_world_fence_tests {
         );
         assert!(
             matches!(play_263.err(), Some(managed_play::StartError::Other(ref m)) if m == "reached-launch-after-mod-install")
+        );
+    }
+
+    #[test]
+    fn first_play_allows_modded_save_on_exact_stable_build_and_unplayed_mod_removal_succeeds() {
+        const CHILD: &str = "SUNRISE_TEST_STABLE_MODDED_SAVE_AND_SINGLE_LOCK";
+        const TEST: &str = "browser::sunrise::registry_install::v2::edit::initial_world_fence_tests::first_play_allows_modded_save_on_exact_stable_build_and_unplayed_mod_removal_succeeds";
+        if std::env::var_os(CHILD).is_none() {
+            let root = tempfile::tempdir().unwrap();
+            let output = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", TEST, "--nocapture"])
+                .env(CHILD, "1")
+                .env("SUNRISE_LAUNCHER_HOME", root.path().join("launcher"))
+                .env("SUNRISE_HOME", root.path().join("game"))
+                .env(
+                    "SUNRISE_LAUNCHER_LOCATION_FILE",
+                    root.path().join("location"),
+                )
+                .env("SUNRISE_NO_KEYCHAIN", "1")
+                .env("SUNRISE_LAUNCHER_DEVELOPER_OFFLINE", "1")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("test result: ok. 1 passed;"),
+                "{stdout}\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+        let stable_commit = "a".repeat(40);
+        let seed_build = |tag: &str, mc: &str, data_version: i32, commit: &str| {
+            let dir = backend::version_dir(tag);
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(
+                dir.join("research-lock.json"),
+                format!(
+                    r#"{{"minecraft":{{"version":"{mc}","client_sha1":"c","server_sha1":"s"}}}}"#
+                ),
+            )
+            .unwrap();
+            fs::write(
+                dir.join(sunrise_launcher_release_verify::RELEASE_FILE),
+                serde_json::json!({
+                    "contract": 1,
+                    "launcher_min": "1.0.0",
+                    "channel": "stable",
+                    "build": tag,
+                    "commit": commit,
+                    "version_id": mc
+                })
+                .to_string(),
+            )
+            .unwrap();
+            fs::write(dir.join(".installed"), []).unwrap();
+            fs::write(dir.join(backend::CLIENT), format!("client {tag}")).unwrap();
+            let resources = backend::resources(tag);
+            fs::create_dir_all(&resources).unwrap();
+            fs::write(
+                resources.join("sunrise-resources.json"),
+                format!(r#"{{"data_version":{data_version}}}"#),
+            )
+            .unwrap();
+        };
+        seed_build("26.3-0.1.0", "26.3", 4700, &stable_commit);
+        seed_build("26.4-0.1.0", "26.4", 4800, &"b".repeat(40));
+
+        let write_modded_save = |home: &Path, name: &str, commit: &str| {
+            let save = home.join("saves").join(name);
+            fs::create_dir_all(&save).unwrap();
+            let level = write_named(
+                &NamedTag {
+                    name: "".into(),
+                    tag: Tag::compound([
+                        (
+                            "Data",
+                            Tag::compound([
+                                ("LevelName", Tag::String(name.into())),
+                                ("DataVersion", Tag::Int(4700)),
+                            ]),
+                        ),
+                        (
+                            "sunrise",
+                            Tag::compound([
+                                ("LastSavedCommit", Tag::String(commit.into())),
+                                (
+                                    "ContentModList",
+                                    Tag::List(vec![Tag::compound([
+                                        ("ModId", Tag::String("lantern".into())),
+                                        ("ModVersion", Tag::String("1.0.0".into())),
+                                    ])]),
+                                ),
+                            ]),
+                        ),
+                    ]),
+                },
+                Limits::saved(),
+            )
+            .unwrap();
+            fs::write(save.join("level.dat"), &level).unwrap();
+        };
+
+        // Part 1: First Play on 26.3-0.1.0 succeeds for a modded save matching its Stable commit.
+        let play_profile = crate::instances::create("StableModded263", None).unwrap();
+        crate::instances::edit(&play_profile.id, |meta| {
+            meta.game_line = sunrise_launcher_domain::GameLine::parse("26.3");
+        })
+        .unwrap();
+        write_modded_save(&play_profile.home, "Modded263", &stable_commit);
+        let play_instance = crate::instances::find(&play_profile.id).unwrap();
+        let play_result = managed_play::Client {
+            instance: &play_instance,
+            accepted_account: Some("fixture"),
+            explicit_account: false,
+            piped: false,
+            registry: || None,
+        }
+        .start(
+            || FirstBuild::installed("26.3-0.1.0"),
+            |_| Err("reached-launch-modded-stable".into()),
+            |_| unreachable!(),
+            &native_mods::Cancellation::default(),
+            |_| {},
+        );
+        assert!(
+            matches!(play_result.err(), Some(managed_play::StartError::Other(ref m)) if m == "reached-launch-modded-stable")
+        );
+
+        // Part 2: Removing an existing mod on an unplayed profile with a real save holds one lock.
+        let edit_profile = crate::instances::create("UnplayedRemove263", None).unwrap();
+        crate::instances::edit(&edit_profile.id, |meta| {
+            meta.game_line = sunrise_launcher_domain::GameLine::parse("26.3");
+        })
+        .unwrap();
+        write_modded_save(&edit_profile.home, "ModdedRemove263", &stable_commit);
+        let mods_dir = edit_profile.home.join(mod_list::MODS_DIR);
+        fs::create_dir_all(&mods_dir).unwrap();
+        let manifest = format!(
+            "id='lantern'\nname='Lanterns'\nversion='1.0.0'\napi='{}'\nside='both'\ncapabilities=['registries']\n",
+            sunrise_launcher_smod::manifest::API
+        );
+        let bytes = Package::write_files(&manifest, &[]).unwrap();
+        fs::write(mods_dir.join("lantern-1.0.0.smod"), &bytes).unwrap();
+        mod_list::set_enabled(&edit_profile.home, "lantern", true).unwrap();
+        let edit_instance = crate::instances::find(&edit_profile.id).unwrap();
+        let target = Target::of(&edit_instance).unwrap();
+        let hooks = InstallHooks {
+            progress: &|_| {},
+            continue_after_failure: &|_| false,
+            cancellation: None,
+        };
+        let saw_world_impact = std::cell::Cell::new(false);
+        let removed = mutations::remove_mods(
+            &target,
+            target.identity(),
+            &["lantern".into()],
+            || FirstBuild::installed("26.3-0.1.0"),
+            hooks,
+            &|impact| {
+                saw_world_impact.set(impact.risks_worlds());
+                true
+            },
+        )
+        .unwrap();
+        assert!(saw_world_impact.get());
+        assert_eq!(removed.len(), 1);
+        assert!(!mods_dir.join("lantern-1.0.0.smod").exists());
+        assert_eq!(
+            managed_play::Active::read_pointer(&edit_instance.home)
+                .unwrap()
+                .expect("removal publishes active pointer")
+                .base(),
+            "26.3-0.1.0"
         );
     }
 }

@@ -619,31 +619,24 @@ fn durable_floor_and_latch(
     in_memory_highest: Option<u64>,
     reported_highest: u64,
 ) -> Result<(bool, u64), LoadError> {
-    let (v3_latched, v3_floor, v2_floor) = match ctx.endpoints {
-        Endpoints::V3 { .. } => {
-            let v3_state = read_state_locked(ctx.cache_dir_v3, publish)?;
-            let v2_state = read_state_locked(ctx.cache_dir_v2, publish)?;
-            (
-                v3_state.is_some(),
-                v3_state.map(|state| state.highest_serial),
-                v2_state.map(|state| state.highest_serial),
-            )
-        }
-        Endpoints::V2Only(_) => {
-            let v2_state = read_state_locked(ctx.cache_dir_v2, publish)?;
-            (false, None, v2_state.map(|state| state.highest_serial))
-        }
+    let (v3_latched, disk_floor) = match ctx.endpoints {
+        Endpoints::V3 { .. } => match read_state_locked(ctx.cache_dir_v3, publish)? {
+            Some(v3_state) => (true, Some(v3_state.highest_serial)),
+            None => (
+                false,
+                read_state_locked(ctx.cache_dir_v2, publish)?.map(|state| state.highest_serial),
+            ),
+        },
+        Endpoints::V2Only(_) => (
+            false,
+            read_state_locked(ctx.cache_dir_v2, publish)?.map(|state| state.highest_serial),
+        ),
     };
-    let floor = [
-        Some(reported_highest),
-        in_memory_highest,
-        v3_floor,
-        v2_floor,
-    ]
-    .into_iter()
-    .flatten()
-    .max()
-    .unwrap_or(reported_highest);
+    let floor = [Some(reported_highest), in_memory_highest, disk_floor]
+        .into_iter()
+        .flatten()
+        .max()
+        .unwrap_or(reported_highest);
     Ok((v3_latched, floor))
 }
 

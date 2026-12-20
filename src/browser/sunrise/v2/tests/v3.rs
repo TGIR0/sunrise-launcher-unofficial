@@ -896,13 +896,16 @@ fn rollback_recovery_enforces_durable_v3_latch_and_durable_serial_floor() {
         .accept_raw_bytes(&v3_101_bytes, &v3_101_sig, now_2026_12_21())
         .unwrap();
 
-    // With snapshot 101 on disk, rollback on 99 falls through to disk 101 instead of stale memory 100.
-    let from_disk = newest_known_in(&v3_slot, &ctx, |_| {
-        Ok((v3_99_bytes.clone(), v3_99_sig.clone()))
-    })
-    .unwrap();
-    assert_eq!(from_disk.index.schema, index_v2::SCHEMA_V3);
-    assert_eq!(from_disk.index.serial, 101);
+    // Post-latch recovery ignores corrupt or newer v2 state and uses only the v3 floor.
+    for v2_state in [r"{not json", r#"{"highest_serial":999}"#] {
+        fs::write(cache_v2.join(STATE_FILE), v2_state).unwrap();
+        let from_disk = newest_known_in(&v3_slot, &ctx, |_| {
+            Ok((v3_99_bytes.clone(), v3_99_sig.clone()))
+        })
+        .unwrap();
+        assert_eq!(from_disk.index.schema, index_v2::SCHEMA_V3);
+        assert_eq!(from_disk.index.serial, 101);
+    }
 
     // With state floor raised to 105 and no snapshot >= 105, remembered 101 must be rejected.
     fs::write(cache_v3.join(STATE_FILE), r#"{"highest_serial":105}"#).unwrap();
@@ -979,4 +982,11 @@ fn post_rename_state_flush_failure_preserves_new_v3_snapshot_for_recovery() {
         .load_cached(now_2026_12_21())
         .unwrap();
     assert_eq!(recovered_101.index.serial, 101);
+
+    // Next v3 commit sweeps orphan snapshot files left by the interrupted update.
+    reopened
+        .accept_raw_bytes(&v3_101_bytes, &v3_101_sig, now_2026_12_21())
+        .unwrap();
+    assert!(!snap_idx.exists() && !snap_sig.exists());
+    assert_eq!(fs::read_dir(&cache_v3).unwrap().count(), 3);
 }

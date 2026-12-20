@@ -716,7 +716,7 @@ impl Profile {
                     Ok(proof) => proof,
                     Err(error) => {
                         let Some((dated, dated_commit)) =
-                            dated_nightly_recovery(archive.source(), &bound.base)
+                            dated_nightly_recovery(archive, &bound.base)
                         else {
                             return Err(error.into());
                         };
@@ -735,7 +735,7 @@ impl Profile {
         let installer = recovered.as_ref().unwrap_or(archive);
         if let Err(error) = installer.install(&bound.base, proof, &progress) {
             if recovered.is_none() {
-                if let Some((dated, _)) = dated_nightly_recovery(archive.source(), &bound.base) {
+                if let Some((dated, _)) = dated_nightly_recovery(archive, &bound.base) {
                     dated.install(&bound.base, proof, &progress)?;
                     return Ok(());
                 }
@@ -746,10 +746,15 @@ impl Profile {
     }
 }
 
-fn dated_nightly_recovery(source: &str, tag: &str) -> Option<(GameDownload, Option<String>)> {
-    let release = backend::exact_dated_nightly(source, tag)?;
+fn dated_nightly_recovery(
+    archive: &GameDownload,
+    tag: &str,
+) -> Option<(GameDownload, Option<String>)> {
+    let release =
+        backend::exact_dated_nightly(archive.source(), tag, archive.file(), archive.requested())?;
+    let dated_source = release.nightly.as_deref()?;
     let commit = release.target_commitish.clone();
-    let download = GameDownload::select(&release).ok()?;
+    let download = archive.with_dated_source(dated_source, tag).ok()?;
     Some((download, commit))
 }
 

@@ -343,7 +343,7 @@ fn interrupted_update_preserves_last_good_cached_copy() {
         .unwrap()
         .map(|entry| entry.unwrap().path())
         .collect();
-    assert_eq!(entries.len(), 3, "orphan snapshots pruned: {entries:?}");
+    assert_eq!(entries.len(), 5, "v2 leaves orphan snapshots: {entries:?}");
 }
 
 #[test]

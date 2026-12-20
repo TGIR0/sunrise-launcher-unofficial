@@ -537,6 +537,10 @@ impl Store {
             let _ = fs::remove_file(self.cache_dir.join(old.index_name()));
             let _ = fs::remove_file(self.cache_dir.join(old.signature_name()));
         }
+        // Only registry-v3 writers share the cross-process publish lock; never sweep v2 orphans.
+        if self.schema != index_v2::SCHEMA_V3 {
+            return;
+        }
         let keep_index = active.index_name();
         let keep_sig = active.signature_name();
         let Ok(entries) = fs::read_dir(&self.cache_dir) else {
