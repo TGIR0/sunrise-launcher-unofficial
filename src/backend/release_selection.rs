@@ -442,7 +442,7 @@ enum TargetOrder {
 }
 
 fn read_installed_stable(versions_dir: &std::path::Path, tag: &str) -> Option<(String, GameLine)> {
-    if !super::is_game_tag(tag) {
+    if !super::is_game_tag(tag) || !versions_dir.join(tag).join(super::COMPLETE).is_file() {
         return None;
     }
     let bytes = std::fs::read(versions_dir.join(tag).join(RELEASE_FILE)).ok()?;
@@ -1119,32 +1119,38 @@ mod tests {
     #[test]
     fn stable_world_order_matches_authenticated_commit_and_same_line_versions() {
         let versions = tempfile::tempdir().unwrap();
-        let write_facts = |tag: &str, commit: &str, version_id: &str, channel: &str| {
-            let dir = versions.path().join(tag);
-            std::fs::create_dir_all(&dir).unwrap();
-            std::fs::write(
-                dir.join(RELEASE_FILE),
-                serde_json::json!({
-                    "contract": 1,
-                    "launcher_min": "1.0.0",
-                    "channel": channel,
-                    "build": tag,
-                    "commit": commit,
-                    "version_id": version_id
-                })
-                .to_string(),
-            )
-            .unwrap();
-        };
+        let write_facts =
+            |tag: &str, commit: &str, version_id: &str, channel: &str, complete: bool| {
+                let dir = versions.path().join(tag);
+                std::fs::create_dir_all(&dir).unwrap();
+                if complete {
+                    std::fs::write(dir.join(super::super::COMPLETE), []).unwrap();
+                }
+                std::fs::write(
+                    dir.join(RELEASE_FILE),
+                    serde_json::json!({
+                        "contract": 1,
+                        "launcher_min": "1.0.0",
+                        "channel": channel,
+                        "build": tag,
+                        "commit": commit,
+                        "version_id": version_id
+                    })
+                    .to_string(),
+                )
+                .unwrap();
+            };
         let c1 = "1".repeat(40);
         let c2 = "2".repeat(40);
         let c3 = "3".repeat(40);
+        let c5 = "5".repeat(40);
         let c264 = "4".repeat(40);
         let unknown = "9".repeat(40);
-        write_facts("26.3-0.1.0", &c1, "26.3", "stable");
-        write_facts("26.3-0.2.0", &c2, "26.3", "stable");
-        write_facts("26.3-0.3.0", &c3, "26.3", "stable");
-        write_facts("26.4-0.1.0", &c264, "26.4", "stable");
+        write_facts("26.3-0.1.0", &c1, "26.3", "stable", true);
+        write_facts("26.3-0.2.0", &c2, "26.3", "stable", true);
+        write_facts("26.3-0.3.0", &c3, "26.3", "stable", true);
+        write_facts("26.3-0.5.0", &c5, "26.3", "stable", false);
+        write_facts("26.4-0.1.0", &c264, "26.4", "stable", true);
 
         let mut order = WorldBuildOrder::for_stable_in(versions.path().to_owned(), "26.3-0.2.0");
         assert_eq!(order.compare_saved(&c2), Some(Ordering::Equal));
@@ -1154,12 +1160,18 @@ mod tests {
         );
         assert_eq!(order.compare_saved(&c1), Some(Ordering::Less));
         assert_eq!(order.compare_saved(&c3), Some(Ordering::Greater));
+        assert_eq!(order.compare_saved(&c5), None);
         assert_eq!(order.compare_saved(&c264), None);
         assert_eq!(order.compare_saved(&unknown), None);
 
         // Tampered or invalid Stable release facts fail closed to Unknown.
-        write_facts("26.3-0.4.0", &c3, "26.3", "nightly");
+        write_facts("26.3-0.4.0", &c3, "26.3", "nightly", true);
         let mut tampered = WorldBuildOrder::for_stable_in(versions.path().to_owned(), "26.3-0.4.0");
         assert_eq!(tampered.compare_saved(&c3), None);
+
+        // Incomplete target Stable directory also fails closed to Unknown.
+        let mut incomplete =
+            WorldBuildOrder::for_stable_in(versions.path().to_owned(), "26.3-0.5.0");
+        assert_eq!(incomplete.compare_saved(&c5), None);
     }
 }

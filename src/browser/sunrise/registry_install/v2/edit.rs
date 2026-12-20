@@ -749,51 +749,71 @@ mod initial_world_fence_tests {
             matches!(play_result.err(), Some(managed_play::StartError::Other(ref m)) if m == "reached-launch-modded-stable")
         );
 
-        // Part 2: Removing an existing mod on an unplayed profile with a real save holds one lock.
-        let edit_profile = crate::instances::create("UnplayedRemove263", None).unwrap();
-        crate::instances::edit(&edit_profile.id, |meta| {
-            meta.game_line = sunrise_launcher_domain::GameLine::parse("26.3");
-        })
-        .unwrap();
-        write_modded_save(&edit_profile.home, "ModdedRemove263", &stable_commit);
-        let mods_dir = edit_profile.home.join(mod_list::MODS_DIR);
-        fs::create_dir_all(&mods_dir).unwrap();
         let manifest = format!(
             "id='lantern'\nname='Lanterns'\nversion='1.0.0'\napi='{}'\nside='both'\ncapabilities=['registries']\n",
             sunrise_launcher_smod::manifest::API
         );
         let bytes = Package::write_files(&manifest, &[]).unwrap();
-        fs::write(mods_dir.join("lantern-1.0.0.smod"), &bytes).unwrap();
-        mod_list::set_enabled(&edit_profile.home, "lantern", true).unwrap();
-        let edit_instance = crate::instances::find(&edit_profile.id).unwrap();
-        let target = Target::of(&edit_instance).unwrap();
-        let hooks = InstallHooks {
-            progress: &|_| {},
-            continue_after_failure: &|_| false,
-            cancellation: None,
+        let seed_unplayed_modded = |name: &str, save_name: &str| {
+            let profile = crate::instances::create(name, None).unwrap();
+            crate::instances::edit(&profile.id, |meta| {
+                meta.game_line = sunrise_launcher_domain::GameLine::parse("26.3");
+            })
+            .unwrap();
+            write_modded_save(&profile.home, save_name, &stable_commit);
+            let mods_dir = profile.home.join(mod_list::MODS_DIR);
+            fs::create_dir_all(&mods_dir).unwrap();
+            fs::write(mods_dir.join("lantern-1.0.0.smod"), &bytes).unwrap();
+            mod_list::set_enabled(&profile.home, "lantern", true).unwrap();
+            crate::instances::find(&profile.id).unwrap()
         };
-        let saw_world_impact = std::cell::Cell::new(false);
-        let removed = mutations::remove_mods(
-            &target,
-            target.identity(),
-            &["lantern".into()],
-            || FirstBuild::installed("26.3-0.1.0"),
-            hooks,
-            &|impact| {
-                saw_world_impact.set(impact.risks_worlds());
-                true
-            },
-        )
-        .unwrap();
-        assert!(saw_world_impact.get());
-        assert_eq!(removed.len(), 1);
-        assert!(!mods_dir.join("lantern-1.0.0.smod").exists());
-        assert_eq!(
-            managed_play::Active::read_pointer(&edit_instance.home)
-                .unwrap()
-                .expect("removal publishes active pointer")
-                .base(),
-            "26.3-0.1.0"
-        );
+        let remove_lantern = |instance: &crate::instances::Instance| {
+            let target = Target::of(instance).unwrap();
+            let hooks = InstallHooks {
+                progress: &|_| {},
+                continue_after_failure: &|_| false,
+                cancellation: None,
+            };
+            let saw_world_impact = std::cell::Cell::new(false);
+            let removed = mutations::remove_mods(
+                &target,
+                target.identity(),
+                &["lantern".into()],
+                || FirstBuild::installed("26.3-0.1.0"),
+                hooks,
+                &|impact| {
+                    saw_world_impact.set(impact.risks_worlds());
+                    true
+                },
+            )
+            .unwrap();
+            assert!(saw_world_impact.get());
+            assert_eq!(removed.len(), 1);
+            assert!(!instance
+                .home
+                .join(mod_list::MODS_DIR)
+                .join("lantern-1.0.0.smod")
+                .exists());
+            assert_eq!(
+                managed_play::Active::read_pointer(&instance.home)
+                    .unwrap()
+                    .expect("removal publishes active pointer")
+                    .base(),
+                "26.3-0.1.0"
+            );
+        };
+
+        // Part 2: Removing an existing mod on an unplayed profile with a real save holds one lock.
+        let edit_instance = seed_unplayed_modded("UnplayedRemove263", "ModdedRemove263");
+        remove_lantern(&edit_instance);
+
+        // Part 3 (F88): With working sunrise-resources.json moved aside, removal uses sealed Resources.
+        let working_manifest = backend::resources("26.3-0.1.0").join("sunrise-resources.json");
+        let moved_manifest = backend::resources("26.3-0.1.0").join("sunrise-resources.json.bak");
+        fs::rename(&working_manifest, &moved_manifest).unwrap();
+        assert!(!working_manifest.exists());
+        let sealed_instance =
+            seed_unplayed_modded("UnplayedRemoveSealed263", "ModdedRemoveSealed263");
+        remove_lantern(&sealed_instance);
     }
 }

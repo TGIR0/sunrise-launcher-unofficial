@@ -15,6 +15,7 @@ pub(crate) struct Edit<'a> {
     home: PathBuf,
     before: [u8; 32],
     initial_fence: Option<crate::worlds::switch::Fence>,
+    first_resources: Option<Resources>,
 }
 
 enum Basis<'a> {
@@ -123,6 +124,7 @@ impl Profile {
             home,
             before,
             initial_fence: None,
+            first_resources: None,
         })
     }
 
@@ -154,6 +156,7 @@ impl Profile {
             home,
             before,
             initial_fence: None,
+            first_resources: None,
         })
     }
 
@@ -221,6 +224,7 @@ impl Profile {
             home,
             before,
             initial_fence: None,
+            first_resources: None,
         }))
     }
 }
@@ -312,15 +316,23 @@ impl Edit<'_> {
         &mut self,
         current_line: &sunrise_launcher_domain::GameLine,
     ) -> Result<(), super::super::StartError> {
-        if !matches!(self.basis, Basis::First(_)) || self.initial_fence.is_some() {
+        let Basis::First(first) = &self.basis else {
+            return Ok(());
+        };
+        if self.initial_fence.is_some() {
             return Ok(());
         }
-        let target_tag = self.base();
+        let resources = match &self.first_resources {
+            Some(captured) => captured,
+            None => self
+                .first_resources
+                .insert(Resources::capture(first.base(), &first.stage)?),
+        };
         let fence = super::super::client::hold_initial_build_world_fence(
             &self.home,
             current_line,
-            target_tag,
-            &backend::resources(target_tag),
+            first.base(),
+            &resources.path(first.base()),
         )?;
         self.initial_fence = Some(fence);
         Ok(())
@@ -489,9 +501,10 @@ impl Edit<'_> {
         at_cutoff: impl FnOnce() -> Result<(), String>,
         observe: impl FnMut(usize, profile_txn::Boundary) -> Result<(), String>,
     ) -> Result<Active, String> {
-        let resources = match &self.basis {
-            Basis::First(first) => Some(Resources::capture(first.base(), &first.stage)?),
-            Basis::Active(..) | Basis::Pending(_) | Basis::Switch { .. } => None,
+        let resources = match (&self.basis, self.first_resources) {
+            (Basis::First(_), Some(captured)) => Some(captured),
+            (Basis::First(first), None) => Some(Resources::capture(first.base(), &first.stage)?),
+            _ => None,
         };
         let initial_fence = match (&self.basis, self.initial_fence) {
             (Basis::First(_), Some(fence)) => Some(fence),
