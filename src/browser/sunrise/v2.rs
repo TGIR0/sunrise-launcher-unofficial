@@ -493,18 +493,62 @@ pub fn refreshed_index() -> Result<Catalog, LoadError> {
 
 /// The verified catalogue an install, update or provider switch plans against.
 pub fn change_index() -> Result<Catalog, LoadError> {
+    load_change_index(false)
+}
+
+/// Forces a fresh fetch and verification of the mutation catalogue against [`REGISTRY_KEYS`].
+pub fn refreshed_change_index() -> Result<Catalog, LoadError> {
+    load_change_index(true)
+}
+
+fn load_change_index(force_refresh: bool) -> Result<Catalog, LoadError> {
+    load_change_index_with_keys(REGISTRY_KEYS, force_refresh, now_unix_seconds())
+}
+
+fn load_change_index_with_keys(
+    keys: &[&str],
+    force_refresh: bool,
+    now_unix: i64,
+) -> Result<Catalog, LoadError> {
     let endpoints = current_endpoints();
     let cache_v3 = cache_dir_v3();
     let cache_v2 = cache_dir();
     let ctx = RefreshContext {
         cache_dir_v3: &cache_v3,
         cache_dir_v2: &cache_v2,
-        keys: REGISTRY_KEYS,
+        keys,
         endpoints: &endpoints,
-        force_refresh: false,
-        now_unix: now_unix_seconds(),
+        force_refresh,
+        now_unix,
     };
     change_index_in(&LOADED, &ctx, fetch::fetch_raw)
+}
+
+#[cfg(test)]
+pub(crate) fn test_refreshed_change_index_with_keys(
+    keys: &[&str],
+    now_unix: i64,
+) -> Result<Catalog, LoadError> {
+    load_change_index_with_keys(keys, true, now_unix)
+}
+
+#[cfg(test)]
+pub(crate) fn test_seed_v3_cache_with_keys(
+    keys: &[&str],
+    now_unix: i64,
+) -> Result<Catalog, LoadError> {
+    let endpoints = current_endpoints();
+    let cache_v3 = cache_dir_v3();
+    let cache_v2 = cache_dir();
+    let ctx = RefreshContext {
+        cache_dir_v3: &cache_v3,
+        cache_dir_v2: &cache_v2,
+        keys,
+        endpoints: &endpoints,
+        force_refresh: true,
+        now_unix,
+    };
+    newest_known_in(&LOADED, &ctx, fetch::fetch_raw)
 }
 
 fn change_index_in<F>(

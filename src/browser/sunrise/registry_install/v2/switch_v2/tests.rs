@@ -682,3 +682,166 @@ fn already_selected_choice_save_refreshes_stale_explicit_game_line() {
     assert_eq!(kept.game_line.as_str(), "26.4");
     assert_eq!(kept.version.as_deref(), Some("26.4-0.1.0"));
 }
+
+#[test]
+fn switch_profile_build_v2_refuses_v3_rollback_and_preserves_profile_and_mods() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+
+    const TEST: &str = "browser::sunrise::registry_install::v2::switch_v2::tests::switch_profile_build_v2_refuses_v3_rollback_and_preserves_profile_and_mods";
+    if !run_isolated_child("SUNRISE_TEST_SWITCH_V3_ROLLBACK", TEST) {
+        return;
+    }
+
+    let spawn_bundle_server = |bundle: Vec<u8>| {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let handle = std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                if stop_bg.load(Ordering::Acquire) {
+                    break;
+                }
+                let Ok(mut stream) = stream else {
+                    break;
+                };
+                let mut req = [0u8; 512];
+                let _ = stream.read(&mut req);
+                let header = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    bundle.len()
+                );
+                let _ = stream.write_all(header.as_bytes());
+                let _ = stream.write_all(&bundle);
+            }
+        });
+        (addr, stop, handle)
+    };
+
+    let fixtures =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("crates/smod/tests/index_v3");
+    let key = fs::read_to_string(fixtures.join("test.pub"))
+        .unwrap()
+        .trim()
+        .to_owned();
+    let bundle_of = |name: &str| {
+        let mut out = fs::read(fixtures.join(format!("{name}.minisig"))).unwrap();
+        out.extend_from_slice(&fs::read(fixtures.join(name)).unwrap());
+        out
+    };
+    let now = sunrise_launcher_smod::index_v2::parse_rfc3339_utc("2026-12-21T00:00:00Z").unwrap();
+
+    // Seed durable v3 floor at serial 101.
+    let (seed_addr, seed_stop, seed_handle) = spawn_bundle_server(bundle_of("v3-serial-101.json"));
+    unsafe {
+        std::env::set_var(
+            "SUNRISE_MOD_INDEX_V3",
+            format!("http://{seed_addr}/v3/index.signed"),
+        );
+        std::env::set_var(
+            "SUNRISE_MOD_INDEX_V2",
+            format!("http://{seed_addr}/v2/index.signed"),
+        );
+    }
+    let seeded = catalogue_v2::test_seed_v3_cache_with_keys(&[key.as_str()], now).unwrap();
+    assert_eq!(seeded.index.serial, 101);
+    seed_stop.store(true, Ordering::Release);
+    let _ = std::net::TcpStream::connect(seed_addr);
+    seed_handle.join().unwrap();
+
+    // Prepare 26.3 and 26.4 builds + a 26.3 profile with an installed mod archive.
+    setup_isolated_build("26.3-0.1.0", 4700);
+    setup_isolated_build("26.4-0.1.0", 4800);
+    let profile = crate::instances::create("RollbackProfile", None).unwrap();
+    let cancel = Cancellation::default();
+    let mut managed = Profile::open_selected(&profile).unwrap();
+    managed
+        .begin_first(
+            || crate::managed_play::FirstBuild::installed("26.3-0.1.0"),
+            |_| {},
+        )
+        .unwrap()
+        .commit("26.3-0.1.0", &cancel)
+        .unwrap();
+    drop(managed);
+
+    let mods_dir = profile.home.join("mods");
+    fs::create_dir_all(&mods_dir).unwrap();
+    let mod_path = mods_dir.join("keep-me.smod");
+    let mod_bytes = b"sentinel-installed-mod-bytes";
+    fs::write(&mod_path, mod_bytes).unwrap();
+
+    let active_before = crate::managed_play::Active::read_pointer(&profile.home)
+        .unwrap()
+        .expect("active build pointer");
+    assert_eq!(active_before.base(), "26.3-0.1.0");
+    let instance_before = crate::instances::find(&profile.id).unwrap();
+    assert_eq!(instance_before.game_line.as_str(), "26.3");
+    assert_eq!(instance_before.channel, Channel::Stable);
+    assert_eq!(instance_before.version, None);
+
+    // Point endpoints at a signed serial-100 rollback server.
+    let (rb_addr, rb_stop, rb_handle) = spawn_bundle_server(bundle_of("v3-serial-100.json"));
+    unsafe {
+        std::env::set_var(
+            "SUNRISE_MOD_INDEX_V3",
+            format!("http://{rb_addr}/v3/index.signed"),
+        );
+        std::env::set_var(
+            "SUNRISE_MOD_INDEX_V2",
+            format!("http://{rb_addr}/v2/index.signed"),
+        );
+    }
+
+    let target = Target::of(&instance_before).unwrap();
+    let Err(err) = switch_profile_build_v2_with(
+        &target,
+        target.identity(),
+        "26.4-0.1.0",
+        Some(BuildChoice::Follow(Channel::Stable)),
+        V2SwitchHooks {
+            switch: SwitchHooks {
+                cancellation: &cancel,
+                progress: &|_| {},
+                approve: &|_| Ok(SwitchDecision::TurnOff),
+                at_cutoff: &|| Ok(()),
+            },
+            confirm_publisher_change: None,
+            pin_dir: None,
+            recover_held: false,
+        },
+        || {
+            catalogue_v2::test_refreshed_change_index_with_keys(&[key.as_str()], now)
+                .map(|c| c.index)
+                .map_err(|e| e.to_string())
+        },
+        &fetch_release_bytes,
+        &attestation::verify_release,
+    ) else {
+        panic!("expected v3 rollback error");
+    };
+
+    rb_stop.store(true, Ordering::Release);
+    let _ = std::net::TcpStream::connect(rb_addr);
+    rb_handle.join().unwrap();
+
+    assert!(
+        err.contains("100") && err.contains("101"),
+        "expected v3 rollback error naming serials 100 and 101, got: {err}"
+    );
+
+    // Verify pointer, profile settings, and installed mod are untouched.
+    let active_after = crate::managed_play::Active::read_pointer(&profile.home)
+        .unwrap()
+        .expect("active build pointer still present");
+    assert_eq!(active_after.base(), active_before.base());
+    assert_eq!(active_after.build_choice(), active_before.build_choice());
+    let instance_after = crate::instances::find(&profile.id).unwrap();
+    assert_eq!(instance_after.game_line, instance_before.game_line);
+    assert_eq!(instance_after.channel, instance_before.channel);
+    assert_eq!(instance_after.version, instance_before.version);
+    assert_eq!(fs::read(&mod_path).unwrap(), mod_bytes);
+}

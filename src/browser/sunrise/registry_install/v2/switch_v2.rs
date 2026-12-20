@@ -197,7 +197,7 @@ pub fn switch_profile_build_v2(
         choice,
         hooks,
         || {
-            catalogue_v2::refreshed_index()
+            catalogue_v2::refreshed_change_index()
                 .map(|c| c.index)
                 .map_err(|e| e.to_string())
         },
