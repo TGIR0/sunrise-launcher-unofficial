@@ -124,7 +124,7 @@ fn v2_edit_with(
 
     let mut profile =
         Profile::open_for(target.home(), None, Some(identity)).map_err(String::from)?;
-    let edit = profile.begin_edit(choose, |f| {
+    let mut edit = profile.begin_edit(choose, |f| {
         (hooks.install.progress)(InstallProgress::Downloading(f))
     })?;
     // The game build is in: say the checks that follow, not its last percentage.
@@ -326,12 +326,29 @@ fn v2_edit_with(
         }
     };
 
+    edit.authorize_initial_worlds(target.game_line())
+        .map_err(|error| InstallError::Refused(error.into()))?;
+
     (hooks.install.progress)(InstallProgress::Publishing);
     cancelled.check().map_err(|_| InstallError::Cancelled)?;
-    // Persist verified publisher pins before publishing so a pin-store failure aborts the
-    // install cleanly instead of failing after the mods are already live.
+    // Persist verified publisher pins before publishing so a pin-store failure aborts cleanly.
     commit_pending_pins(&pin_dir, &pending_pins).map_err(InstallError::Unproved)?;
-    let authorize = || mutations::bind_worlds(target.home(), &suspect, &reviewed_worlds);
+    let has_initial_fence = edit.has_initial_world_fence();
+    let authorize = || {
+        if has_initial_fence {
+            if !suspect.is_empty()
+                && mutations::world_evidence(target.home(), &suspect)? != reviewed_worlds
+            {
+                return Err(tr(
+                    "The affected worlds changed after review. Nothing was changed; try again.",
+                )
+                .into());
+            }
+            Ok(None)
+        } else {
+            mutations::bind_worlds(target.home(), &suspect, &reviewed_worlds).map(Some)
+        }
+    };
     edit.publish_install(proof, cancelled, &retired_holds, authorize)?;
 
     let mut result = InstalledBatch::default();
@@ -345,4 +362,271 @@ fn v2_edit_with(
         }
     }
     Ok(result)
+}
+
+#[cfg(test)]
+mod initial_world_fence_tests {
+    use super::*;
+    use std::process::Command;
+    use sunrise_launcher_nbt::{write_named, Limits, NamedTag, Tag};
+    use sunrise_launcher_smod::{index_v2, Package};
+
+    fn fetch_local(url: &str, _max: u64) -> Result<Vec<u8>, String> {
+        if url.ends_with(".sigstore.json") {
+            return Ok(b"{}".to_vec());
+        }
+        fs::read(url.strip_prefix("file://").unwrap()).map_err(|e| e.to_string())
+    }
+
+    fn verify_local(
+        _bundle: &[u8],
+        _digest: [u8; 32],
+        expected: &attestation::ExpectedRelease<'_>,
+    ) -> Result<attestation::VerifiedRelease, attestation::Error> {
+        attestation::check_release_policy(
+            attestation::Attested {
+                repository_id: expected.repository_id,
+                owner_id: expected.repository_id,
+                repository_name: "fixture/mod".into(),
+                signer_workflow_ref: expected.workflow.into(),
+                source_ref: "refs/tags/v1.0.0".into(),
+                source_commit: "c".repeat(40),
+                predicate_type: "https://slsa.dev/provenance/v1".into(),
+            },
+            expected,
+        )
+    }
+
+    #[test]
+    fn first_mod_install_enforces_initial_world_fence_and_allows_same_line_play() {
+        const CHILD: &str = "SUNRISE_TEST_FIRST_MOD_WORLD_FENCE";
+        const TEST: &str = "browser::sunrise::registry_install::v2::edit::initial_world_fence_tests::first_mod_install_enforces_initial_world_fence_and_allows_same_line_play";
+        if std::env::var_os(CHILD).is_none() {
+            let root = tempfile::tempdir().unwrap();
+            let output = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", TEST, "--nocapture"])
+                .env(CHILD, "1")
+                .env("SUNRISE_LAUNCHER_HOME", root.path().join("launcher"))
+                .env("SUNRISE_HOME", root.path().join("game"))
+                .env(
+                    "SUNRISE_LAUNCHER_LOCATION_FILE",
+                    root.path().join("location"),
+                )
+                .env("SUNRISE_NO_KEYCHAIN", "1")
+                .env("SUNRISE_LAUNCHER_DEVELOPER_OFFLINE", "1")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("test result: ok. 1 passed;"),
+                "{stdout}\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+        let seed_build = |tag: &str, mc: &str, data_version: i32| {
+            let dir = backend::version_dir(tag);
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(
+                dir.join("research-lock.json"),
+                format!(
+                    r#"{{"minecraft":{{"version":"{mc}","client_sha1":"c","server_sha1":"s"}}}}"#
+                ),
+            )
+            .unwrap();
+            fs::write(dir.join(".installed"), []).unwrap();
+            fs::write(dir.join(backend::CLIENT), format!("client {tag}")).unwrap();
+            let resources = backend::resources(tag);
+            fs::create_dir_all(&resources).unwrap();
+            fs::write(
+                resources.join("sunrise-resources.json"),
+                format!(r#"{{"data_version":{data_version}}}"#),
+            )
+            .unwrap();
+        };
+        seed_build("26.3-0.1.0", "26.3", 4700);
+        seed_build("26.4-0.1.0", "26.4", 4800);
+
+        let profile = crate::instances::create("Unplayed263", None).unwrap();
+        crate::instances::edit(&profile.id, |meta| {
+            meta.game_line = sunrise_launcher_domain::GameLine::parse("26.3");
+        })
+        .unwrap();
+        let save = profile.home.join("saves/Vanilla263");
+        fs::create_dir_all(&save).unwrap();
+        let level = write_named(
+            &NamedTag {
+                name: "".into(),
+                tag: Tag::compound([(
+                    "Data",
+                    Tag::compound([
+                        ("LevelName", Tag::String("Vanilla263".into())),
+                        ("DataVersion", Tag::Int(4700)),
+                    ]),
+                )]),
+            },
+            Limits::saved(),
+        )
+        .unwrap();
+        fs::write(save.join("level.dat"), &level).unwrap();
+
+        let scratch = tempfile::tempdir().unwrap();
+        let manifest = format!(
+            "id='lantern'\nname='Lanterns'\nversion='1.0.0'\napi='{}'\nside='both'\ncapabilities=['registries']\n",
+            sunrise_launcher_smod::manifest::API
+        );
+        let bytes = Package::write_files(&manifest, &[]).unwrap();
+        let archive = scratch.path().join("lantern-1.0.0.smod");
+        fs::write(&archive, &bytes).unwrap();
+        let workflow = format!(
+            "{}@refs/tags/release-v1",
+            attestation::RELEASE_WORKFLOW_PATH
+        );
+        let make_index = |base: &str| {
+            Arc::new(index_v2::Index {
+                schema: index_v2::SCHEMA,
+                serial: 1,
+                generated: "2026-12-20T00:00:00Z".into(),
+                builds: vec![index_v2::Build {
+                    id: base.into(),
+                    commit: "a".repeat(40),
+                    game: None,
+                }],
+                categories: Vec::new(),
+                projects: vec![index_v2::Project {
+                    id: "lantern0".into(),
+                    slug: "lantern".into(),
+                    mod_id: "lantern".into(),
+                    kind: V2Kind::Mod,
+                    name: "Lanterns".into(),
+                    summary: "Test".into(),
+                    description: String::new(),
+                    authors: vec!["tester".into()],
+                    owners: vec!["tester".into()],
+                    license: "MIT".into(),
+                    homepage: None,
+                    issues: None,
+                    source: None,
+                    icon: format!("pages/lantern0/{}.png", "0".repeat(64)),
+                    screenshots: Vec::new(),
+                    categories: Vec::new(),
+                    repository: index_v2::Repository {
+                        id: 1001,
+                        name: "fixture/mod".into(),
+                        path: ".".into(),
+                    },
+                    workflow: attestation::RELEASE_WORKFLOW_PATH.into(),
+                    releases: vec![index_v2::Release {
+                        version: "1.0.0".into(),
+                        published: "2026-12-20".into(),
+                        sunrise: base.into(),
+                        workflow: workflow.clone(),
+                        repository: None,
+                        fits: vec![base.into()],
+                        does_not_fit: Vec::new(),
+                        jar_unavailable: Vec::new(),
+                        dependency_unavailable: Vec::new(),
+                        file: index_v2::File {
+                            url: format!("file://{}", archive.display()),
+                            size: bytes.len() as u64,
+                            sha256: sunrise_launcher_smod::index::sha256(&bytes),
+                            attestation: format!("file://{}.sigstore.json", archive.display()),
+                        },
+                        dependencies: Vec::new(),
+                    }],
+                }],
+                revoked: Vec::new(),
+                collections: Vec::new(),
+            })
+        };
+
+        let instance = crate::instances::find(&profile.id).unwrap();
+        let install_on = |base: &str| {
+            let target = Target::of(&instance).unwrap();
+            let request = V2EditRequest {
+                target: &target,
+                identity: target.identity(),
+                index: make_index(base),
+                options: V2InstallOptions::default(),
+                transfer: V2Transfer {
+                    fetch_bytes: &fetch_local,
+                    verify_release: &verify_local,
+                },
+            };
+            let hooks = V2Hooks {
+                install: InstallHooks {
+                    progress: &|_| {},
+                    continue_after_failure: &|_| false,
+                    cancellation: None,
+                },
+                choose_provider: None,
+                confirm_publisher_change: None,
+            };
+            install_registry_v2_with(
+                request,
+                vec!["lantern0".into()],
+                || FirstBuild::installed(base),
+                hooks,
+            )
+        };
+
+        // Cross-line first mod install targeting 26.4-0.1.0 is refused with no active-build.json.
+        let Err(InstallError::Refused(msg)) = install_on("26.4-0.1.0") else {
+            panic!("expected cross-line first mod install refusal");
+        };
+        assert!(
+            msg.contains("irreversibly upgrade") && msg.contains("Vanilla263"),
+            "{msg}"
+        );
+        assert!(managed_play::Active::read_pointer(&instance.home)
+            .unwrap()
+            .is_none());
+
+        // Subsequent first Play on 26.4-0.1.0 is still blocked (no bypass via first mod install).
+        let play_264 = managed_play::Client {
+            instance: &instance,
+            accepted_account: Some("fixture"),
+            explicit_account: false,
+            piped: false,
+            registry: || None,
+        }
+        .start(
+            || FirstBuild::installed("26.4-0.1.0"),
+            |_| unreachable!("cross-line Play must remain blocked"),
+            |_| unreachable!(),
+            &native_mods::Cancellation::default(),
+            |_| {},
+        );
+        assert!(
+            matches!(play_264, Err(managed_play::StartError::Other(ref m)) if m.contains("irreversibly upgrade"))
+        );
+
+        // Same-line first mod install targeting 26.3-0.1.0 succeeds and subsequent Play launches.
+        let installed = install_on("26.3-0.1.0").unwrap();
+        assert_eq!(installed.added.len(), 1);
+        assert_eq!(
+            managed_play::Active::read_pointer(&instance.home)
+                .unwrap()
+                .expect("same-line first mod install commits active pointer")
+                .base(),
+            "26.3-0.1.0"
+        );
+        let play_263 = managed_play::Client {
+            instance: &instance,
+            accepted_account: Some("fixture"),
+            explicit_account: false,
+            piped: false,
+            registry: || None,
+        }
+        .start(
+            || FirstBuild::installed("26.3-0.1.0"),
+            |_| Err("reached-launch-after-mod-install".into()),
+            |_| unreachable!(),
+            &native_mods::Cancellation::default(),
+            |_| {},
+        );
+        assert!(
+            matches!(play_263.err(), Some(managed_play::StartError::Other(ref m)) if m == "reached-launch-after-mod-install")
+        );
+    }
 }

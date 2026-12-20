@@ -522,16 +522,41 @@ impl Store {
             active: Some(next.clone()),
         })
         .map_err(|e| LoadError::CorruptState(e.to_string()))?;
-        if let Err(err) = write_file(PublishStep::State, &state_path, &state_json) {
-            let _ = fs::remove_file(&index_path);
-            let _ = fs::remove_file(&sig_path);
-            return Err(err);
-        }
-        if let Some(old) = previous_active.filter(|old| **old != next) {
+        // Keep both old and new snapshots on state.json error because rename may have succeeded.
+        write_file(PublishStep::State, &state_path, &state_json)?;
+        self.prune_inactive_snapshots(&next, previous_active);
+        Ok(())
+    }
+
+    fn prune_inactive_snapshots(
+        &self,
+        active: &ActiveCache,
+        previous_active: Option<&ActiveCache>,
+    ) {
+        if let Some(old) = previous_active.filter(|old| **old != *active) {
             let _ = fs::remove_file(self.cache_dir.join(old.index_name()));
             let _ = fs::remove_file(self.cache_dir.join(old.signature_name()));
         }
-        Ok(())
+        let keep_index = active.index_name();
+        let keep_sig = active.signature_name();
+        let Ok(entries) = fs::read_dir(&self.cache_dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let file_name = entry.file_name();
+            let Some(name) = file_name.to_str() else {
+                continue;
+            };
+            if name == keep_index || name == keep_sig {
+                continue;
+            }
+            let stem = name
+                .strip_suffix(".json.minisig")
+                .or_else(|| name.strip_suffix(".json"));
+            if stem.is_some_and(valid_snapshot_id) {
+                let _ = fs::remove_file(entry.path());
+            }
+        }
     }
 }
 

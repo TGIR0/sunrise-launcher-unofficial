@@ -394,7 +394,7 @@ impl Client<'_> {
                 .prepare_with(&|line| emit_prepare_line(&progress, line), &|line| {
                     progress(Progress::Line(line))
                 })?;
-            let fence = hold_first_play_world_fence(
+            let fence = hold_initial_build_world_fence(
                 &home,
                 &self.instance.game_line,
                 first.base(),
@@ -566,8 +566,8 @@ fn turn_off_mods(
 #[cfg(test)]
 mod tests;
 
-/// Review saved worlds before a first managed Play can commit a pointer or spawn the game.
-fn hold_first_play_world_fence(
+/// Shared initial-build world fence for first Play and first mod install.
+pub(super) fn hold_initial_build_world_fence(
     home: &Path,
     current_line: &sunrise_launcher_domain::GameLine,
     target_tag: &str,
@@ -579,17 +579,18 @@ fn hold_first_play_world_fence(
             .get_or_insert_with(|| backend::WorldBuildOrder::for_target(target_tag))
             .compare_saved(commit)
     };
-    let (fence, question) = crate::worlds::switch::Fence::hold(
+    let (fence, question) = crate::worlds::switch::Fence::hold_initial(
         home,
         crate::worlds::SuspectMods::new(),
         |_| "",
         Some(crate::worlds::switch::TargetAge {
             data_version: backend::prepared_world_version(resources),
             current_line: Some(current_line.clone()),
-            target_line: sunrise_launcher_domain::GameLine::of_tag(target_tag),
+            target_line: super::first::installed_base_game_line(target_tag),
             compare_saved: &mut compare,
         }),
-    )?;
+    )
+    .map_err(String::from)?;
     if question.needed() {
         return Err(StartError::Other(question.lines().join("\n")));
     }
@@ -620,8 +621,9 @@ pub fn headless_first(instance: &instances::Instance) -> Result<FirstBuild, Stri
         Ok(tag) => {
             let build = FirstBuild::installed(&tag)?;
             if instance.version.is_some()
-                || sunrise_launcher_domain::GameLine::of_tag(build.base_tag())
-                    .is_none_or(|line| line == instance.game_line)
+                || build
+                    .base_game_line()
+                    .is_some_and(|line| line == instance.game_line)
             {
                 return Ok(build);
             }
@@ -892,14 +894,14 @@ mod cli_log_tests {
         let level_path = save.join("level.dat");
         std::fs::write(&level_path, &level_bytes).unwrap();
         let imported = instances::find(&imported.id).unwrap();
-        let blocked = Client {
-            instance: &imported,
+        let make_client = |instance| Client {
+            instance,
             accepted_account: Some("fixture"),
             explicit_account: false,
             piped: false,
             registry: || None,
-        }
-        .start(
+        };
+        let blocked = make_client(&imported).start(
             || FirstBuild::installed(tag),
             |_| unreachable!("world fence must block before launch"),
             |_| unreachable!(),
@@ -920,15 +922,38 @@ mod cli_log_tests {
         assert!(!crate::profile_txn::recovery_pending(&imported.home).unwrap());
         assert_eq!(std::fs::read(&level_path).unwrap(), level_bytes);
 
+        let tag_263 = "26.3-0.1.0";
+        let base_263 = backend::version_dir(tag_263);
+        std::fs::create_dir_all(&base_263).unwrap();
+        std::fs::write(base_263.join(".installed"), []).unwrap();
+        std::fs::write(base_263.join(backend::CLIENT), b"fixture 26.3 client").unwrap();
+        let res_263 = backend::resources(tag_263);
+        std::fs::create_dir_all(&res_263).unwrap();
+        std::fs::write(
+            res_263.join("sunrise-resources.json"),
+            r#"{"data_version":4700}"#,
+        )
+        .unwrap();
+        let same_line = make_client(&imported).start(
+            || FirstBuild::installed(tag_263),
+            |_| Err("reached-launch-same-line".into()),
+            |_| unreachable!(),
+            &native_mods::Cancellation::default(),
+            |_| {},
+        );
+        assert!(
+            matches!(same_line.err(), Some(StartError::Other(ref m)) if m == "reached-launch-same-line")
+        );
+        assert_eq!(
+            Active::read_pointer(&imported.home)
+                .unwrap()
+                .unwrap()
+                .base(),
+            tag_263
+        );
+
         let empty = instances::create("Empty", None).unwrap();
-        let reached = Client {
-            instance: &empty,
-            accepted_account: Some("fixture"),
-            explicit_account: false,
-            piped: false,
-            registry: || None,
-        }
-        .start(
+        let reached = make_client(&empty).start(
             || FirstBuild::installed(tag),
             |_| Err("reached-launch-after-commit".into()),
             |_| unreachable!(),

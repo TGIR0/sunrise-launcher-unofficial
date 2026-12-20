@@ -329,7 +329,8 @@ fn interrupted_update_preserves_last_good_cached_copy() {
             .unwrap()
             .map(|entry| entry.unwrap().path())
             .collect();
-        assert_eq!(entries.len(), 3, "{fail_at:?}: {entries:?}");
+        let expected_entries = if fail_at == PublishStep::State { 5 } else { 3 };
+        assert_eq!(entries.len(), expected_entries, "{fail_at:?}: {entries:?}");
     }
 
     let updated = store
@@ -338,6 +339,11 @@ fn interrupted_update_preserves_last_good_cached_copy() {
     assert_eq!(updated.index.serial, 42);
     assert!(!good_index.exists());
     assert!(!good_sig.exists());
+    let entries: Vec<_> = fs::read_dir(&cache)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    assert_eq!(entries.len(), 3, "orphan snapshots pruned: {entries:?}");
 }
 
 #[test]

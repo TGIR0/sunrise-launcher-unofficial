@@ -14,6 +14,7 @@ pub(crate) struct Edit<'a> {
     basis: Basis<'a>,
     home: PathBuf,
     before: [u8; 32],
+    initial_fence: Option<crate::worlds::switch::Fence>,
 }
 
 enum Basis<'a> {
@@ -121,6 +122,7 @@ impl Profile {
             basis,
             home,
             before,
+            initial_fence: None,
         })
     }
 
@@ -151,6 +153,7 @@ impl Profile {
             basis,
             home,
             before,
+            initial_fence: None,
         })
     }
 
@@ -217,6 +220,7 @@ impl Profile {
             },
             home,
             before,
+            initial_fence: None,
         }))
     }
 }
@@ -301,6 +305,29 @@ impl Edit<'_> {
             first.prepare(log)?;
         }
         Ok(())
+    }
+
+    /// Authorizes saved worlds with the shared initial-build fence before publishing `Active`.
+    pub(crate) fn authorize_initial_worlds(
+        &mut self,
+        current_line: &sunrise_launcher_domain::GameLine,
+    ) -> Result<(), super::super::StartError> {
+        if !matches!(self.basis, Basis::First(_)) || self.initial_fence.is_some() {
+            return Ok(());
+        }
+        let target_tag = self.base();
+        let fence = super::super::client::hold_initial_build_world_fence(
+            &self.home,
+            current_line,
+            target_tag,
+            &backend::resources(target_tag),
+        )?;
+        self.initial_fence = Some(fence);
+        Ok(())
+    }
+
+    pub(crate) fn has_initial_world_fence(&self) -> bool {
+        self.initial_fence.is_some()
     }
 
     pub(crate) fn publish_pending<G>(
@@ -466,6 +493,26 @@ impl Edit<'_> {
             Basis::First(first) => Some(Resources::capture(first.base(), &first.stage)?),
             Basis::Active(..) | Basis::Pending(_) | Basis::Switch { .. } => None,
         };
+        let initial_fence = match (&self.basis, self.initial_fence) {
+            (Basis::First(_), Some(fence)) => Some(fence),
+            (Basis::First(first), None) => {
+                let current_line = profile_game_line(&self.home);
+                let resources_path = resources
+                    .as_ref()
+                    .expect("first resources captured")
+                    .path(first.base());
+                Some(
+                    super::super::client::hold_initial_build_world_fence(
+                        &self.home,
+                        &current_line,
+                        first.base(),
+                        &resources_path,
+                    )
+                    .map_err(String::from)?,
+                )
+            }
+            (_, fence) => fence,
+        };
         // An edit on the live build keeps its resources snapshot, which `begin_edit` hashed
         // under this profile's reservation, and Play hashes it again at the handoff. Hashing
         // it twice more here cost a Windows player over a minute per mod change (#701).
@@ -571,6 +618,9 @@ impl Edit<'_> {
         let mut authorization = None;
         let result = stage.seal(pointer, &files)?.publish_observed(
             || {
+                if let Some(fence) = &initial_fence {
+                    fence.revalidate(&self.home)?;
+                }
                 authorization = Some(authorize()?);
                 if keeps_resources {
                     active.verify_binaries()?;
@@ -586,10 +636,19 @@ impl Edit<'_> {
             observe,
         );
         drop(authorization);
+        drop(initial_fence);
         result?;
 
         Ok(active)
     }
+}
+
+fn profile_game_line(home: &Path) -> sunrise_launcher_domain::GameLine {
+    crate::instances::list()
+        .into_iter()
+        .find(|instance| instance.home == home)
+        .map(|instance| instance.game_line)
+        .unwrap_or_else(sunrise_launcher_domain::GameLine::legacy)
 }
 
 /// Changes only to journal-approved leaves can be published. A directory and its opaque local

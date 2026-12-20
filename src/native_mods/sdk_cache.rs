@@ -373,6 +373,10 @@ impl Base {
             Self::Url(_) => None,
         }
     }
+
+    fn is_live_github(&self) -> bool {
+        matches!(self, Self::Url(url) if url == DEFAULT_BASE.trim_end_matches('/'))
+    }
 }
 
 /// The SDK release's tag for `commit`: what its checksums are signed for.
@@ -1125,7 +1129,25 @@ pub(super) fn build_of(version: &str, base: &Base, keys: &[PublicKey]) -> Result
 pub(super) fn kept_build_of(version: &str) -> Option<String> {
     let text = plain_version(version)
         .then(|| fs::read_to_string(root().join("versions").join(version)).ok())??;
-    super::is_revision(text.trim()).then(|| text.trim().to_owned())
+    let commit = text.trim();
+    if !super::is_revision(commit) {
+        return None;
+    }
+    if let (Some(expected), Some(sdk)) = (
+        sunrise_launcher_release_verify::tag_game_line(version),
+        kept(commit),
+    ) {
+        if sunrise_launcher_release_verify::check_game_version(
+            version,
+            expected,
+            &sdk.index.build.game,
+        )
+        .is_err()
+        {
+            return None;
+        }
+    }
+    Some(commit.to_owned())
 }
 
 /// Every game version [`build_of`] kept a build id for, with that id.
@@ -1157,6 +1179,62 @@ fn build_of_in(
     base: &Base,
     keys: &[PublicKey],
 ) -> Result<String, Refusal> {
+    build_of_in_with_commit(kept, version, None, base, keys)
+}
+
+fn cached_build_of(
+    kept: &Path,
+    version: &str,
+    expected_commit: Option<&str>,
+    base: &Base,
+    keys: &[PublicKey],
+) -> Result<Option<String>, Refusal> {
+    let file = kept.join(version);
+    let text = match fs::read_to_string(&file) {
+        Ok(text) => text,
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::InvalidData
+            ) =>
+        {
+            return Ok(None);
+        }
+        Err(error) => return Err(Refusal::Cache(format!("{}: {error}", file.display()))),
+    };
+    let commit = text.trim();
+    if !super::is_revision(commit) {
+        return Ok(None);
+    }
+    if let Some(expected) = expected_commit {
+        if commit != expected {
+            return Err(Refusal::Refused {
+                build: version.to_owned(),
+                why: format!("cached commit {commit} does not match expected commit {expected}"),
+            });
+        }
+    }
+    if let (Some(expected_line), Some(sdk_root)) = (
+        sunrise_launcher_release_verify::tag_game_line(version),
+        kept.parent(),
+    ) {
+        match index_in_for_line(sdk_root, base, commit, Some(expected_line), keys) {
+            Ok(_) => {}
+            Err(Refusal::NoSdk { .. } | Refusal::Offline { .. })
+                if !sdk_root.join(commit).join(INDEX).exists() => {}
+            Err(refusal) => return Err(refusal),
+        }
+    }
+    Ok(Some(commit.to_owned()))
+}
+
+fn build_of_in_with_commit(
+    kept: &Path,
+    version: &str,
+    expected_commit: Option<&str>,
+    base: &Base,
+    keys: &[PublicKey],
+) -> Result<String, Refusal> {
     let refused = |why: String| Refusal::Refused {
         build: version.to_owned(),
         why,
@@ -1167,20 +1245,9 @@ fn build_of_in(
             &[("version", version)],
         )));
     }
-    let file = kept.join(version);
-    match fs::read_to_string(&file) {
-        Ok(text) if super::is_revision(text.trim()) => return Ok(text.trim().to_owned()),
-        Err(error)
-            if !matches!(
-                error.kind(),
-                std::io::ErrorKind::NotFound | std::io::ErrorKind::InvalidData
-            ) =>
-        {
-            return Err(Refusal::Cache(format!("{}: {error}", file.display())));
-        }
-        _ => {}
+    if let Some(commit) = cached_build_of(kept, version, expected_commit, base, keys)? {
+        return Ok(commit);
     }
-    // Only the full build version, never the release title, identifies a Nightly or Dev index.
     let channel = sunrise_launcher_release_verify::Channel::of(version)
         .filter(|channel| sunrise_launcher_release_verify::is_build(*channel, version));
     let tags: Vec<String> = match channel.and_then(|c| {
@@ -1203,12 +1270,11 @@ fn build_of_in(
         build: version.to_owned(),
     };
     for tag in &tags {
-        match signed_game_index(base, tag, version, channel, keys) {
+        match signed_game_index_with_commit(base, tag, version, channel, expected_commit, keys) {
             Ok(verified) => {
                 found = Some(verified);
                 break;
             }
-            // Neither being offline nor local I/O failure can be resolved by another tag.
             Err(refusal @ (Refusal::Offline { .. } | Refusal::Cache(_))) => return Err(refusal),
             Err(refusal) => last = refusal,
         }
@@ -1216,8 +1282,8 @@ fn build_of_in(
     let Some((bytes, facts)) = found else {
         return Err(last);
     };
-    let commit = game_commit_verified(version, channel, &bytes, facts.as_ref())?;
-    write_whole(&file, commit.as_bytes())?;
+    let commit = game_commit_verified(version, channel, &bytes, facts.as_ref(), expected_commit)?;
+    write_whole(&kept.join(version), commit.as_bytes())?;
     Ok(commit)
 }
 
@@ -1226,13 +1292,21 @@ fn game_commit_verified(
     channel: Option<sunrise_launcher_release_verify::Channel>,
     bytes: &[u8],
     facts: Option<&crate::backend::VerifiedReleaseFacts>,
+    expected_commit: Option<&str>,
 ) -> Result<String, Refusal> {
     let commit = game_commit(version, channel, bytes)?;
+    let refused = |why| Refusal::Refused {
+        build: version.to_owned(),
+        why,
+    };
+    if let Some(expected) = expected_commit {
+        if commit != expected {
+            return Err(refused(format!(
+                "{INDEX} commit {commit} does not match expected commit {expected}"
+            )));
+        }
+    }
     if let Some(facts) = facts {
-        let refused = |why| Refusal::Refused {
-            build: version.to_owned(),
-            why,
-        };
         let build = Index::build_of(bytes).map_err(|e| refused(e.to_string()))?;
         sunrise_launcher_release_verify::check_game_version(
             version,
@@ -1293,11 +1367,12 @@ fn game_commit(
 
 /// The game release `tag`'s copy of its SDK index, checked against the release's signed sums
 /// and authenticated `sunrise-release.json` when required by S3 or listed in `SHA256SUMS`.
-fn signed_game_index(
+fn signed_game_index_with_commit(
     base: &Base,
     tag: &str,
     version: &str,
     channel: Option<sunrise_launcher_release_verify::Channel>,
+    expected_commit: Option<&str>,
     keys: &[PublicKey],
 ) -> Result<(Vec<u8>, Option<crate::backend::VerifiedReleaseFacts>), Refusal> {
     let read = |name: &str| base.release_file(tag, version, name);
@@ -1322,9 +1397,6 @@ fn signed_game_index(
                 keys,
             )
         };
-        // A dated tag republished with another build of the same day holds that build's index,
-        // validly signed for it: the build asked for is gone, which is no safety failure. The
-        // index names that build only as a guess to check; the signature decides.
         digest(version).map_err(|why| {
             if superseded_same_day(channel, version, &bytes, |v| digest(v).ok()) {
                 Refusal::Superseded {
@@ -1348,11 +1420,9 @@ fn signed_game_index(
     sunrise_launcher_release_verify::check(INDEX, &signed, &sha256(&bytes)).map_err(unsigned)?;
     let facts = verify_game_release_facts(
         base,
-        tag,
-        version,
-        channel,
-        sums.as_deref(),
-        signature.as_deref(),
+        (tag, version, channel),
+        (sums.as_deref(), signature.as_deref()),
+        expected_commit,
         keys,
     )?;
     Ok((bytes, facts))
@@ -1385,13 +1455,33 @@ fn superseded_same_day(
     })
 }
 
-fn verify_game_release_facts(
+fn resolve_expected_commit(
     base: &Base,
     tag: &str,
     version: &str,
-    channel: Option<sunrise_launcher_release_verify::Channel>,
-    sums: Option<&[u8]>,
-    signature: Option<&str>,
+    required: bool,
+    expected_commit: Option<&str>,
+) -> Result<Option<String>, Refusal> {
+    let missing = || Refusal::Refused {
+        build: version.to_owned(),
+        why: format!("{version} is missing its full release commit, so it can't be verified."),
+    };
+    match expected_commit {
+        Some(commit) if required && !super::is_revision(commit) => Err(missing()),
+        Some(commit) => Ok(Some(commit.to_owned())),
+        None if required && base.is_live_github() => crate::backend::exact_commit_for(tag, version)
+            .filter(|commit| super::is_revision(commit))
+            .map(Some)
+            .ok_or_else(missing),
+        None => Ok(None),
+    }
+}
+
+fn verify_game_release_facts(
+    base: &Base,
+    (tag, version, channel): (&str, &str, Option<sunrise_launcher_release_verify::Channel>),
+    (sums, signature): (Option<&[u8]>, Option<&str>),
+    expected_commit: Option<&str>,
     keys: &[PublicKey],
 ) -> Result<Option<crate::backend::VerifiedReleaseFacts>, Refusal> {
     use sunrise_launcher_release_verify as verify;
@@ -1403,6 +1493,8 @@ fn verify_game_release_facts(
         build: version.to_owned(),
         why,
     };
+    let required = verify::requires_release_file(tag, version);
+    let resolved_commit = resolve_expected_commit(base, tag, version, required, expected_commit)?;
     let facts_digest = match channel {
         Some(channel) => verify::build_digest(
             channel,
@@ -1414,7 +1506,7 @@ fn verify_game_release_facts(
         ),
         None => verify::signed_digest(tag, verify::RELEASE_FILE, sums, signature, keys),
     };
-    let expected_sha = if verify::requires_release_file(tag, version) {
+    let expected_sha = if required {
         Some(facts_digest.map_err(unsigned)?)
     } else {
         facts_digest.ok()
@@ -1431,8 +1523,13 @@ fn verify_game_release_facts(
             ))
         })?;
     verify::check(verify::RELEASE_FILE, &expected_sha, &sha256(&facts_bytes)).map_err(unsigned)?;
-    let verified = crate::backend::verify_release_facts(tag, version, &facts_bytes, None)
-        .map_err(|e| refused(e.to_string()))?;
+    let verified = crate::backend::verify_release_facts(
+        tag,
+        version,
+        &facts_bytes,
+        resolved_commit.as_deref(),
+    )
+    .map_err(|e| refused(e.to_string()))?;
     Ok(Some(verified))
 }
 

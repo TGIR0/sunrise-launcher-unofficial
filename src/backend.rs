@@ -302,7 +302,8 @@ pub use version_storage::remove_version;
 mod release_selection;
 pub use release_selection::build_revision;
 pub(crate) use release_selection::{
-    exact_commit_for, verify_release_facts, VerifiedReleaseFacts, WorldBuildOrder,
+    exact_commit_for, exact_dated_nightly, verify_release_facts, VerifiedReleaseFacts,
+    WorldBuildOrder,
 };
 
 /// One release's notes: the tag given, or the newest.
@@ -487,17 +488,11 @@ fn install_explicit_tag_from(
 }
 
 fn latest_line_for(
-    instance: &crate::instances::Instance,
-    selected: Option<&str>,
+    instance: Option<&crate::instances::Instance>,
 ) -> sunrise_launcher_domain::GameLine {
-    if instance.game_line != sunrise_launcher_domain::GameLine::legacy()
-        || instance.version.is_some()
-    {
-        return instance.game_line.clone();
-    }
-    selected
-        .and_then(sunrise_launcher_domain::GameLine::of_tag)
-        .unwrap_or_else(|| instance.game_line.clone())
+    instance
+        .map(|instance| instance.game_line.clone())
+        .unwrap_or_else(sunrise_launcher_domain::GameLine::legacy)
 }
 
 fn install_offered_tag(
@@ -507,9 +502,12 @@ fn install_offered_tag(
     install: impl FnOnce(&Release) -> Result<InstallOutcome, String>,
 ) -> Result<String, String> {
     let release = if tag == "latest" {
-        let instance = crate::instances::selected();
-        let line = latest_line_for(&instance, Settings::load().selected.as_deref());
-        latest_for_line(&line, instance.channel, releases).ok_or_else(|| {
+        let instance = crate::instances::selection().ok();
+        let line = latest_line_for(instance.as_ref());
+        let channel = instance
+            .as_ref()
+            .map_or(crate::instances::Channel::Stable, |i| i.channel);
+        latest_for_line(&line, channel, releases).ok_or_else(|| {
             crate::i18n::tr("No release has a build for this platform yet.").to_string()
         })?
     } else {
@@ -577,3 +575,64 @@ mod tests;
 
 mod messages;
 pub use messages::Msg;
+
+#[cfg(test)]
+mod latest_line_tests {
+    use super::*;
+
+    #[test]
+    fn install_latest_uses_selected_profile_line_not_global_selected_build() {
+        const CHILD: &str = "SUNRISE_TEST_INSTALL_LATEST_LINE";
+        const TEST: &str = "backend::latest_line_tests::install_latest_uses_selected_profile_line_not_global_selected_build";
+        if std::env::var_os(CHILD).is_none() {
+            let root = tempfile::tempdir().unwrap();
+            let output = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", TEST, "--nocapture"])
+                .env(CHILD, "1")
+                .env("SUNRISE_LAUNCHER_HOME", root.path().join("launcher"))
+                .env("SUNRISE_HOME", root.path().join("game"))
+                .env("SUNRISE_NO_KEYCHAIN", "1")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+        let l263 = sunrise_launcher_domain::GameLine::legacy();
+        assert_eq!(latest_line_for(None), l263);
+        let profile = crate::instances::selected();
+        assert_eq!(profile.game_line, l263);
+        assert_eq!(latest_line_for(Some(&profile)), l263);
+        crate::instances::edit(&profile.id, |meta| {
+            meta.channel = Some(crate::instances::Channel::Stable);
+        })
+        .unwrap();
+
+        let mut settings = Settings::load();
+        settings.selected = Some("26.4-0.1.0".into());
+        settings.save().unwrap();
+
+        let make = |tag: &str| Release {
+            tag: tag.into(),
+            name: String::new(),
+            body: String::new(),
+            date: String::new(),
+            time: String::new(),
+            published_at: String::new(),
+            asset: Some((format!("https://example.invalid/{tag}"), 10)),
+            prerelease: false,
+            nightly: None,
+            target_commitish: None,
+        };
+        let offered = [make("26.4-0.1.0"), make("26.3-0.1.0")];
+        let picked = install_offered_tag(&offered, "latest", false, |_release| {
+            Ok(InstallOutcome::Installed(None))
+        })
+        .unwrap();
+        assert_eq!(picked, "26.3-0.1.0");
+    }
+}

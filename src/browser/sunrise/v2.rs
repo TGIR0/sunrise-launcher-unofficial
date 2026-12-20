@@ -89,6 +89,14 @@ impl Endpoints {
             Self::V2Only(_) => index_v2::SCHEMA,
         }
     }
+
+    fn source_for_schema(&self, schema: u32) -> Option<&str> {
+        match (self, schema) {
+            (Self::V3 { primary, .. }, index_v2::SCHEMA_V3) => Some(primary.as_str()),
+            (Self::V3 { fallback_v2, .. }, _) => fallback_v2.as_deref(),
+            (Self::V2Only(url), _) => Some(url.as_str()),
+        }
+    }
 }
 
 pub(crate) fn resolve_endpoints(env_v3: Option<String>, env_v2: Option<String>) -> Endpoints {
@@ -284,6 +292,20 @@ struct RefreshContext<'a> {
     endpoints: &'a Endpoints,
     force_refresh: bool,
     now_unix: i64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ChangeCachePolicy {
+    None,
+    V3OnlyIfLatched,
+    V3OrPreLatchV2,
+    V2Only,
+}
+
+struct RefreshFailure {
+    error: LoadError,
+    schema: u32,
+    cache_policy: ChangeCachePolicy,
 }
 
 static LOADED: LoadedSlot = LoadedSlot::new();
@@ -493,10 +515,14 @@ fn change_index_in<F>(
 where
     F: FnMut(&str) -> Result<(Vec<u8>, Vec<u8>), FetchError>,
 {
-    match refresh_in_with_schema(slot, ctx, fetch) {
+    match refresh_in_outcome(slot, ctx, fetch) {
         Ok(catalog) => Ok(catalog),
-        Err((error @ LoadError::Fetch(_), _)) => load_change_cache(slot, ctx, error),
-        Err((error, _)) => Err(error),
+        Err(RefreshFailure {
+            error: error @ LoadError::Fetch(_),
+            cache_policy,
+            ..
+        }) => load_change_cache(slot, ctx, error, cache_policy),
+        Err(failure) => Err(failure.error),
     }
 }
 
@@ -504,22 +530,24 @@ fn load_change_cache(
     slot: &LoadedSlot,
     ctx: &RefreshContext<'_>,
     fetch_error: LoadError,
+    cache_policy: ChangeCachePolicy,
 ) -> Result<Catalog, LoadError> {
+    if cache_policy == ChangeCachePolicy::None {
+        return Err(fetch_error);
+    }
     let guard = slot.state.lock().unwrap_or_else(|e| e.into_inner());
-    let lock_dir = match ctx.endpoints {
-        Endpoints::V3 { .. } => ctx.cache_dir_v3,
-        Endpoints::V2Only(_) => ctx.cache_dir_v2,
-    };
-    let publish = PublishGuard::acquire(lock_dir)?;
-    let allowed_schema = match ctx.endpoints {
-        Endpoints::V2Only(_) => Some(index_v2::SCHEMA),
-        Endpoints::V3 { fallback_v2, .. } => {
+    let publish = PublishGuard::acquire(lock_dir_for_endpoints(ctx))?;
+    let allowed_schema = match cache_policy {
+        ChangeCachePolicy::None => None,
+        ChangeCachePolicy::V2Only => Some(index_v2::SCHEMA),
+        ChangeCachePolicy::V3OnlyIfLatched => read_state_locked(ctx.cache_dir_v3, &publish)?
+            .is_some()
+            .then_some(index_v2::SCHEMA_V3),
+        ChangeCachePolicy::V3OrPreLatchV2 => {
             if read_state_locked(ctx.cache_dir_v3, &publish)?.is_some() {
                 Some(index_v2::SCHEMA_V3)
-            } else if fallback_v2.is_some() {
-                Some(index_v2::SCHEMA)
             } else {
-                None
+                Some(index_v2::SCHEMA)
             }
         }
     };
@@ -565,7 +593,7 @@ fn load_process_index(force_refresh: bool) -> Result<Catalog, LoadError> {
     newest_known_in(&LOADED, &ctx, fetch::fetch_raw)
 }
 
-/// Like [`refresh_in`], except a rollback keeps an already-verified strictly newer copy of the same schema.
+/// Like [`refresh_in`], except a rollback keeps a verified copy meeting the durable schema and floor.
 fn newest_known_in<F>(
     slot: &LoadedSlot,
     ctx: &RefreshContext<'_>,
@@ -574,38 +602,115 @@ fn newest_known_in<F>(
 where
     F: FnMut(&str) -> Result<(Vec<u8>, Vec<u8>), FetchError>,
 {
-    refresh_in_with_schema(slot, ctx, fetch).or_else(|(error, failed_schema)| {
-        let LoadError::Rollback { got, .. } = error else {
-            return Err(error);
-        };
-        let guard = slot.state.lock().unwrap_or_else(|e| e.into_inner());
-        let publish = PublishGuard::acquire(cache_dir_for_schema(ctx, failed_schema))?;
-        let known = guard
-            .as_ref()
-            .filter(|state| {
-                state.endpoints == *ctx.endpoints
-                    && state.catalog.index.schema == failed_schema
-                    && state.catalog.index.serial > got
-            })
-            .map(|state| state.catalog.clone());
-        let prev_highest = guard.as_ref().map(|state| state.highest_serial);
-        let newer = match known {
-            Some(catalog) => catalog,
-            None => {
-                let cached =
-                    load_cached_for_schema_locked(ctx, &publish, failed_schema, prev_highest)
-                        .map_err(|_| error.clone())?;
-                if cached.index.serial <= got {
-                    return Err(error);
-                }
+    match refresh_in_outcome(slot, ctx, fetch) {
+        Ok(catalog) => Ok(catalog),
+        Err(RefreshFailure {
+            error: LoadError::Rollback { got, highest },
+            schema: failed_schema,
+            ..
+        }) => recover_rollback(slot, ctx, got, highest, failed_schema),
+        Err(failure) => Err(failure.error),
+    }
+}
+
+fn durable_floor_and_latch(
+    ctx: &RefreshContext<'_>,
+    publish: &PublishGuard,
+    in_memory_highest: Option<u64>,
+    reported_highest: u64,
+) -> Result<(bool, u64), LoadError> {
+    let (v3_latched, v3_floor, v2_floor) = match ctx.endpoints {
+        Endpoints::V3 { .. } => {
+            let v3_state = read_state_locked(ctx.cache_dir_v3, publish)?;
+            let v2_state = read_state_locked(ctx.cache_dir_v2, publish)?;
+            (
+                v3_state.is_some(),
+                v3_state.map(|state| state.highest_serial),
+                v2_state.map(|state| state.highest_serial),
+            )
+        }
+        Endpoints::V2Only(_) => {
+            let v2_state = read_state_locked(ctx.cache_dir_v2, publish)?;
+            (false, None, v2_state.map(|state| state.highest_serial))
+        }
+    };
+    let floor = [
+        Some(reported_highest),
+        in_memory_highest,
+        v3_floor,
+        v2_floor,
+    ]
+    .into_iter()
+    .flatten()
+    .max()
+    .unwrap_or(reported_highest);
+    Ok((v3_latched, floor))
+}
+
+fn recover_rollback(
+    slot: &LoadedSlot,
+    ctx: &RefreshContext<'_>,
+    got: u64,
+    reported_highest: u64,
+    failed_schema: u32,
+) -> Result<Catalog, LoadError> {
+    let mut guard = slot.state.lock().unwrap_or_else(|e| e.into_inner());
+    let publish = PublishGuard::acquire(lock_dir_for_endpoints(ctx))?;
+    let in_memory_highest = guard.as_ref().map(|state| state.highest_serial);
+    let (v3_latched, durable_floor) =
+        durable_floor_and_latch(ctx, &publish, in_memory_highest, reported_highest)?;
+    let required_schema = match ctx.endpoints {
+        Endpoints::V2Only(_) => index_v2::SCHEMA,
+        Endpoints::V3 { .. } if v3_latched || failed_schema == index_v2::SCHEMA_V3 => {
+            index_v2::SCHEMA_V3
+        }
+        Endpoints::V3 { .. } => index_v2::SCHEMA,
+    };
+    if let Some(catalog) = guard
+        .as_ref()
+        .filter(|state| {
+            state.endpoints == *ctx.endpoints
+                && state.catalog.index.schema == required_schema
+                && state.catalog.index.serial >= durable_floor
+                && state.catalog.index.serial > got
+        })
+        .map(|state| state.catalog.clone())
+    {
+        return Ok(Catalog {
+            from_cache: false,
+            ..catalog
+        });
+    }
+    let rollback = LoadError::Rollback {
+        got,
+        highest: durable_floor,
+    };
+    let cached =
+        match load_cached_for_schema_locked(ctx, &publish, required_schema, Some(durable_floor)) {
+            Ok(cached) if cached.index.serial >= durable_floor && cached.index.serial > got => {
                 cached
             }
+            Ok(_) => return Err(rollback),
+            Err(err @ (LoadError::KeyNotConfigured | LoadError::CorruptState(_))) => {
+                return Err(err);
+            }
+            Err(_) => return Err(rollback),
         };
-        Ok(Catalog {
-            from_cache: false,
-            ..newer
-        })
-    })
+    let recovered = Catalog {
+        from_cache: false,
+        ..cached
+    };
+    if let Some(source) = ctx.endpoints.source_for_schema(required_schema) {
+        slot.record(&mut guard, ctx.endpoints, source, &recovered);
+    }
+    Ok(recovered)
+}
+
+fn lock_dir_for_endpoints<'a>(ctx: &RefreshContext<'a>) -> &'a Path {
+    match ctx.endpoints {
+        Endpoints::V3 { .. } => ctx.cache_dir_v3,
+        Endpoints::V2Only(_) => ctx.cache_dir_v2,
+    }
 }
 
 fn cache_dir_for_schema<'a>(ctx: &RefreshContext<'a>, schema: u32) -> &'a Path {
@@ -640,13 +745,13 @@ fn refresh_in<F>(
 where
     F: FnMut(&str) -> Result<(Vec<u8>, Vec<u8>), FetchError>,
 {
-    refresh_in_with_schema(slot, ctx, fetch).map_err(|(error, _)| error)
+    refresh_in_outcome(slot, ctx, fetch).map_err(|failure| failure.error)
 }
 
 fn fresh_in_memory(
     slot: &LoadedSlot,
     ctx: &RefreshContext<'_>,
-) -> Result<Option<Catalog>, (LoadError, u32)> {
+) -> Result<Option<Catalog>, RefreshFailure> {
     if ctx.force_refresh {
         return Ok(None);
     }
@@ -659,23 +764,31 @@ fn fresh_in_memory(
     }
     if matches!(ctx.endpoints, Endpoints::V3 { .. })
         && state.catalog.index.schema < index_v2::SCHEMA_V3
-        && is_v3_latched(ctx.cache_dir_v3).map_err(|e| (e, index_v2::SCHEMA_V3))?
+        && is_v3_latched(ctx.cache_dir_v3).map_err(|error| RefreshFailure {
+            error,
+            schema: index_v2::SCHEMA_V3,
+            cache_policy: ChangeCachePolicy::None,
+        })?
     {
         return Ok(None);
     }
     Ok(Some(state.catalog.clone()))
 }
 
-fn refresh_in_with_schema<F>(
+fn refresh_in_outcome<F>(
     slot: &LoadedSlot,
     ctx: &RefreshContext<'_>,
     mut fetch: F,
-) -> Result<Catalog, (LoadError, u32)>
+) -> Result<Catalog, RefreshFailure>
 where
     F: FnMut(&str) -> Result<(Vec<u8>, Vec<u8>), FetchError>,
 {
     if !has_configured_key(ctx.keys) {
-        return Err((LoadError::KeyNotConfigured, ctx.endpoints.primary_schema()));
+        return Err(RefreshFailure {
+            error: LoadError::KeyNotConfigured,
+            schema: ctx.endpoints.primary_schema(),
+            cache_policy: ChangeCachePolicy::None,
+        });
     }
     if let Some(fresh) = fresh_in_memory(slot, ctx)? {
         return Ok(fresh);
@@ -684,17 +797,27 @@ where
     match ctx.endpoints {
         Endpoints::V2Only(v2_source) => {
             let fetched = fetch(v2_source);
-            commit_v2(slot, ctx, v2_source, fetched).map_err(|e| (e, index_v2::SCHEMA))
+            commit_v2(slot, ctx, v2_source, fetched).map_err(|error| RefreshFailure {
+                error,
+                schema: index_v2::SCHEMA,
+                cache_policy: ChangeCachePolicy::V2Only,
+            })
         }
         Endpoints::V3 {
             primary,
             fallback_v2,
         } => match fetch(primary) {
             Ok((bytes, sig_bytes)) => commit_v3_live(slot, ctx, primary, &bytes, &sig_bytes)
-                .map_err(|e| (e, index_v2::SCHEMA_V3)),
-            Err(FetchError::MissingSignature(reason)) => {
-                Err((LoadError::BadSignature(reason), index_v2::SCHEMA_V3))
-            }
+                .map_err(|error| RefreshFailure {
+                    error,
+                    schema: index_v2::SCHEMA_V3,
+                    cache_policy: ChangeCachePolicy::V3OnlyIfLatched,
+                }),
+            Err(FetchError::MissingSignature(reason)) => Err(RefreshFailure {
+                error: LoadError::BadSignature(reason),
+                schema: index_v2::SCHEMA_V3,
+                cache_policy: ChangeCachePolicy::None,
+            }),
             Err(FetchError::NotFound(reason)) => {
                 handle_v3_not_found(slot, ctx, fallback_v2.as_deref(), reason, fetch)
             }
@@ -748,32 +871,51 @@ fn handle_v3_not_found<F>(
     fallback_v2: Option<&str>,
     reason: String,
     mut fetch: F,
-) -> Result<Catalog, (LoadError, u32)>
+) -> Result<Catalog, RefreshFailure>
 where
     F: FnMut(&str) -> Result<(Vec<u8>, Vec<u8>), FetchError>,
 {
-    if is_v3_latched(ctx.cache_dir_v3).map_err(|e| (e, index_v2::SCHEMA_V3))? {
-        return Err((LoadError::Fetch(reason), index_v2::SCHEMA_V3));
+    let v3_fail = |error, cache_policy| RefreshFailure {
+        error,
+        schema: index_v2::SCHEMA_V3,
+        cache_policy,
+    };
+    if is_v3_latched(ctx.cache_dir_v3).map_err(|e| v3_fail(e, ChangeCachePolicy::None))? {
+        return Err(v3_fail(
+            LoadError::Fetch(reason),
+            ChangeCachePolicy::V3OnlyIfLatched,
+        ));
     }
     let Some(v2_source) = fallback_v2 else {
-        return Err((LoadError::Fetch(reason), index_v2::SCHEMA_V3));
+        return Err(v3_fail(
+            LoadError::Fetch(reason),
+            ChangeCachePolicy::V3OnlyIfLatched,
+        ));
     };
     let v2_fetched = fetch(v2_source);
     let mut guard = slot.state.lock().unwrap_or_else(|e| e.into_inner());
-    let publish = PublishGuard::acquire(ctx.cache_dir_v3).map_err(|e| (e, index_v2::SCHEMA_V3))?;
+    let publish =
+        PublishGuard::acquire(ctx.cache_dir_v3).map_err(|e| v3_fail(e, ChangeCachePolicy::None))?;
     // Re-check latch under lock in case another refresh committed v3 while v2 was in flight.
     if read_state_locked(ctx.cache_dir_v3, &publish)
-        .map_err(|e| (e, index_v2::SCHEMA_V3))?
+        .map_err(|e| v3_fail(e, ChangeCachePolicy::None))?
         .is_some()
     {
-        return Err((LoadError::Fetch(reason), index_v2::SCHEMA_V3));
+        return Err(v3_fail(
+            LoadError::Fetch(reason),
+            ChangeCachePolicy::V3OnlyIfLatched,
+        ));
     }
     let prev_highest = guard.as_ref().map(|state| state.highest_serial);
     let mut store =
         Store::with_highest_serial(ctx.cache_dir_v2.to_path_buf(), ctx.keys, prev_highest);
     let catalog = store
         .load_from_fetch_result_locked(&publish, v2_fetched, ctx.now_unix)
-        .map_err(|e| (e, index_v2::SCHEMA))?;
+        .map_err(|error| RefreshFailure {
+            error,
+            schema: index_v2::SCHEMA,
+            cache_policy: ChangeCachePolicy::V3OrPreLatchV2,
+        })?;
     slot.record(&mut guard, ctx.endpoints, v2_source, &catalog);
     Ok(catalog)
 }
@@ -781,9 +923,17 @@ where
 fn handle_v3_fetch_other(
     ctx: &RefreshContext<'_>,
     reason: String,
-) -> Result<Catalog, (LoadError, u32)> {
-    let _ = is_v3_latched(ctx.cache_dir_v3).map_err(|e| (e, index_v2::SCHEMA_V3))?;
-    Err((LoadError::Fetch(reason), index_v2::SCHEMA_V3))
+) -> Result<Catalog, RefreshFailure> {
+    let _ = is_v3_latched(ctx.cache_dir_v3).map_err(|error| RefreshFailure {
+        error,
+        schema: index_v2::SCHEMA_V3,
+        cache_policy: ChangeCachePolicy::None,
+    })?;
+    Err(RefreshFailure {
+        error: LoadError::Fetch(reason),
+        schema: index_v2::SCHEMA_V3,
+        cache_policy: ChangeCachePolicy::V3OnlyIfLatched,
+    })
 }
 
 fn has_configured_key(keys: &[&str]) -> bool {

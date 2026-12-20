@@ -476,5 +476,60 @@ mod tests {
         let sdk =
             index_in_for_line(sdk_root.path(), &base, COMMIT_264, Some("26.4"), &keys).unwrap();
         assert_eq!(sdk.index.build.game, "26.4");
+
+        // Explicit expected_commit is enforced on required S3 releases.
+        assert!(signed_game_index_with_commit(
+            &base,
+            NIGHTLY_TAG,
+            NIGHTLY_VER,
+            Some(Channel::Nightly),
+            Some(COMMIT_ALT),
+            &keys
+        )
+        .is_err());
+        assert!(signed_game_index_with_commit(
+            &base,
+            NIGHTLY_TAG,
+            NIGHTLY_VER,
+            Some(Channel::Nightly),
+            Some("1a2b3c4"),
+            &keys
+        )
+        .is_err());
+        assert_eq!(
+            build_of_in_with_commit(
+                tempfile::tempdir().unwrap().path(),
+                NIGHTLY_VER,
+                Some(COMMIT_264),
+                &base,
+                &keys
+            )
+            .unwrap(),
+            COMMIT_264
+        );
+
+        // Cached version -> commit mapping is refused when paired SDK build.game disagrees.
+        let mut wrong_sdk = index.clone();
+        wrong_sdk.build.commit = COMMIT_ALT.into();
+        wrong_sdk.build.game = "26.3".into();
+        let wrong_sdk_tag = format!("sdk-{COMMIT_ALT}");
+        publish(
+            mirror.path(),
+            &wrong_sdk_tag,
+            &wrong_sdk_tag,
+            &key,
+            wrong_sdk.to_json().as_bytes(),
+            &[],
+        );
+        let cache_root = tempfile::tempdir().unwrap();
+        let versions = cache_root.path().join("versions");
+        fs::create_dir_all(&versions).unwrap();
+        fs::write(versions.join(STABLE_264), COMMIT_ALT).unwrap();
+        assert!(build_of_in(&versions, STABLE_264, &base, &keys).is_err());
+        fs::write(versions.join(STABLE_264), COMMIT_264).unwrap();
+        assert_eq!(
+            build_of_in(&versions, STABLE_264, &base, &keys).unwrap(),
+            COMMIT_264
+        );
     }
 }

@@ -260,14 +260,8 @@ fn fallback_matches_line(tag: &str, line: &GameLine) -> bool {
     if Channel::of_build(tag).is_some() {
         return false;
     }
-    if crate::native_mods::is_derived(tag) {
-        let Some(base) = crate::native_mods::base_of(tag) else {
-            return false;
-        };
-        return GameLine::of_tag(&base)
-            .map_or(*line == GameLine::legacy(), |base_line| base_line == *line);
-    }
-    GameLine::of_tag(tag).map_or(*line == GameLine::legacy(), |tag_line| tag_line == *line)
+    crate::managed_play::FirstBuild::installed_game_line(tag)
+        .is_some_and(|resolved| resolved == *line)
 }
 
 impl Instance {
@@ -631,5 +625,43 @@ mod fallback_tests {
         assert_eq!(pick(&l264, &imported_unreadable), None);
         assert_eq!(pick(&l263, &legacy), Some(legacy.clone()));
         assert_eq!(pick(&l264, &legacy), None);
+
+        let custom_facts = "v2026.10.13-facts264".to_owned();
+        let facts_dir = backend::version_dir(&custom_facts);
+        fs::create_dir_all(&facts_dir).unwrap();
+        fs::write(
+            facts_dir.join("sunrise-release.json"),
+            br#"{"version_id":"26.4"}"#,
+        )
+        .unwrap();
+        assert_eq!(pick(&l263, &custom_facts), None);
+        assert_eq!(pick(&l264, &custom_facts), Some(custom_facts.clone()));
+
+        let custom_lock = "v2026.10.13-lock264".to_owned();
+        let lock_dir = backend::version_dir(&custom_lock);
+        fs::create_dir_all(&lock_dir).unwrap();
+        fs::write(
+            lock_dir.join("research-lock.json"),
+            br#"{"minecraft":{"version":"26.4"}}"#,
+        )
+        .unwrap();
+        assert_eq!(pick(&l263, &custom_lock), None);
+        assert_eq!(pick(&l264, &custom_lock), Some(custom_lock.clone()));
+
+        let custom_conflict = "v2026.10.13-conflict".to_owned();
+        let conflict_dir = backend::version_dir(&custom_conflict);
+        fs::create_dir_all(&conflict_dir).unwrap();
+        fs::write(
+            conflict_dir.join("sunrise-release.json"),
+            br#"{"version_id":"26.4"}"#,
+        )
+        .unwrap();
+        fs::write(
+            conflict_dir.join("research-lock.json"),
+            br#"{"minecraft":{"version":"26.3"}}"#,
+        )
+        .unwrap();
+        assert_eq!(pick(&l263, &custom_conflict), None);
+        assert_eq!(pick(&l264, &custom_conflict), None);
     }
 }

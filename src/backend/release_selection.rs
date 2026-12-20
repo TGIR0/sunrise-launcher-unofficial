@@ -262,16 +262,66 @@ pub(super) fn by_tag<'a>(releases: &'a [Release], tag: &str) -> Option<&'a Relea
         .find(|release| release.tag == tag || release.nightly.as_deref() == Some(tag))
 }
 
+fn dated_source_for_rolling(source: &str, tag: &str) -> Option<String> {
+    let src = parse_nightly_tag(source).filter(|n| n.date.is_none())?;
+    let build = parse_build(Channel::Nightly, tag).filter(|b| b.game == src.game)?;
+    Some(format!(
+        "{}-{}",
+        channel_tag_for(Channel::Nightly, build.game),
+        build.date
+    ))
+}
+
+fn exact_commit_in(list: &[serde_json::Value], source: &str, tag: &str) -> Option<String> {
+    let releases = super::exact_game_releases_with(list, &[]);
+    let dated = dated_source_for_rolling(source, tag);
+    let pick = |wanted_source: &str| {
+        releases
+            .iter()
+            .find(|r| {
+                r.tag == tag && r.nightly.as_deref().unwrap_or(r.tag.as_str()) == wanted_source
+            })
+            .and_then(|r| r.target_commitish.as_deref())
+            .filter(|tc| {
+                full_commit(tc)
+                    && Channel::of(tag).is_none_or(|ch| {
+                        parse_build(ch, tag).is_some_and(|b| tc.starts_with(b.commit))
+                    })
+            })
+            .map(str::to_owned)
+    };
+    pick(source).or_else(|| dated.as_deref().and_then(pick))
+}
+
 /// Looks up a release's published full commit (`target_commitish`) for an exact source and tag.
 pub(crate) fn exact_commit_for(source: &str, tag: &str) -> Option<String> {
     if Channel::of(tag) == Some(Channel::Dev) {
         return dev(tag).ok().flatten().and_then(|r| r.target_commitish);
     }
     let list = super::release_list().ok()?;
-    super::exact_game_releases_with(&list, &[])
-        .into_iter()
-        .find(|r| r.tag == tag && r.nightly.as_deref().unwrap_or(r.tag.as_str()) == source)
-        .and_then(|r| r.target_commitish)
+    exact_commit_in(&list, source, tag)
+}
+
+/// Resolves the authenticated dated Nightly copy matching a rotated rolling Nightly source.
+pub(crate) fn exact_dated_nightly(source: &str, tag: &str) -> Option<Release> {
+    let dated = dated_source_for_rolling(source, tag)?;
+    let list = super::release_list().ok()?;
+    let (mut releases, target) =
+        super::exact_game_releases_candidates(&list, &super::Settings::load());
+    let mut release = releases.drain(..).find(|r| {
+        r.tag == tag && r.nightly.as_deref() == Some(dated.as_str()) && r.asset.is_some()
+    })?;
+    if let Some(target) = target {
+        super::check_sdk_offer_strict(
+            &mut release,
+            target,
+            &crate::native_mods::sdk_cache::Base::from_env(),
+            &sunrise_launcher_release_verify::trusted_keys_for(super::GAME_REPO),
+        )
+        .ok()?;
+        release.asset.as_ref()?;
+    }
+    Some(release)
 }
 
 /// Best local commit identity for a Nightly or Dev build. Without installed facts, the
@@ -552,9 +602,10 @@ mod tests {
                 }
                 SignedIdentity::decode(build, &serde_json::to_vec(&value).unwrap())
             };
-        let a = &"a".repeat(40);
-        let b = &"b".repeat(40);
-        let c = &"c".repeat(40);
+        let a = "a".repeat(40);
+        let b = "b".repeat(40);
+        let c = "c".repeat(40);
+        let (a, b, c) = (a.as_str(), b.as_str(), c.as_str());
         let first = decode(
             "nightly-2026-11-18-aaaaaaa",
             "nightly",
@@ -584,62 +635,59 @@ mod tests {
         assert_eq!(first.compare(&newer), Some(Ordering::Less));
         assert_eq!(newer.compare(&same_day), Some(Ordering::Equal));
         assert_eq!(first.compare(&other_line), None);
-        assert!(decode(
-            "nightly-26.4-2026-11-19-ccccccc",
-            "nightly",
-            c,
-            Some("26.3"),
-            "1.0.0"
-        )
-        .is_none());
-        assert!(decode(
-            "nightly-26.4-2026-11-19-ccccccc",
-            "nightly",
-            c,
-            None,
-            "1.0.0"
-        )
-        .is_none());
-        assert!(decode(
-            "nightly-26.4-2026-11-19-ccccccc",
-            "dev",
-            c,
-            Some("26.4"),
-            "1.0.0"
-        )
-        .is_none());
-        assert!(decode(
-            "nightly-26.4-2026-11-19-ccccccc",
-            "nightly",
-            c,
-            Some("26.4"),
-            "99.0.0"
-        )
-        .is_none());
-        assert!(decode(
-            "nightly-2026-11-18-aaaaaaa",
-            "nightly",
-            "aaaaaaa",
-            Some("26.3"),
-            "1.0.0"
-        )
-        .is_none());
-        assert!(decode(
-            "nightly-2026-11-18-aaaaaaa",
-            "nightly",
-            b,
-            Some("26.3"),
-            "1.0.0"
-        )
-        .is_none());
-        assert!(decode(
-            "preview-2026-11-18-bbbbbbb",
-            "nightly",
-            b,
-            Some("26.3"),
-            "1.0.0"
-        )
-        .is_none());
+        for (build, ch, rev, ver, min) in [
+            (
+                "nightly-26.4-2026-11-19-ccccccc",
+                "nightly",
+                c,
+                Some("26.3"),
+                "1.0.0",
+            ),
+            (
+                "nightly-26.4-2026-11-19-ccccccc",
+                "nightly",
+                c,
+                None,
+                "1.0.0",
+            ),
+            (
+                "nightly-26.4-2026-11-19-ccccccc",
+                "dev",
+                c,
+                Some("26.4"),
+                "1.0.0",
+            ),
+            (
+                "nightly-26.4-2026-11-19-ccccccc",
+                "nightly",
+                c,
+                Some("26.4"),
+                "99.0.0",
+            ),
+            (
+                "nightly-2026-11-18-aaaaaaa",
+                "nightly",
+                "aaaaaaa",
+                Some("26.3"),
+                "1.0.0",
+            ),
+            (
+                "nightly-2026-11-18-aaaaaaa",
+                "nightly",
+                b,
+                Some("26.3"),
+                "1.0.0",
+            ),
+            (
+                "preview-2026-11-18-bbbbbbb",
+                "nightly",
+                b,
+                Some("26.3"),
+                "1.0.0",
+            ),
+        ] {
+            assert!(decode(build, ch, rev, ver, min).is_none(), "{build}");
+        }
     }
 
     #[test]
@@ -710,16 +758,18 @@ mod tests {
 
     #[test]
     fn verify_release_facts_enforces_s3_contract() {
-        let commit_263 = "0c02067000000000000000000000000000000001";
-        let commit_264 = "1a2b3c4000000000000000000000000000000002";
-        let commit_2641 = "2b3c4d5000000000000000000000000000000003";
+        let c263 = "0c02067000000000000000000000000000000001";
+        let c264 = "1a2b3c4000000000000000000000000000000002";
+        let c2641 = "2b3c4d5000000000000000000000000000000003";
+        let n264 = "nightly-26.4-2026-12-20-1a2b3c4";
+        let dev2641 = "dev-26.4.1-2026-12-20-2b3c4d5";
         for (source, tag, channel, mc, commit, branch) in [
             (
                 "26.3-0.1.0",
                 "26.3-0.1.0",
                 "stable",
                 "26.3",
-                commit_263,
+                c263,
                 Some("release/26.3"),
             ),
             (
@@ -727,7 +777,7 @@ mod tests {
                 "26.4-0.1.0",
                 "stable",
                 "26.4",
-                commit_264,
+                c264,
                 Some("release/26.4"),
             ),
             (
@@ -735,7 +785,7 @@ mod tests {
                 "26.4.1-0.1.0",
                 "stable",
                 "26.4.1",
-                commit_2641,
+                c2641,
                 None,
             ),
             (
@@ -743,83 +793,57 @@ mod tests {
                 "nightly-2026-12-20-0c02067",
                 "nightly",
                 "26.3",
-                commit_263,
+                c263,
                 Some("main"),
             ),
             (
                 "nightly-26.4",
-                "nightly-26.4-2026-12-20-1a2b3c4",
+                n264,
                 "nightly",
                 "26.4",
-                commit_264,
+                c264,
                 Some("nightly/26.4"),
             ),
             (
                 "nightly-26.4-2026-12-20",
-                "nightly-26.4-2026-12-20-1a2b3c4",
+                n264,
                 "nightly",
                 "26.4",
-                commit_264,
+                c264,
                 Some("nightly/26.4"),
             ),
-            (
-                "dev-26.4.1-2026-12-20-2b3c4d5",
-                "dev-26.4.1-2026-12-20-2b3c4d5",
-                "dev",
-                "26.4.1",
-                commit_2641,
-                Some("dev/26.4.1"),
-            ),
+            (dev2641, dev2641, "dev", "26.4.1", c2641, Some("dev/26.4.1")),
         ] {
             let mut doc = serde_json::json!({
-                "contract": 1,
-                "launcher_min": "1.0.0",
-                "channel": channel,
-                "build": tag,
-                "commit": commit,
-                "version_id": mc,
-                "future_unknown_field": true
+                "contract": 1, "launcher_min": "1.0.0", "channel": channel, "build": tag,
+                "commit": commit, "version_id": mc, "future_unknown_field": true
             });
             if let Some(branch) = branch {
                 doc["branch"] = serde_json::json!(branch);
             }
             let bytes = serde_json::to_vec(&doc).unwrap();
             let verified = verify_release_facts(source, tag, &bytes, Some(commit)).unwrap();
-            assert_eq!(verified.build, tag);
-            assert_eq!(verified.commit, commit);
-            assert_eq!(verified.version_id, mc);
+            assert_eq!(
+                (
+                    verified.build.as_str(),
+                    verified.commit.as_str(),
+                    verified.version_id.as_str()
+                ),
+                (tag, commit, mc)
+            );
         }
         let valid_264 = serde_json::json!({
-            "contract": 1,
-            "launcher_min": "1.0.0",
-            "channel": "nightly",
-            "build": "nightly-26.4-2026-12-20-1a2b3c4",
-            "commit": commit_264,
-            "version_id": "26.4",
-            "branch": "nightly/26.4"
+            "contract": 1, "launcher_min": "1.0.0", "channel": "nightly",
+            "build": n264, "commit": c264, "version_id": "26.4", "branch": "nightly/26.4"
         });
         let bytes = serde_json::to_vec(&valid_264).unwrap();
-        assert!(verify_release_facts(
-            "nightly-26.4",
-            "nightly-26.4-2026-12-20-1a2b3c4",
-            &bytes,
-            Some(commit_263)
-        )
-        .is_err());
-        assert!(verify_release_facts(
-            "nightly-26.3",
-            "nightly-26.4-2026-12-20-1a2b3c4",
-            &bytes,
-            None
-        )
-        .is_err());
-        assert!(verify_release_facts(
-            "nightly-26.4-2026-12-19",
-            "nightly-26.4-2026-12-20-1a2b3c4",
-            &bytes,
-            None
-        )
-        .is_err());
+        for (src, exp) in [
+            ("nightly-26.4", Some(c263)),
+            ("nightly-26.3", None),
+            ("nightly-26.4-2026-12-19", None),
+        ] {
+            assert!(verify_release_facts(src, n264, &bytes, exp).is_err());
+        }
         for (field, bad) in [
             ("contract", serde_json::json!(2)),
             ("launcher_min", serde_json::json!("99.0.0")),
@@ -830,7 +854,7 @@ mod tests {
                 "build",
                 serde_json::json!("nightly-26.4-2026-12-19-1a2b3c4"),
             ),
-            ("commit", serde_json::json!(commit_263)),
+            ("commit", serde_json::json!(c263)),
             ("version_id", serde_json::json!("26.3")),
             ("version_id", serde_json::json!("026.4")),
             ("branch", serde_json::json!("nightly/26.3")),
@@ -842,7 +866,7 @@ mod tests {
             assert!(
                 verify_release_facts(
                     "nightly-26.4",
-                    "nightly-26.4-2026-12-20-1a2b3c4",
+                    n264,
                     &serde_json::to_vec(&mutated).unwrap(),
                     None
                 )
@@ -854,7 +878,7 @@ mod tests {
         missing_min.as_object_mut().unwrap().remove("launcher_min");
         assert!(verify_release_facts(
             "nightly-26.4",
-            "nightly-26.4-2026-12-20-1a2b3c4",
+            n264,
             &serde_json::to_vec(&missing_min).unwrap(),
             None
         )
@@ -935,5 +959,43 @@ mod tests {
         assert!(by_tag(&releases, "nightly-2026-11-09").is_none());
         assert!(by_tag(&releases, "nightly-2026-11-10-deadbee").is_none());
         assert!(by_tag(&[], "nightly").is_none());
+    }
+
+    #[test]
+    fn exact_commit_recovers_from_dated_nightly_after_rolling_rotates() {
+        const COMMIT_OLD: &str = "1a2b3c4000000000000000000000000000000002";
+        const COMMIT_NEW: &str = "abcdef0000000000000000000000000000000003";
+        let list = [
+            serde_json::json!({
+                "tag_name": "nightly-26.4",
+                "name": "Nightly 26.4 2026-12-21 · abcdef0",
+                "target_commitish": COMMIT_NEW,
+                "prerelease": true,
+                "assets": []
+            }),
+            serde_json::json!({
+                "tag_name": "nightly-26.4-2026-12-20",
+                "name": "Nightly 26.4 2026-12-20 · 1a2b3c4",
+                "target_commitish": COMMIT_OLD,
+                "prerelease": true,
+                "assets": []
+            }),
+        ];
+        assert_eq!(
+            exact_commit_in(&list, "nightly-26.4", "nightly-26.4-2026-12-20-1a2b3c4").as_deref(),
+            Some(COMMIT_OLD)
+        );
+        assert_eq!(
+            exact_commit_in(&list, "nightly-26.3", "nightly-26.4-2026-12-20-1a2b3c4"),
+            None
+        );
+        assert_eq!(
+            exact_commit_in(
+                &list,
+                "nightly-26.4-2026-12-19",
+                "nightly-26.4-2026-12-20-1a2b3c4"
+            ),
+            None
+        );
     }
 }

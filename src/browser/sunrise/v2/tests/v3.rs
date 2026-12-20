@@ -633,7 +633,7 @@ fn change_index_in_never_masks_v3_trust_errors_with_seeded_v3_cache() {
 }
 
 #[test]
-fn pre_latch_v3_500_fails_refresh_without_v2_network_and_uses_v2_cache_only_on_change() {
+fn pre_latch_v3_500_fails_refresh_and_change_while_404_uses_v2_cache() {
     let temp = tempfile::tempdir().unwrap();
     let cache_v3 = temp.path().join(CACHE_DIR_V3);
     let cache_v2 = temp.path().join(CACHE_DIR);
@@ -661,7 +661,7 @@ fn pre_latch_v3_500_fails_refresh_without_v2_network_and_uses_v2_cache_only_on_c
     assert!(matches!(err, LoadError::Fetch(_)), "{err:?}");
     assert_eq!(srv_500.v2_hits(), 0);
 
-    // Pre-latch with verified v2 cache: refresh still returns Fetch; change serves cached v2.
+    // Pre-latch with verified v2 cache: 500 still fails both refresh and change without v2 cache.
     Store::new(cache_v2.clone(), &keys)
         .accept_raw_bytes(&v2_bytes, &v2_sig, now_2026_12_21())
         .unwrap();
@@ -669,11 +669,24 @@ fn pre_latch_v3_500_fails_refresh_without_v2_network_and_uses_v2_cache_only_on_c
     assert!(matches!(err, LoadError::Fetch(_)), "{err:?}");
     let err = newest_known_in(&LoadedSlot::new(), &ctx, fetch::fetch_raw).unwrap_err();
     assert!(matches!(err, LoadError::Fetch(_)), "{err:?}");
-    let cached = change_index_in(&LoadedSlot::new(), &ctx, fetch::fetch_raw).unwrap();
+    let err = change_index_in(&LoadedSlot::new(), &ctx, fetch::fetch_raw).unwrap_err();
+    assert!(matches!(err, LoadError::Fetch(_)), "{err:?}");
+    assert_eq!(srv_500.v2_hits(), 0);
+
+    // Pre-latch v3 404 with unreachable v2 serves the verified local v2 cache.
+    let srv_404 = DualServer::spawn(
+        ("404 Not Found", b"not published".to_vec()),
+        ("500 Internal Server Error", b"v2 down".to_vec()),
+    );
+    let ctx_404 = RefreshContext {
+        endpoints: &srv_404.endpoints,
+        ..ctx
+    };
+    let cached = change_index_in(&LoadedSlot::new(), &ctx_404, fetch::fetch_raw).unwrap();
     assert!(cached.from_cache);
     assert_eq!(cached.index.schema, index_v2::SCHEMA);
     assert_eq!(cached.index.serial, 100);
-    assert_eq!(srv_500.v2_hits(), 0);
+    assert_eq!(srv_404.v2_hits(), 1);
 }
 
 #[test]
@@ -793,4 +806,177 @@ fn concurrent_v3_latch_during_pre_latch_404_fallback_aborts_v2_publication() {
     assert_eq!(c_cat.index.schema, index_v2::SCHEMA_V3);
     assert_eq!(c_cat.index.serial, 100);
     assert!(!cache2_v2.join(STATE_FILE).exists());
+}
+
+#[test]
+fn rollback_recovery_enforces_durable_v3_latch_and_durable_serial_floor() {
+    let temp = tempfile::tempdir().unwrap();
+    let cache_v3 = temp.path().join(CACHE_DIR_V3);
+    let cache_v2 = temp.path().join(CACHE_DIR);
+    let key = v3_test_key();
+    let keys = [key.as_str()];
+    let (v2_100_bytes, v2_100_sig) = load_fixture_v3("v2-serial-100.json");
+    let (v3_99_bytes, v3_99_sig) = load_fixture_v3("v3-serial-99.json");
+    let (v3_100_bytes, v3_100_sig) = load_fixture_v3("v3-serial-100.json");
+    let (v3_101_bytes, v3_101_sig) = load_fixture_v3("v3-serial-101.json");
+    let endpoints = Endpoints::V3 {
+        primary: "https://example.org/v3/index.signed".into(),
+        fallback_v2: Some("https://example.org/v2/index.signed".into()),
+    };
+    let ctx = RefreshContext {
+        cache_dir_v3: &cache_v3,
+        cache_dir_v2: &cache_v2,
+        keys: &keys,
+        endpoints: &endpoints,
+        force_refresh: true,
+        now_unix: now_2026_12_21(),
+    };
+
+    // 1. Seed slot in memory with pre-latch v2 serial 100, then latch v3 on disk as another process.
+    let slot = LoadedSlot::new();
+    let seeded_v2 = refresh_in(&slot, &ctx, |url| {
+        if url.ends_with("/v3/index.signed") {
+            Err(FetchError::NotFound("404".into()))
+        } else {
+            Ok((v2_100_bytes.clone(), v2_100_sig.clone()))
+        }
+    })
+    .unwrap();
+    assert_eq!(seeded_v2.index.schema, index_v2::SCHEMA);
+    assert_eq!(seeded_v2.index.serial, 100);
+
+    Store::new_v3(cache_v3.clone(), &keys)
+        .accept_raw_bytes(&v3_100_bytes, &v3_100_sig, now_2026_12_21())
+        .unwrap();
+
+    // Even if a v2 rollback raced with a cross-process latch, recovery must never return v2.
+    let recovered = recover_rollback(&slot, &ctx, 99, 100, index_v2::SCHEMA).unwrap();
+    assert!(!recovered.from_cache);
+    assert_eq!(recovered.index.schema, index_v2::SCHEMA_V3);
+    assert_eq!(recovered.index.serial, 100);
+
+    // If v3 is latched without a readable v3 snapshot, rollback must error rather than return v2.
+    let stale_v2_slot = LoadedSlot::new();
+    {
+        let mut guard = stale_v2_slot.state.lock().unwrap();
+        stale_v2_slot.record(
+            &mut guard,
+            &endpoints,
+            "https://example.org/v2/index.signed",
+            &seeded_v2,
+        );
+    }
+    let (snap_idx, snap_sig) = Store::new_v3(cache_v3.clone(), &keys)
+        .active_cache_paths()
+        .unwrap()
+        .unwrap();
+    fs::remove_file(snap_idx).unwrap();
+    fs::remove_file(snap_sig).unwrap();
+    assert_eq!(
+        newest_known_in(&stale_v2_slot, &ctx, |_| {
+            Ok((v3_99_bytes.clone(), v3_99_sig.clone()))
+        })
+        .unwrap_err(),
+        LoadError::Rollback {
+            got: 99,
+            highest: 100
+        }
+    );
+
+    // 2. Remembered v3 serial 100 must be rejected once disk advances to serial 101.
+    let v3_slot = LoadedSlot::new();
+    Store::new_v3(cache_v3.clone(), &keys)
+        .accept_raw_bytes(&v3_100_bytes, &v3_100_sig, now_2026_12_21())
+        .unwrap();
+    refresh_in(&v3_slot, &ctx, |_| {
+        Ok((v3_100_bytes.clone(), v3_100_sig.clone()))
+    })
+    .unwrap();
+    Store::new_v3(cache_v3.clone(), &keys)
+        .accept_raw_bytes(&v3_101_bytes, &v3_101_sig, now_2026_12_21())
+        .unwrap();
+
+    // With snapshot 101 on disk, rollback on 99 falls through to disk 101 instead of stale memory 100.
+    let from_disk = newest_known_in(&v3_slot, &ctx, |_| {
+        Ok((v3_99_bytes.clone(), v3_99_sig.clone()))
+    })
+    .unwrap();
+    assert_eq!(from_disk.index.schema, index_v2::SCHEMA_V3);
+    assert_eq!(from_disk.index.serial, 101);
+
+    // With state floor raised to 105 and no snapshot >= 105, remembered 101 must be rejected.
+    fs::write(cache_v3.join(STATE_FILE), r#"{"highest_serial":105}"#).unwrap();
+    assert_eq!(
+        newest_known_in(&v3_slot, &ctx, |_| {
+            Ok((v3_100_bytes.clone(), v3_100_sig.clone()))
+        })
+        .unwrap_err(),
+        LoadError::Rollback {
+            got: 100,
+            highest: 105
+        }
+    );
+}
+
+#[test]
+fn post_rename_state_flush_failure_preserves_new_v3_snapshot_for_recovery() {
+    let temp = tempfile::tempdir().unwrap();
+    let cache_v3 = temp.path().join(CACHE_DIR_V3);
+    let cache_v2 = temp.path().join(CACHE_DIR);
+    let key = v3_test_key();
+    let keys = [key.as_str()];
+    let (v3_100_bytes, v3_100_sig) = load_fixture_v3("v3-serial-100.json");
+    let (v3_101_bytes, v3_101_sig) = load_fixture_v3("v3-serial-101.json");
+
+    // Simulate a flush error after state.json has already been atomically renamed into place.
+    crate::profile_txn::durable::fail_next_replace_flush(&cache_v3.join(STATE_FILE));
+    let err = Store::new_v3(cache_v3.clone(), &keys)
+        .accept_raw_bytes(&v3_100_bytes, &v3_100_sig, now_2026_12_21())
+        .unwrap_err();
+    assert!(matches!(err, LoadError::Fetch(_)), "{err:?}");
+    assert!(cache_v3.join(STATE_FILE).exists());
+
+    // The newly latched snapshot files must still exist and verify cleanly on recovery.
+    let mut reopened = Store::new_v3(cache_v3.clone(), &keys);
+    let (snap_idx, snap_sig) = reopened.active_cache_paths().unwrap().unwrap();
+    assert!(snap_idx.exists(), "missing {}", snap_idx.display());
+    assert!(snap_sig.exists(), "missing {}", snap_sig.display());
+    let recovered = reopened.load_cached(now_2026_12_21()).unwrap();
+    assert!(recovered.from_cache);
+    assert_eq!(recovered.index.schema, index_v2::SCHEMA_V3);
+    assert_eq!(recovered.index.serial, 100);
+
+    // Offline mutation path also recovers the latched v3 snapshot cleanly.
+    let endpoints = Endpoints::V3 {
+        primary: "https://example.org/v3/index.signed".into(),
+        fallback_v2: Some("https://example.org/v2/index.signed".into()),
+    };
+    let ctx = RefreshContext {
+        cache_dir_v3: &cache_v3,
+        cache_dir_v2: &cache_v2,
+        keys: &keys,
+        endpoints: &endpoints,
+        force_refresh: true,
+        now_unix: now_2026_12_21(),
+    };
+    let offline = change_index_in(&LoadedSlot::new(), &ctx, |_| {
+        Err(FetchError::Other("500".into()))
+    })
+    .unwrap();
+    assert!(offline.from_cache);
+    assert_eq!(offline.index.schema, index_v2::SCHEMA_V3);
+    assert_eq!(offline.index.serial, 100);
+
+    // Updating from 100 -> 101 with a post-rename flush error keeps both snapshots and loads 101.
+    crate::profile_txn::durable::fail_next_replace_flush(&cache_v3.join(STATE_FILE));
+    let err = reopened
+        .accept_raw_bytes(&v3_101_bytes, &v3_101_sig, now_2026_12_21())
+        .unwrap_err();
+    assert!(matches!(err, LoadError::Fetch(_)), "{err:?}");
+    assert!(snap_idx.exists());
+    assert!(snap_sig.exists());
+    let recovered_101 = Store::new_v3(cache_v3.clone(), &keys)
+        .load_cached(now_2026_12_21())
+        .unwrap();
+    assert_eq!(recovered_101.index.serial, 101);
 }

@@ -59,6 +59,27 @@ impl Question {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct FenceError(String);
+
+impl std::fmt::Display for FenceError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl From<String> for FenceError {
+    fn from(error: String) -> Self {
+        Self(error)
+    }
+}
+
+impl From<FenceError> for String {
+    fn from(error: FenceError) -> Self {
+        error.0
+    }
+}
+
 pub(crate) struct Fence {
     sources: SuspectMods,
     evidence: Vec<super::WorldRisk>,
@@ -86,6 +107,8 @@ fn age(
     target: Option<i32>,
     current_line: Option<&GameLine>,
     target_line: Option<&GameLine>,
+    has_saved_commit: bool,
+    allow_vanilla_same_format: bool,
     compare: impl FnOnce() -> Option<Ordering>,
 ) -> Age {
     match (saved, target) {
@@ -94,6 +117,11 @@ fn age(
         (Some(_), Some(_)) => match (current_line, target_line) {
             (Some(cur), Some(tgt)) if tgt > cur => Age::Upgrade,
             (Some(cur), Some(tgt)) if tgt < cur => Age::Newer,
+            (Some(cur), Some(tgt))
+                if cur == tgt && !has_saved_commit && allow_vanilla_same_format =>
+            {
+                Age::NotNewer
+            }
             _ => match compare() {
                 Some(Ordering::Greater) => Age::Newer,
                 Some(_) => Age::NotNewer,
@@ -113,16 +141,35 @@ impl Fence {
         home: &Path,
         sources: SuspectMods,
         title: impl Fn(&str) -> &'a str,
-        mut target: Option<TargetAge<'_>>,
+        target: Option<TargetAge<'_>>,
     ) -> Result<(Self, Question), String> {
-        // Lock the full roster before interpreting it, including unrelated saves. Re-read
-        // after taking the locks so a reused path cannot authorize a different directory.
+        Self::hold_with(home, sources, title, target, false).map_err(String::from)
+    }
+
+    pub(crate) fn hold_initial<'a>(
+        home: &Path,
+        sources: SuspectMods,
+        title: impl Fn(&str) -> &'a str,
+        target: Option<TargetAge<'_>>,
+    ) -> Result<(Self, Question), FenceError> {
+        Self::hold_with(home, sources, title, target, true)
+    }
+
+    fn hold_with<'a>(
+        home: &Path,
+        sources: SuspectMods,
+        title: impl Fn(&str) -> &'a str,
+        mut target: Option<TargetAge<'_>>,
+        allow_vanilla_same_format: bool,
+    ) -> Result<(Self, Question), FenceError> {
+        // Lock the full roster before interpreting it, then re-read to prevent path swaps.
         let evidence = review_risk(home, &sources)?;
         if let Some(world) = evidence.iter().find(|world| world.malformed) {
             return Err(trf(
                 "Cannot verify the saved-world data in {world}. The profile was left unchanged.",
                 &[("world", &world.name)],
-            ));
+            )
+            .into());
         }
         let held = lock_reviewed(&evidence)?;
         let fence = Self {
@@ -133,8 +180,6 @@ impl Fence {
         fence.revalidate(home)?;
         let mut question = Question::default();
         for world in &fence.evidence {
-            // A nonempty last-loaded list cannot rule out blocks in older chunks. Put
-            // positively identified mods first, then include the unproved historic ones.
             let mods: Vec<_> = world
                 .confirmed_mods
                 .iter()
@@ -158,6 +203,8 @@ impl Fence {
                     target.data_version,
                     target.current_line.as_ref(),
                     target.target_line.as_ref(),
+                    world.saved_commit.is_some(),
+                    allow_vanilla_same_format,
                     || {
                         world
                             .saved_commit
@@ -294,24 +341,47 @@ mod tests {
     #[test]
     fn world_format_wins_then_equal_formats_need_comparable_build_order() {
         assert_eq!(
-            age(Some(8), Some(7), None, None, || unreachable!()),
+            age(
+                Some(8),
+                Some(7),
+                None,
+                None,
+                false,
+                false,
+                || unreachable!()
+            ),
             Age::Newer
         );
         assert_eq!(
-            age(Some(6), Some(7), None, None, || unreachable!()),
+            age(
+                Some(6),
+                Some(7),
+                None,
+                None,
+                false,
+                false,
+                || unreachable!()
+            ),
             Age::Upgrade
         );
         assert_eq!(
-            age(Some(8), Some(8), None, None, || Some(Ordering::Greater)),
+            age(Some(8), Some(8), None, None, true, false, || Some(
+                Ordering::Greater
+            )),
             Age::Newer
         );
         assert_eq!(
-            age(Some(8), Some(8), None, None, || Some(Ordering::Equal)),
+            age(Some(8), Some(8), None, None, true, false, || Some(
+                Ordering::Equal
+            )),
             Age::NotNewer
         );
-        assert_eq!(age(Some(8), Some(8), None, None, || None), Age::Unknown);
         assert_eq!(
-            age(None, Some(8), None, None, || unreachable!()),
+            age(Some(8), Some(8), None, None, false, false, || None),
+            Age::Unknown
+        );
+        assert_eq!(
+            age(None, Some(8), None, None, false, false, || unreachable!()),
             Age::Unknown
         );
     }
@@ -356,6 +426,8 @@ mod tests {
                 Some(4801),
                 Some(&line_26_4),
                 Some(&line_26_4_1),
+                false,
+                false,
                 || unreachable!()
             ),
             Age::Upgrade
@@ -366,6 +438,8 @@ mod tests {
                 Some(4800),
                 Some(&line_26_4),
                 Some(&line_26_4_1),
+                false,
+                false,
                 || unreachable!()
             ),
             Age::Upgrade
@@ -376,6 +450,8 @@ mod tests {
                 Some(4800),
                 Some(&line_26_4),
                 Some(&line_26_3),
+                false,
+                false,
                 || unreachable!()
             ),
             Age::Newer
@@ -386,6 +462,8 @@ mod tests {
                 Some(4800),
                 Some(&line_26_3),
                 Some(&line_26_4),
+                false,
+                false,
                 || unreachable!()
             ),
             Age::Upgrade
@@ -396,6 +474,8 @@ mod tests {
                 None,
                 Some(&line_26_4),
                 Some(&line_26_3),
+                false,
+                false,
                 || unreachable!()
             ),
             Age::Newer
@@ -406,6 +486,8 @@ mod tests {
                 None,
                 Some(&line_26_3),
                 Some(&line_26_3),
+                false,
+                false,
                 || unreachable!()
             ),
             Age::Unknown
@@ -418,7 +500,7 @@ mod tests {
             Some(TargetAge {
                 data_version: Some(4700),
                 current_line: Some(line_26_3.clone()),
-                target_line: Some(line_26_3),
+                target_line: Some(line_26_3.clone()),
                 compare_saved: &mut |saved| {
                     assert_eq!(saved, commit);
                     Some(Ordering::Less)
@@ -430,5 +512,113 @@ mod tests {
         assert!(same_line.newer.is_empty());
         assert!(same_line.unknown_order.is_empty());
         assert!(!same_line.needed());
+
+        // Initial fence allows vanilla same-line same-format worlds but still blocks every risk.
+        assert_eq!(
+            age(
+                Some(4700),
+                Some(4700),
+                Some(&line_26_3),
+                Some(&line_26_3),
+                false,
+                true,
+                || unreachable!()
+            ),
+            Age::NotNewer
+        );
+        assert_eq!(
+            age(
+                Some(4700),
+                Some(4700),
+                Some(&line_26_3),
+                Some(&line_26_3),
+                false,
+                false,
+                || None
+            ),
+            Age::Unknown
+        );
+        assert_eq!(
+            age(
+                Some(4700),
+                Some(4700),
+                Some(&line_26_3),
+                Some(&line_26_4),
+                false,
+                true,
+                || unreachable!()
+            ),
+            Age::Upgrade
+        );
+        assert_eq!(
+            age(
+                Some(4700),
+                Some(4800),
+                Some(&line_26_3),
+                Some(&line_26_3),
+                false,
+                true,
+                || unreachable!()
+            ),
+            Age::Upgrade
+        );
+        assert_eq!(
+            age(
+                None,
+                Some(4700),
+                Some(&line_26_3),
+                Some(&line_26_3),
+                false,
+                true,
+                || unreachable!()
+            ),
+            Age::Unknown
+        );
+        assert_eq!(
+            age(
+                Some(4700),
+                Some(4700),
+                Some(&line_26_3),
+                Some(&line_26_3),
+                true,
+                true,
+                || Some(Ordering::Greater)
+            ),
+            Age::Newer
+        );
+
+        let vanilla = tempfile::tempdir().unwrap();
+        write_world(
+            vanilla.path(),
+            "Vanilla",
+            4700,
+            Tag::Compound(Default::default()),
+        );
+        let (_, switch_q) = Fence::hold(
+            vanilla.path(),
+            SuspectMods::new(),
+            |_| "",
+            Some(TargetAge {
+                data_version: Some(4700),
+                current_line: Some(line_26_3.clone()),
+                target_line: Some(line_26_3.clone()),
+                compare_saved: &mut |_| None,
+            }),
+        )
+        .unwrap();
+        assert_eq!(switch_q.unknown_order, ["Vanilla"]);
+        let (_, initial_q) = Fence::hold_initial(
+            vanilla.path(),
+            SuspectMods::new(),
+            |_| "",
+            Some(TargetAge {
+                data_version: Some(4700),
+                current_line: Some(line_26_3.clone()),
+                target_line: Some(line_26_3),
+                compare_saved: &mut |_| unreachable!(),
+            }),
+        )
+        .unwrap();
+        assert!(!initial_q.needed());
     }
 }
