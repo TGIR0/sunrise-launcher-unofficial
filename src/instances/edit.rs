@@ -2,6 +2,7 @@
 use super::*;
 
 pub(super) fn apply_committed_choice(
+    data: &Path,
     meta: &mut Meta,
     choice: &crate::managed_play::CommittedBuildChoice,
     base_tag: Option<&str>,
@@ -13,9 +14,10 @@ pub(super) fn apply_committed_choice(
     if let Some(channel) = choice.channel {
         meta.channel = Some(channel);
     }
+    let line_of = |tag: &str| crate::managed_play::installed_game_line_at(data, tag);
     if let Some(line) = base_tag
-        .and_then(GameLine::of_tag)
-        .or_else(|| choice.version.as_deref().and_then(GameLine::of_tag))
+        .and_then(line_of)
+        .or_else(|| choice.version.as_deref().and_then(line_of))
     {
         meta.game_line = Some(line);
     }
@@ -52,7 +54,7 @@ pub(crate) fn sync_build_choice(
             .instances
             .entry(id.to_owned())
             .or_insert_with(|| initial_choices(home).unwrap_or_default());
-        apply_committed_choice(meta, choice, base_tag.as_deref());
+        apply_committed_choice(&data, meta, choice, base_tag.as_deref());
         Ok(())
     })
 }
@@ -91,7 +93,7 @@ pub(super) fn edit_in(
             .or_insert_with(|| initial_choices(&instance.home).unwrap_or_default());
         if instance.kind != Kind::Pack {
             if let Some((choice, base_tag)) = pending_build_choice(data, &instance.home) {
-                apply_committed_choice(meta, &choice, Some(&base_tag));
+                apply_committed_choice(data, meta, &choice, Some(&base_tag));
             }
         }
         change(meta);
@@ -125,4 +127,72 @@ pub(super) fn edit_in(
         Ok(())
     })?;
     find_in(&list_in(game_home, data), &instance.id)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn write_imported(data: &Path, tag: &str, base: &str, mc_version: &str) {
+        let dir = data.join("versions").join(tag);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join(crate::build_import::RECORD),
+            serde_json::json!({ "base": base, "file": "sunrise-client" }).to_string(),
+        )
+        .unwrap();
+        fs::write(
+            dir.join("research-lock.json"),
+            serde_json::json!({ "minecraft": { "version": mc_version } }).to_string(),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn apply_committed_choice_resolves_imported_build_game_line_from_metadata() {
+        let root = tempfile::tempdir().unwrap();
+        let data = root.path().join("data");
+        let home = root.path().join("home");
+        let tag = "imported-2026-12-20-2b3c4d5";
+        write_imported(&data, tag, "26.4.1-0.1.0", "26.4.1");
+
+        let mut meta = Meta::default();
+        meta.game_line = GameLine::parse("26.4");
+        let choice =
+            crate::managed_play::CommittedBuildChoice::new(None, Some(tag.to_owned())).unwrap();
+        assert!(apply_committed_choice(&data, &mut meta, &choice, Some(tag)));
+        assert_eq!(meta.game_line, GameLine::parse("26.4.1"));
+
+        let opaque_tag = "imported-2026-12-20-9a8b7c6";
+        write_imported(&data, opaque_tag, "dev-local", "26.4.1");
+        let mut opaque_meta = Meta::default();
+        opaque_meta.game_line = GameLine::parse("26.4");
+        let opaque_choice =
+            crate::managed_play::CommittedBuildChoice::new(None, Some(opaque_tag.to_owned()))
+                .unwrap();
+        assert!(apply_committed_choice(
+            &data,
+            &mut opaque_meta,
+            &opaque_choice,
+            Some(opaque_tag),
+        ));
+        assert_eq!(opaque_meta.game_line, GameLine::parse("26.4.1"));
+
+        let instance_home = home.join("instances/imported-2641");
+        fs::create_dir_all(instance_home.join("mod-browser")).unwrap();
+        let mut active: serde_json::Value = serde_json::from_str(include_str!(
+            "../../tests/fixtures/active-build-v1.2.0.json"
+        ))
+        .unwrap();
+        active["base"]["tag"] = serde_json::json!(tag);
+        active["executable"]["tag"] = serde_json::json!(tag);
+        fs::write(
+            instance_home.join("mod-browser/active-build.json"),
+            serde_json::to_vec(&active).unwrap(),
+        )
+        .unwrap();
+        let listed = list_in(&home, &data);
+        let found = find_in(&listed, "imported-2641").unwrap();
+        assert_eq!(found.game_line.as_str(), "26.4.1");
+    }
 }

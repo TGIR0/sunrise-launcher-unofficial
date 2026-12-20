@@ -25,7 +25,7 @@ use crate::{
         },
     },
     i18n::{tr, trf},
-    managed_play::{Held, HeldReason, HeldRoot, HeldSource, Profile, Target},
+    managed_play::{FirstBuild, Held, HeldReason, HeldRoot, HeldSource, Profile, Target},
     profile_txn::Identity,
     worlds::switch::{Fence, TargetAge},
 };
@@ -244,7 +244,9 @@ pub(crate) fn switch_profile_build_v2_with(
         if let Some(choice) = choice {
             cancellation.begin_publication()?;
             target.save_build_choice(tag, choice)?;
-        } else if let Some(line) = GameLine::of_tag(tag).filter(|line| line != target.game_line()) {
+        } else if let Some(line) =
+            FirstBuild::installed_game_line(tag).filter(|line| line != target.game_line())
+        {
             cancellation.begin_publication()?;
             crate::instances::edit(target.id(), |meta| {
                 meta.game_line = Some(line);
@@ -267,7 +269,7 @@ pub(crate) fn switch_profile_build_v2_with(
     if let Switched::Changed(active) = &result {
         if let Some(committed) = active.build_choice() {
             target.sync_build_choice(committed);
-        } else if let Some(line) = GameLine::of_tag(active.base()) {
+        } else if let Some(line) = FirstBuild::installed_game_line(active.base()) {
             if let Err(error) = crate::instances::edit(target.id(), |meta| {
                 meta.game_line = Some(line);
             }) {
@@ -650,11 +652,12 @@ fn switch_build_v2_edit(
     }
 
     let resources = edit.switch_resources()?;
-    let current_line = edit
-        .current()
-        .and_then(|active| GameLine::of_tag(active.base()))
-        .or_else(|| Some(target.game_line().clone()));
-    let target_line = GameLine::of_tag(tag);
+    let (current_line, target_line) = switch_target_lines_at(
+        &backend::data_dir(),
+        edit.current().map(|active| active.base()),
+        target.game_line(),
+        tag,
+    );
     let mut order = None;
     let mut compare = |commit: &str| {
         order
@@ -1134,5 +1137,95 @@ fn classify_prove_failure(
     blamed
 }
 
+fn switch_target_lines_at(
+    data: &Path,
+    current_base: Option<&str>,
+    fallback: &GameLine,
+    target_tag: &str,
+) -> (Option<GameLine>, Option<GameLine>) {
+    let current_line = current_base
+        .and_then(|base| crate::managed_play::installed_game_line_at(data, base))
+        .or_else(|| Some(fallback.clone()));
+    let target_line = crate::managed_play::installed_game_line_at(data, target_tag);
+    (current_line, target_line)
+}
+
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod imported_line_tests {
+    use super::*;
+
+    #[test]
+    fn imported_build_target_age_classifies_equal_data_version_as_upgrade() {
+        use std::io::Write;
+        use sunrise_launcher_nbt::{write_named, Limits, NamedTag, Tag};
+
+        let root = tempfile::tempdir().unwrap();
+        let data = root.path().join("data");
+        let home = root.path().join("home");
+        let tag = "imported-2026-12-20-2b3c4d5";
+        let version_dir = data.join("versions").join(tag);
+        fs::create_dir_all(&version_dir).unwrap();
+        fs::write(
+            version_dir.join(crate::build_import::RECORD),
+            serde_json::json!({ "base": "26.4.1-0.1.0", "file": "sunrise-client" }).to_string(),
+        )
+        .unwrap();
+        fs::write(
+            version_dir.join("research-lock.json"),
+            serde_json::json!({ "minecraft": { "version": "26.4.1" } }).to_string(),
+        )
+        .unwrap();
+
+        let world_dir = home.join("saves/Survival");
+        fs::create_dir_all(&world_dir).unwrap();
+        let raw = write_named(
+            &NamedTag {
+                name: "".into(),
+                tag: Tag::compound([(
+                    "Data",
+                    Tag::compound([
+                        ("LevelName", Tag::String("Survival".into())),
+                        ("DataVersion", Tag::Int(4800)),
+                    ]),
+                )]),
+            },
+            Limits::default(),
+        )
+        .unwrap();
+        let mut gz = flate2::write::GzEncoder::new(
+            fs::File::create(world_dir.join("level.dat")).unwrap(),
+            flate2::Compression::fast(),
+        );
+        gz.write_all(&raw).unwrap();
+        gz.finish().unwrap();
+
+        let (current_line, target_line) = switch_target_lines_at(
+            &data,
+            Some("26.4-0.1.0"),
+            &GameLine::parse("26.4").unwrap(),
+            tag,
+        );
+        assert_eq!(current_line, GameLine::parse("26.4"));
+        assert_eq!(target_line, GameLine::parse("26.4.1"));
+
+        let mut compare = |_: &str| None;
+        let (_fence, question) = Fence::hold(
+            &home,
+            crate::worlds::SuspectMods::new(),
+            |_| "",
+            Some(TargetAge {
+                data_version: Some(4800),
+                current_line,
+                target_line,
+                compare_saved: &mut compare,
+            }),
+        )
+        .unwrap();
+        assert_eq!(question.upgrade, vec!["Survival".to_owned()]);
+        assert!(question.unknown_order.is_empty());
+        assert!(question.newer.is_empty());
+    }
+}

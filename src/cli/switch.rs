@@ -78,8 +78,16 @@ pub(super) fn exact_switch_choice(
     instance: &instances::Instance,
     tag: &str,
 ) -> Option<BuildChoice> {
-    let crossing_line =
-        instances::GameLine::of_tag(tag).is_some_and(|line| line != instance.game_line);
+    exact_switch_choice_at(&backend::data_dir(), instance, tag)
+}
+
+fn exact_switch_choice_at(
+    data: &Path,
+    instance: &instances::Instance,
+    tag: &str,
+) -> Option<BuildChoice> {
+    let crossing_line = sunrise_launcher::managed_play::installed_game_line_at(data, tag)
+        .is_some_and(|line| line != instance.game_line);
     (crossing_line || instance.version.is_some()).then_some(BuildChoice::Keep)
 }
 
@@ -485,5 +493,31 @@ mod tests {
             Some(BuildChoice::Keep)
         ));
         assert!(exact_switch_choice(&unpinned_263, "26.3-0.2.0").is_none());
+    }
+
+    #[test]
+    fn exact_switch_choice_resolves_imported_build_cross_line_pin() {
+        let data = tempfile::tempdir().unwrap();
+        let tag = "imported-2026-12-20-2b3c4d5";
+        let dir = data.path().join("versions").join(tag);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join(sunrise_launcher::build_import::RECORD),
+            serde_json::json!({ "base": "26.4.1-0.1.0", "file": "sunrise-client" }).to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("research-lock.json"),
+            serde_json::json!({ "minecraft": { "version": "26.4.1" } }).to_string(),
+        )
+        .unwrap();
+
+        let unpinned_264 = sample_instance("26.4", None);
+        assert!(matches!(
+            exact_switch_choice_at(data.path(), &unpinned_264, tag),
+            Some(BuildChoice::Keep)
+        ));
+        let unpinned_2641 = sample_instance("26.4.1", None);
+        assert!(exact_switch_choice_at(data.path(), &unpinned_2641, tag).is_none());
     }
 }

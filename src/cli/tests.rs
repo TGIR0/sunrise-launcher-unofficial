@@ -765,28 +765,38 @@ fn resolve_cross_line_target_handles_installed_remote_and_offline_targets() {
         release("26.4-0.1.0", false, None),
     ];
 
+    let ok = |result: Result<Option<(String, bool)>, Error>| match result {
+        Ok(target) => target,
+        Err(error) => panic!("unexpected error: {error}"),
+    };
     assert_eq!(
-        update::resolve_cross_line_target(&l264, Channel::Stable, &catalogue, &[], None),
+        ok(update::resolve_cross_line_target(
+            &l264,
+            Channel::Stable,
+            &catalogue,
+            &[],
+            None,
+        )),
         Some(("26.4-0.1.0".to_owned(), true))
     );
     assert_eq!(
-        update::resolve_cross_line_target(
+        ok(update::resolve_cross_line_target(
             &l264,
             Channel::Stable,
             &catalogue,
             &["26.4-0.1.0".to_owned()],
             None,
-        ),
+        )),
         Some(("26.4-0.1.0".to_owned(), false))
     );
     assert_eq!(
-        update::resolve_cross_line_target(
+        ok(update::resolve_cross_line_target(
             &l264,
             Channel::Stable,
             &[],
             &["nightly-26.4-2026-12-20-1a2b3c4".to_owned()],
             None,
-        ),
+        )),
         Some(("nightly-26.4-2026-12-20-1a2b3c4".to_owned(), false))
     );
 }

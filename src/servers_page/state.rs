@@ -3,6 +3,8 @@
 
 use super::*;
 
+const FACE_MISS_TTL: Duration = Duration::from_secs(5);
+
 #[derive(Clone)]
 pub(super) struct SettingsBatch {
     pub(super) dir: PathBuf,
@@ -82,6 +84,7 @@ pub(crate) struct Servers {
     pub(super) public_lookup_in_flight: Option<u64>,
     pub(super) faces_resources: Option<PathBuf>,
     pub(super) faces_key: Option<String>,
+    pub(super) faces_miss_at: Option<Instant>,
     pub(super) faces: HashMap<String, Option<Vec<[u8; 4]>>>,
     pub(super) tx: Sender<Event>,
     pub(super) rx: Receiver<Event>,
@@ -185,6 +188,7 @@ impl Servers {
             public_lookup_in_flight: None,
             faces_resources: None,
             faces_key: None,
+            faces_miss_at: None,
             faces: HashMap::new(),
             tx,
             rx,
@@ -425,6 +429,7 @@ impl Servers {
         self.faces.clear();
         self.faces_resources = None;
         self.faces_key = None;
+        self.faces_miss_at = None;
     }
 
     pub(super) fn cached_face(
@@ -434,10 +439,30 @@ impl Servers {
         resolve_resources: impl FnOnce() -> Option<PathBuf>,
         load_face: impl FnOnce(&Path, &str) -> Option<Vec<[u8; 4]>>,
     ) -> Option<Vec<[u8; 4]>> {
-        if self.faces_key.as_deref() != Some(key.as_str()) {
+        self.cached_face_at(key, uuid, Instant::now(), resolve_resources, load_face)
+    }
+
+    pub(super) fn cached_face_at(
+        &mut self,
+        key: String,
+        uuid: &str,
+        now: Instant,
+        resolve_resources: impl FnOnce() -> Option<PathBuf>,
+        load_face: impl FnOnce(&Path, &str) -> Option<Vec<[u8; 4]>>,
+    ) -> Option<Vec<[u8; 4]>> {
+        let key_changed = self.faces_key.as_deref() != Some(key.as_str());
+        let miss_expired = !key_changed
+            && self.faces_resources.is_none()
+            && self
+                .faces_miss_at
+                .is_none_or(|at| now.saturating_duration_since(at) >= FACE_MISS_TTL);
+        if key_changed || miss_expired {
             self.faces_resources = resolve_resources();
             self.faces_key = Some(key);
-            self.faces.clear();
+            self.faces_miss_at = self.faces_resources.is_none().then_some(now);
+            if key_changed || self.faces_resources.is_some() {
+                self.faces.clear();
+            }
         }
         if let Some(cached) = self.faces.get(uuid) {
             return cached.clone();
@@ -506,13 +531,15 @@ mod tests {
         let mut loads = 0usize;
         let px_263 = vec![[1, 2, 3, 255]; 64];
         let px_264 = vec![[9, 8, 7, 255]; 64];
+        let start = Instant::now();
 
-        // A missing runtime is cached as a miss without re-probing disk on redraws.
+        // A missing runtime is cached as a miss without re-probing disk within the miss TTL.
         let key_263 = "server:/srv/a|26.3|000";
-        for _ in 0..3 {
-            let face = servers.cached_face(
+        for offset in [0u64, 1, 1] {
+            let face = servers.cached_face_at(
                 key_263.into(),
                 "u1",
+                start + Duration::from_secs(offset),
                 || {
                     resolves += 1;
                     None
@@ -526,12 +553,52 @@ mod tests {
         }
         assert_eq!((resolves, loads), (1, 0));
 
-        // After invalidation, both hits and per-UUID misses stay cached for the same key.
-        servers.invalidate_faces();
-        for _ in 0..3 {
-            let miss = servers.cached_face(
+        // Past TTL with runtime still absent re-probes once and stays quiet until the next TTL.
+        for offset in [6u64, 7] {
+            let face = servers.cached_face_at(
                 key_263.into(),
                 "u1",
+                start + Duration::from_secs(offset),
+                || {
+                    resolves += 1;
+                    None
+                },
+                |_, _| {
+                    loads += 1;
+                    None
+                },
+            );
+            assert_eq!(face, None);
+        }
+        assert_eq!((resolves, loads), (2, 0));
+
+        // Past TTL after an external runtime setup re-probes once, clears stale misses and caches the hit.
+        for offset in [12u64, 13, 30] {
+            let face = servers.cached_face_at(
+                key_263.into(),
+                "u1",
+                start + Duration::from_secs(offset),
+                || {
+                    resolves += 1;
+                    Some(PathBuf::from("/res/26.3"))
+                },
+                |dir, _| {
+                    loads += 1;
+                    assert_eq!(dir, Path::new("/res/26.3"));
+                    Some(px_263.clone())
+                },
+            );
+            assert_eq!(face, Some(px_263.clone()));
+        }
+        assert_eq!((resolves, loads), (3, 1));
+
+        // After invalidation, both hits and per-UUID misses stay cached for the same key.
+        servers.invalidate_faces();
+        for offset in [31u64, 32, 40] {
+            let miss = servers.cached_face_at(
+                key_263.into(),
+                "u1",
+                start + Duration::from_secs(offset),
                 || {
                     resolves += 1;
                     Some(PathBuf::from("/res/26.3"))
@@ -543,12 +610,13 @@ mod tests {
             );
             assert_eq!(miss, None);
         }
-        assert_eq!((resolves, loads), (2, 1));
+        assert_eq!((resolves, loads), (4, 2));
 
-        for _ in 0..3 {
-            let hit = servers.cached_face(
+        for offset in [41u64, 42, 50] {
+            let hit = servers.cached_face_at(
                 key_263.into(),
                 "u2",
+                start + Duration::from_secs(offset),
                 || {
                     resolves += 1;
                     Some(PathBuf::from("/res/26.3"))
@@ -561,14 +629,15 @@ mod tests {
             );
             assert_eq!(hit, Some(px_263.clone()));
         }
-        assert_eq!((resolves, loads), (2, 2));
+        assert_eq!((resolves, loads), (4, 3));
 
         // Switching to a different server/runtime key re-resolves once and drops stale faces.
         let key_264 = "server:/srv/b|26.4|000";
-        for _ in 0..3 {
-            let hit = servers.cached_face(
+        for offset in [51u64, 52, 60] {
+            let hit = servers.cached_face_at(
                 key_264.into(),
                 "u2",
+                start + Duration::from_secs(offset),
                 || {
                     resolves += 1;
                     Some(PathBuf::from("/res/26.4"))
@@ -581,6 +650,6 @@ mod tests {
             );
             assert_eq!(hit, Some(px_264.clone()));
         }
-        assert_eq!((resolves, loads), (3, 3));
+        assert_eq!((resolves, loads), (5, 4));
     }
 }

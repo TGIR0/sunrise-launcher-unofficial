@@ -78,8 +78,12 @@ struct HostResources {
     folder: PathBuf,
 }
 
+pub fn has_server_program(tag: &str) -> bool {
+    backend::version_dir(tag).join(PROGRAM).is_file()
+}
+
 fn host_resources(tag: &str) -> Result<HostResources, SetUpError> {
-    if !backend::version_dir(tag).join(PROGRAM).is_file() {
+    if !has_server_program(tag) {
         return Err(SetUpError::Other(trf(
             "Sunrise {tag} has no server program. Install a newer game build first.",
             &[("tag", tag)],

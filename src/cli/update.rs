@@ -40,12 +40,57 @@ pub(super) fn resolve_cross_line_target(
     releases: &[Release],
     installed: &[String],
     known_nightly: Option<&str>,
-) -> Option<(String, bool)> {
+) -> Result<Option<(String, bool)>, Error> {
     if let Some(release) = backend::latest_for_line(line, channel, releases) {
         let needs_install = !installed.iter().any(|tag| tag == &release.tag);
-        return Some((release.tag.clone(), needs_install));
+        return Ok(Some((release.tag.clone(), needs_install)));
     }
-    installed_target_for_line(line, channel, installed, known_nightly).map(|tag| (tag, false))
+    Ok(installed_target_for_line(line, channel, installed, known_nightly)?.map(|tag| (tag, false)))
+}
+
+fn installed_nightly_for_line(
+    line: &instances::GameLine,
+    installed: &[String],
+    known_nightly: Option<&str>,
+) -> Result<Option<String>, Error> {
+    if let Some(known) = known_nightly.filter(|tag| {
+        instances::GameLine::of_tag(tag).as_ref() == Some(line)
+            && installed.iter().any(|t| t == tag)
+    }) {
+        return Ok(Some(known.to_owned()));
+    }
+    let dated: Vec<(&str, &str)> = installed
+        .iter()
+        .filter(|tag| {
+            instances::Channel::of_build(tag) == Some(instances::Channel::Nightly)
+                && instances::GameLine::of_tag(tag).as_ref() == Some(line)
+                && !sunrise_launcher::draft_releases::is_test_build(tag)
+        })
+        .filter_map(|tag| sunrise_launcher::nightly::date_of(tag).map(|date| (tag.as_str(), date)))
+        .collect();
+    let Some(newest_date) = dated.iter().map(|(_, date)| *date).max() else {
+        return Ok(None);
+    };
+    let mut tied: Vec<&str> = dated
+        .into_iter()
+        .filter(|(_, date)| *date == newest_date)
+        .map(|(tag, _)| tag)
+        .collect();
+    tied.sort_unstable();
+    tied.dedup();
+    if tied.len() > 1 {
+        let builds = tied.join(", ");
+        return Err(trf(
+            "Multiple Nightly builds for Minecraft {game} on {date} are installed ({builds}) and none is recorded as current. Choose one explicitly: sunrise-launcher switch <tag>",
+            &[
+                ("game", line.as_str()),
+                ("date", newest_date),
+                ("builds", &builds),
+            ],
+        )
+        .into());
+    }
+    Ok(tied.pop().map(str::to_owned))
 }
 
 fn installed_target_for_line(
@@ -53,25 +98,17 @@ fn installed_target_for_line(
     channel: instances::Channel,
     installed: &[String],
     known_nightly: Option<&str>,
-) -> Option<String> {
-    let nightly = || {
-        known_nightly
-            .filter(|tag| installed.iter().any(|t| t == tag))
-            .map(str::to_owned)
-            .or_else(|| {
-                instances::newest_installed_for_line(line, instances::Channel::Nightly, installed)
-                    .cloned()
-            })
-    };
+) -> Result<Option<String>, Error> {
     match channel {
-        instances::Channel::Nightly => nightly(),
+        instances::Channel::Nightly => installed_nightly_for_line(line, installed, known_nightly),
         instances::Channel::Stable => {
-            instances::newest_installed_for_line(line, channel, installed)
-                .cloned()
-                .or_else(nightly)
+            if let Some(stable) = instances::newest_installed_for_line(line, channel, installed) {
+                return Ok(Some(stable.clone()));
+            }
+            installed_nightly_for_line(line, installed, known_nightly)
         }
         instances::Channel::Dev => {
-            instances::newest_installed_for_line(line, channel, installed).cloned()
+            Ok(instances::newest_installed_for_line(line, channel, installed).cloned())
         }
     }
 }
@@ -117,31 +154,43 @@ fn is_newer_candidate(
 pub(super) fn resolve_same_line_update(
     line: &instances::GameLine,
     channel: instances::Channel,
+    pinned: bool,
     current_build: Option<&str>,
     releases: &[Release],
     installed: &[String],
     known_nightly: Option<&str>,
-) -> Option<(String, bool)> {
+) -> Result<Option<(String, bool)>, Error> {
+    if pinned {
+        return Ok(None);
+    }
     let remote = backend::latest_for_line(line, channel, releases);
-    let local = installed_target_for_line(line, channel, installed, known_nightly);
-    let (candidate, needs_install, from_remote, from_known_nightly) = match (remote, local) {
-        (Some(release), Some(local_tag))
-            if instances::Channel::of_build(&local_tag)
-                == instances::Channel::of_release(release)
-                && backend::compare_game_versions(&local_tag, &release.tag).is_gt() =>
-        {
-            let from_known = known_nightly == Some(local_tag.as_str());
-            (local_tag, false, false, from_known)
+    let (candidate, needs_install, from_remote, from_known_nightly) = match remote {
+        Some(release) => {
+            let local = installed_target_for_line(line, channel, installed, known_nightly)
+                .ok()
+                .flatten();
+            match local {
+                Some(local_tag)
+                    if instances::Channel::of_build(&local_tag)
+                        == instances::Channel::of_release(release)
+                        && backend::compare_game_versions(&local_tag, &release.tag).is_gt() =>
+                {
+                    let from_known = known_nightly == Some(local_tag.as_str());
+                    (local_tag, false, false, from_known)
+                }
+                _ => {
+                    let needs_install = !installed.iter().any(|tag| tag == &release.tag);
+                    (release.tag.clone(), needs_install, true, false)
+                }
+            }
         }
-        (Some(release), _) => {
-            let needs_install = !installed.iter().any(|tag| tag == &release.tag);
-            (release.tag.clone(), needs_install, true, false)
-        }
-        (None, Some(local_tag)) => {
-            let from_known = known_nightly == Some(local_tag.as_str());
-            (local_tag, false, false, from_known)
-        }
-        (None, None) => return None,
+        None => match installed_target_for_line(line, channel, installed, known_nightly)? {
+            Some(local_tag) => {
+                let from_known = known_nightly == Some(local_tag.as_str());
+                (local_tag, false, false, from_known)
+            }
+            None => return Ok(None),
+        },
     };
     let newer = match current_build {
         None => true,
@@ -153,7 +202,7 @@ pub(super) fn resolve_same_line_update(
             from_known_nightly,
         ),
     };
-    newer.then_some((candidate, needs_install))
+    Ok(newer.then_some((candidate, needs_install)))
 }
 
 fn scoped_update(
@@ -181,16 +230,17 @@ fn scoped_update(
             &releases,
             &installed,
             known_nightly,
-        )
+        )?
     } else {
         resolve_same_line_update(
             target_line,
             instance.channel,
+            instance.version.is_some(),
             current_build.as_deref(),
             &releases,
             &installed,
             known_nightly,
-        )
+        )?
     };
     if check {
         return scoped_check(
@@ -505,6 +555,13 @@ mod tests {
         }
     }
 
+    fn ok_target(result: Result<Option<(String, bool)>, Error>) -> Option<(String, bool)> {
+        match result {
+            Ok(target) => target,
+            Err(error) => panic!("unexpected error: {error}"),
+        }
+    }
+
     #[test]
     fn same_line_scoped_update_compares_against_committed_profile_build() {
         let root = tempfile::tempdir().unwrap();
@@ -520,53 +577,58 @@ mod tests {
         ];
 
         assert_eq!(
-            resolve_same_line_update(
+            ok_target(resolve_same_line_update(
                 &l263,
                 instances::Channel::Stable,
+                false,
                 current.as_deref(),
                 &catalogue,
                 &installed,
                 None,
-            ),
+            )),
             Some(("26.3-0.2.0".to_owned(), false))
         );
         assert_eq!(
-            resolve_same_line_update(
+            ok_target(resolve_same_line_update(
                 &l263,
                 instances::Channel::Stable,
+                false,
                 current.as_deref(),
                 &[],
                 &installed,
                 None,
-            ),
+            )),
             Some(("26.3-0.2.0".to_owned(), false))
         );
         assert_eq!(
-            resolve_same_line_update(
+            ok_target(resolve_same_line_update(
                 &l263,
                 instances::Channel::Stable,
+                false,
                 Some("26.3-0.2.0"),
                 &catalogue,
                 &installed,
                 None,
-            ),
+            )),
             None
         );
         assert_eq!(
-            resolve_same_line_update(
+            ok_target(resolve_same_line_update(
                 &l263,
                 instances::Channel::Stable,
+                false,
                 current.as_deref(),
                 &[release("26.3-0.3.0", false, None)],
                 &installed,
                 None,
-            ),
+            )),
             Some(("26.3-0.3.0".to_owned(), true))
         );
         assert_eq!(
-            resolve_same_line_update(
+            ok_target(resolve_same_line_update(
                 &l263,
                 instances::Channel::Stable,
+                false,
                 current.as_deref(),
                 &[release(
                     "nightly-26.3-2026-12-20-aaaaaaa",
@@ -575,13 +637,72 @@ mod tests {
                 )],
                 &["26.3-0.1.0".to_owned()],
                 None,
-            ),
+            )),
             None
         );
     }
 
     #[test]
-    fn offline_cross_line_nightly_tie_prefers_per_line_receipt_then_falls_back() {
+    fn same_line_scoped_update_preserves_pinned_profile() {
+        let l264 = instances::GameLine::parse("26.4").unwrap();
+        let installed = vec!["26.4-0.2.0".to_owned(), "26.4-0.1.0".to_owned()];
+        let catalogue = vec![
+            release("26.4-0.2.0", false, None),
+            release("26.4-0.1.0", false, None),
+        ];
+
+        assert_eq!(
+            ok_target(resolve_same_line_update(
+                &l264,
+                instances::Channel::Stable,
+                true,
+                Some("26.4-0.1.0"),
+                &catalogue,
+                &installed,
+                None,
+            )),
+            None
+        );
+        assert_eq!(
+            ok_target(resolve_same_line_update(
+                &l264,
+                instances::Channel::Stable,
+                true,
+                Some("26.4-0.1.0"),
+                &[],
+                &installed,
+                None,
+            )),
+            None
+        );
+        assert_eq!(
+            ok_target(resolve_same_line_update(
+                &l264,
+                instances::Channel::Stable,
+                true,
+                None,
+                &catalogue,
+                &installed,
+                None,
+            )),
+            None
+        );
+        assert_eq!(
+            ok_target(resolve_same_line_update(
+                &l264,
+                instances::Channel::Stable,
+                false,
+                Some("26.4-0.1.0"),
+                &catalogue,
+                &installed,
+                None,
+            )),
+            Some(("26.4-0.2.0".to_owned(), false))
+        );
+    }
+
+    #[test]
+    fn offline_cross_line_nightly_tie_prefers_per_line_receipt_else_errors() {
         let root = tempfile::tempdir().unwrap();
         let l264 = instances::GameLine::parse("26.4").unwrap();
         let installed = vec![
@@ -599,12 +720,79 @@ mod tests {
         assert_eq!(known, Some("nightly-26.4-2026-12-20-1111111"));
 
         assert_eq!(
-            resolve_cross_line_target(&l264, instances::Channel::Nightly, &[], &installed, known),
+            ok_target(resolve_cross_line_target(
+                &l264,
+                instances::Channel::Nightly,
+                &[],
+                &installed,
+                known,
+            )),
             Some(("nightly-26.4-2026-12-20-1111111".to_owned(), false))
         );
-        assert_eq!(
+        let err =
+            resolve_cross_line_target(&l264, instances::Channel::Nightly, &[], &installed, None)
+                .unwrap_err()
+                .to_string();
+        assert!(err.contains("nightly-26.4-2026-12-20-1111111"), "{err}");
+        assert!(err.contains("nightly-26.4-2026-12-20-fffffff"), "{err}");
+        assert!(err.contains("sunrise-launcher switch <tag>"), "{err}");
+    }
+
+    #[test]
+    fn offline_nightly_same_day_tie_without_receipt_returns_clear_error() {
+        let l264 = instances::GameLine::parse("26.4").unwrap();
+        let installed = vec![
+            "nightly-26.4-2026-12-20-1a2b3c4".to_owned(),
+            "nightly-26.4-2026-12-20-9f8e7d6".to_owned(),
+        ];
+
+        for result in [
             resolve_cross_line_target(&l264, instances::Channel::Nightly, &[], &installed, None),
-            Some(("nightly-26.4-2026-12-20-fffffff".to_owned(), false))
+            resolve_same_line_update(
+                &l264,
+                instances::Channel::Nightly,
+                false,
+                Some("nightly-26.4-2026-12-19-0000000"),
+                &[],
+                &installed,
+                None,
+            ),
+        ] {
+            let err = result.unwrap_err().to_string();
+            assert!(err.contains("nightly-26.4-2026-12-20-1a2b3c4"), "{err}");
+            assert!(err.contains("nightly-26.4-2026-12-20-9f8e7d6"), "{err}");
+            assert!(err.contains("sunrise-launcher switch <tag>"), "{err}");
+        }
+
+        let online = vec![release(
+            "nightly-26.4-2026-12-20-9f8e7d6",
+            true,
+            Some("nightly-26.4"),
+        )];
+        assert_eq!(
+            ok_target(resolve_same_line_update(
+                &l264,
+                instances::Channel::Nightly,
+                false,
+                Some("nightly-26.4-2026-12-20-1a2b3c4"),
+                &online,
+                &installed,
+                None,
+            )),
+            Some(("nightly-26.4-2026-12-20-9f8e7d6".to_owned(), false))
+        );
+
+        let mut with_newer = installed;
+        with_newer.push("nightly-26.4-2026-12-21-aaaaaaa".to_owned());
+        assert_eq!(
+            ok_target(resolve_cross_line_target(
+                &l264,
+                instances::Channel::Nightly,
+                &[],
+                &with_newer,
+                None,
+            )),
+            Some(("nightly-26.4-2026-12-21-aaaaaaa".to_owned(), false))
         );
     }
 
