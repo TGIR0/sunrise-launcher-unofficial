@@ -113,10 +113,12 @@ fn make_index(projects: Vec<Project>, revoked: Vec<Revoked>) -> Index {
             Build {
                 id: "26.3-0.1.0".into(),
                 commit: "a".repeat(40),
+                game: None,
             },
             Build {
                 id: "26.3-0.1.1".into(),
                 commit: "b".repeat(40),
+                game: None,
             },
         ],
         categories: vec![Category {

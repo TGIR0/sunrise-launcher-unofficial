@@ -683,6 +683,7 @@ fn a_failed_first_download_can_be_followed_by_a_mod_change_and_play() {
         asset: Some((crate::signed::asset_url(UNAVAILABLE, asset), 42)),
         prerelease: false,
         nightly: None,
+        target_commitish: None,
     })
     .unwrap();
     // Resume an already-verified choice and fail the actual archive request before staging.

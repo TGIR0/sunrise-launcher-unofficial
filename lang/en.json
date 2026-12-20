@@ -2768,5 +2768,7 @@
   "Horizon import failed: {error}": "Horizon import failed: {error}",
   "{a} and {b}": "{a} and {b}",
   "{a}, {b}, and {c}": "{a}, {b}, and {c}",
-  "{a}, {b}, {c}, and {d}": "{a}, {b}, {c}, and {d}"
+  "{a}, {b}, {c}, and {d}": "{a}, {b}, {c}, and {d}",
+  "Switching to a newer Minecraft version will irreversibly upgrade these worlds and they will not open on the older version again: {worlds}": "Switching to a newer Minecraft version will irreversibly upgrade these worlds and they will not open on the older version again: {worlds}",
+  "will be irreversibly upgraded for a newer Minecraft version": "will be irreversibly upgraded for a newer Minecraft version"
 }

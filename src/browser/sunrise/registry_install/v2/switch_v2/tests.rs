@@ -14,6 +14,7 @@ fn v2_profile_switch_refuses_pack_without_fetching_index() {
         work: dir.path().to_path_buf(),
         version: None,
         channel: Channel::Dev,
+        game_line: GameLine::legacy(),
         kind: InstanceKind::Pack,
         group: None,
         icon: None,
@@ -413,5 +414,30 @@ fn holding_a_staged_replacement_puts_back_its_archive_row_and_pin() {
             .map(|p| p.project_id.as_str())
             .collect::<Vec<_>>(),
         ["Other123"]
+    );
+}
+
+#[test]
+fn world_upgrade_question_formats_warning_and_keep_every_mod_still_asks_user() {
+    use crate::browser::sunrise::registry_install::SwitchPolicy;
+    use crate::worlds::switch::Question;
+
+    let question = SwitchQuestion {
+        build: "26.4-0.1.0".into(),
+        worlds: Question {
+            upgrade: vec!["Survival".into()],
+            ..Question::default()
+        },
+        held: Vec::new(),
+        unproved: Vec::new(),
+        reasons: BTreeMap::new(),
+        removed: Vec::new(),
+        wanted_left_out: Vec::new(),
+    };
+    assert!(question.needed());
+    assert_eq!(SwitchPolicy::KeepEveryMod.answer(&question), None);
+    assert_eq!(
+        question.world_lines(),
+        ["Survival: will be irreversibly upgraded for a newer Minecraft version."]
     );
 }

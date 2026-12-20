@@ -35,6 +35,7 @@ use std::{
     path::{Path, PathBuf},
     sync::Arc,
 };
+use sunrise_launcher_domain::GameLine;
 use sunrise_launcher_smod::index_v2::{FitVerdict, Index, Kind as V2Kind, Project, Release};
 
 /// Callbacks and pin directory override for v2 build switching.
@@ -258,9 +259,18 @@ pub(crate) fn switch_profile_build_v2_with(
         fetch_bytes,
         verify_release,
     )?;
-    if let (Some(_), Switched::Changed(active)) = (choice, &result) {
-        if let Some(committed) = active.build_choice() {
-            target.sync_build_choice(committed);
+    if let Switched::Changed(active) = &result {
+        if choice.is_some() {
+            if let Some(committed) = active.build_choice() {
+                target.sync_build_choice(committed);
+            }
+        }
+        if let Some(line) = GameLine::of_tag(active.base()) {
+            if let Err(error) = crate::instances::edit(target.id(), |meta| {
+                meta.game_line = Some(line);
+            }) {
+                crate::elog!("Sunrise: instances.json is not saved: {error}");
+            }
         }
     }
     Ok(result)
@@ -638,6 +648,10 @@ fn switch_build_v2_edit(
     }
 
     let resources = edit.switch_resources()?;
+    let current_line = edit
+        .current()
+        .and_then(|active| GameLine::of_tag(active.base()));
+    let target_line = GameLine::of_tag(tag);
     let mut order = None;
     let mut compare = |commit: &str| {
         order
@@ -654,6 +668,8 @@ fn switch_build_v2_edit(
         },
         Some(TargetAge {
             data_version: backend::prepared_world_version(&resources),
+            current_line,
+            target_line,
             compare_saved: &mut compare,
         }),
     )?;

@@ -79,6 +79,7 @@ pub(super) fn request(home: &Path, id: &str, target: &str) -> Request {
         group: None,
         version: None,
         channel: Default::default(),
+        game_line: instances::GameLine::legacy(),
         native_profile: Default::default(),
         played: Default::default(),
         last_played: None,

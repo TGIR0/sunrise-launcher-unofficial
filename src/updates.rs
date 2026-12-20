@@ -675,6 +675,7 @@ mod tests {
             asset: None,
             prerelease: false,
             nightly: None,
+            target_commitish: None,
         }
     }
 

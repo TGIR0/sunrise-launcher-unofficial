@@ -1,12 +1,10 @@
 //! Installed game builds, separate from the launcher's disposable downloads.
-use super::{
-    in_use, installed, is_game_tag, play_installations, play_installations_until, version_dir,
-    Release, Settings,
-};
+use super::{in_use, installed, installed_until, version_dir, versions_dir, Release, Settings};
 use crate::cache_cleanup::{self, Error};
 use crate::i18n::{tr, trf};
 use crate::storage::Cancel;
 use crate::{instances, native_mods, nightly};
+use std::collections::BTreeMap;
 use std::{fs, path::Path};
 
 pub(super) const KEEP_NEWEST: usize = 2;
@@ -60,17 +58,20 @@ fn old_downloads<'a>(
     keep: usize,
     downloaded: impl Fn(&str) -> bool + 'a,
 ) -> impl Iterator<Item = &'a String> + 'a {
-    let (mut stable, mut nightlies) = (0, 0);
+    let mut counts: BTreeMap<instances::GameLine, [usize; 3]> = BTreeMap::new();
     installed.iter().filter(move |tag| {
-        if is_game_tag(tag) {
-            stable += 1;
-            stable > keep
-        } else if nightly::date_of(tag).is_some() && downloaded(tag) {
-            nightlies += 1;
-            nightlies > keep
-        } else {
-            false
-        }
+        let Some(line) = instances::GameLine::of_tag(tag) else {
+            return false;
+        };
+        let slot = match instances::Channel::of_build(tag) {
+            Some(instances::Channel::Stable) => 0,
+            Some(instances::Channel::Nightly) if downloaded(tag) => 1,
+            Some(instances::Channel::Dev) if downloaded(tag) => 2,
+            _ => return false,
+        };
+        let seen = &mut counts.entry(line).or_insert([0; 3])[slot];
+        *seen += 1;
+        *seen > keep
     })
 }
 
@@ -103,23 +104,30 @@ pub struct Build {
 
 fn profile_user<'a>(
     profiles: &'a [instances::Instance],
+    versions: &Path,
     installed: &[String],
     selected: Option<&String>,
-    nightly: Option<&String>,
     releases: &[Release],
     tag: &str,
 ) -> Option<&'a instances::Instance> {
-    let selected = selected.filter(|tag| installed.contains(tag));
+    let selected = selected.and_then(|s| installed.iter().find(|t| *t == s));
     profiles.iter().find(|profile| {
         profile
             .version
             .as_ref()
             .or_else(|| {
-                crate::instances::play_target(
+                let line_nightly = nightly::known_install_for_line(
+                    versions,
+                    &profile.game_line,
+                    installed,
+                    selected,
+                );
+                instances::play_target_for_line(
+                    &profile.game_line,
                     profile.channel,
                     releases,
                     installed,
-                    nightly,
+                    line_nightly,
                     selected,
                 )
             })
@@ -132,10 +140,11 @@ fn profile_user<'a>(
 pub(crate) fn require_unpinned_by_profiles(tag: &str) -> Result<(), Error> {
     let settings = Settings::load();
     let selected = settings.selected.as_ref();
-    let (installed, nightly) = play_installations(selected.map(String::as_str));
+    let versions = versions_dir();
+    let installed = installed();
     let profiles = instances::list_for_storage().map_err(|_| Error::UnprovenReferences)?;
     if selected.is_some_and(|v| v.eq_ignore_ascii_case(tag))
-        || profile_user(&profiles, &installed, selected, nightly.as_ref(), &[], tag).is_some()
+        || profile_user(&profiles, &versions, &installed, selected, &[], tag).is_some()
     {
         return Err(Error::ReferencedProfile);
     }
@@ -153,7 +162,8 @@ pub fn inventory_until(releases: &[Release], cancel: &Cancel) -> Option<Vec<Buil
     }
     let settings = Settings::load();
     let selected = settings.selected.as_ref();
-    let (installed, nightly) = play_installations_until(selected.map(String::as_str), cancel)?;
+    let versions = versions_dir();
+    let installed = installed_until(cancel)?;
     let profiles = match instances::list_for_storage_until(cancel) {
         Ok(Some(profiles)) => Ok(profiles),
         Ok(None) => return None,
@@ -170,15 +180,8 @@ pub fn inventory_until(releases: &[Release], cancel: &Cancel) -> Option<Vec<Buil
             return None;
         }
         let in_use = match &profiles {
-            Ok(profiles) => profile_user(
-                profiles,
-                &installed,
-                selected,
-                nightly.as_ref(),
-                releases,
-                tag,
-            )
-            .map(|profile| InUse::Profile(profile.name.clone())),
+            Ok(profiles) => profile_user(profiles, &versions, &installed, selected, releases, tag)
+                .map(|profile| InUse::Profile(profile.name.clone())),
             Err(_) => Some(InUse::ProfileReference),
         }
         .or_else(|| {
@@ -351,7 +354,8 @@ fn delete(
     let deletion = cache_cleanup::delete_version_checked(&path, || {
         let settings = Settings::load();
         let selected = settings.selected.as_ref();
-        let (installed, nightly) = play_installations(selected.map(String::as_str));
+        let versions = versions_dir();
+        let installed = installed();
         if !installed.iter().any(|v| v == tag)
             || (automatic && (!settings.auto_prune() || !auto_downloaded(&path)))
             || (old_only
@@ -364,15 +368,7 @@ fn delete(
             return Err(Error::Busy);
         }
         if (!allow_selected && selected.is_some_and(|v| v.eq_ignore_ascii_case(tag)))
-            || profile_user(
-                &profiles,
-                &installed,
-                selected,
-                nightly.as_ref(),
-                releases,
-                tag,
-            )
-            .is_some()
+            || profile_user(&profiles, &versions, &installed, selected, releases, tag).is_some()
         {
             return Err(Error::ReferencedProfile);
         }
@@ -454,6 +450,50 @@ mod tests {
             .map(String::as_str)
             .collect();
         assert_eq!(old, ["nightly-2026-11-19-ccccccc", "26.3-0.1.8"]);
+    }
+
+    #[test]
+    fn old_downloads_keeps_keep_newest_per_game_line_and_channel() {
+        let installed = [
+            // 26.4.1 Stable (3 installs -> keep 2, evict oldest)
+            "26.4.1-0.3.0",
+            "26.4.1-0.2.0",
+            "26.4.1-0.1.0",
+            // 26.4 Stable (2 installs -> keep both, never evicted by 26.4.1)
+            "26.4-0.2.0",
+            "26.4-0.1.0",
+            // 26.3 Stable (3 installs -> keep 2, evict oldest)
+            "26.3-0.3.0",
+            "26.3-0.2.0",
+            "26.3-0.1.0",
+            // 26.4 Nightly (3 downloaded -> keep 2, evict oldest)
+            "nightly-26.4-2026-12-22-aaaaaaa",
+            "nightly-26.4-2026-12-21-bbbbbbb",
+            "nightly-26.4-2026-12-20-ccccccc",
+            // 26.3 Nightly (2 downloaded -> keep both, never evicted by 26.4)
+            "nightly-26.3-2026-12-22-ddddddd",
+            "nightly-2026-12-21-eeeeeee",
+            // 26.4 Dev (3 downloaded -> keep 2, evict oldest)
+            "dev-26.4-2026-12-22-1111111",
+            "dev-26.4-2026-12-21-2222222",
+            "dev-26.4-2026-12-20-3333333",
+            // 26.3 Dev (2 downloaded -> keep both)
+            "dev-2026-12-22-4444444",
+            "dev-2026-12-21-5555555",
+        ]
+        .map(String::from);
+        let old: Vec<_> = old_downloads(&installed, KEEP_NEWEST, |_| true)
+            .map(String::as_str)
+            .collect();
+        assert_eq!(
+            old,
+            [
+                "26.4.1-0.1.0",
+                "26.3-0.1.0",
+                "nightly-26.4-2026-12-20-ccccccc",
+                "dev-26.4-2026-12-20-3333333",
+            ]
+        );
     }
 
     #[test]

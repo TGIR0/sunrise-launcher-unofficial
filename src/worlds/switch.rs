@@ -2,6 +2,7 @@
 use super::{lock_reviewed, review_risk, ReviewedWorldLocks, SuspectMods};
 use crate::i18n::{tr, trf};
 use std::{cmp::Ordering, path::Path};
+use sunrise_launcher_domain::GameLine;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WorldRisk {
@@ -13,12 +14,16 @@ pub struct WorldRisk {
 pub struct Question {
     pub affected: Vec<WorldRisk>,
     pub newer: Vec<String>,
+    pub upgrade: Vec<String>,
     pub unknown_order: Vec<String>,
 }
 
 impl Question {
     pub fn needed(&self) -> bool {
-        !self.affected.is_empty() || !self.newer.is_empty() || !self.unknown_order.is_empty()
+        !self.affected.is_empty()
+            || !self.newer.is_empty()
+            || !self.upgrade.is_empty()
+            || !self.unknown_order.is_empty()
     }
 
     pub fn lines(&self) -> Vec<String> {
@@ -36,6 +41,12 @@ impl Question {
             out.push(trf(
                 "These worlds were last played on a newer game: {worlds}",
                 &[("worlds", &self.newer.join(", "))],
+            ));
+        }
+        if !self.upgrade.is_empty() {
+            out.push(trf(
+                "Switching to a newer Minecraft version will irreversibly upgrade these worlds and they will not open on the older version again: {worlds}",
+                &[("worlds", &self.upgrade.join(", "))],
             ));
         }
         if !self.unknown_order.is_empty() {
@@ -58,25 +69,42 @@ pub(crate) struct Fence {
 enum Age {
     NotNewer,
     Newer,
+    Upgrade,
     Unknown,
 }
 
 pub(crate) struct TargetAge<'a> {
     pub data_version: Option<i32>,
+    pub current_line: Option<GameLine>,
+    pub target_line: Option<GameLine>,
     pub compare_saved: &'a mut dyn FnMut(&str) -> Option<Ordering>,
 }
 
-/// Compare world format first. Only equal known formats ask for full signed build evidence.
-fn age(saved: Option<i32>, target: Option<i32>, compare: impl FnOnce() -> Option<Ordering>) -> Age {
-    let order = match (saved, target) {
-        (Some(a), Some(b)) if a == b => compare(),
-        (Some(a), Some(b)) => Some(a.cmp(&b)),
-        _ => None,
-    };
-    match order {
-        Some(Ordering::Greater) => Age::Newer,
-        Some(_) => Age::NotNewer,
-        None => Age::Unknown,
+/// Compare world format first, then Minecraft game lines, then signed build order on the same line.
+fn age(
+    saved: Option<i32>,
+    target: Option<i32>,
+    current_line: Option<&GameLine>,
+    target_line: Option<&GameLine>,
+    compare: impl FnOnce() -> Option<Ordering>,
+) -> Age {
+    match (saved, target) {
+        (Some(a), Some(b)) if a > b => Age::Newer,
+        (Some(a), Some(b)) if a < b => Age::Upgrade,
+        (Some(_), Some(_)) => match (current_line, target_line) {
+            (Some(cur), Some(tgt)) if tgt > cur => Age::Upgrade,
+            (Some(cur), Some(tgt)) if tgt < cur => Age::Newer,
+            _ => match compare() {
+                Some(Ordering::Greater) => Age::Newer,
+                Some(_) => Age::NotNewer,
+                None => Age::Unknown,
+            },
+        },
+        _ => match (current_line, target_line) {
+            (Some(cur), Some(tgt)) if tgt > cur => Age::Upgrade,
+            (Some(cur), Some(tgt)) if tgt < cur => Age::Newer,
+            _ => Age::Unknown,
+        },
     }
 }
 
@@ -125,13 +153,20 @@ impl Fence {
                 });
             }
             if let Some(target) = &mut target {
-                match age(world.data_version, target.data_version, || {
-                    world
-                        .saved_commit
-                        .as_deref()
-                        .and_then(&mut target.compare_saved)
-                }) {
+                match age(
+                    world.data_version,
+                    target.data_version,
+                    target.current_line.as_ref(),
+                    target.target_line.as_ref(),
+                    || {
+                        world
+                            .saved_commit
+                            .as_deref()
+                            .and_then(&mut target.compare_saved)
+                    },
+                ) {
                     Age::Newer => question.newer.push(world.name.clone()),
+                    Age::Upgrade => question.upgrade.push(world.name.clone()),
                     Age::Unknown => question.unknown_order.push(world.name.clone()),
                     Age::NotNewer => {}
                 }
@@ -203,6 +238,8 @@ mod tests {
             |_| "Lost Content",
             Some(TargetAge {
                 data_version: Some(8),
+                current_line: None,
+                target_line: None,
                 compare_saved: &mut |saved| {
                     assert_eq!(saved, commit);
                     Some(Ordering::Greater)
@@ -256,17 +293,112 @@ mod tests {
 
     #[test]
     fn world_format_wins_then_equal_formats_need_comparable_build_order() {
-        assert_eq!(age(Some(8), Some(7), || unreachable!()), Age::Newer);
-        assert_eq!(age(Some(6), Some(7), || unreachable!()), Age::NotNewer);
         assert_eq!(
-            age(Some(8), Some(8), || Some(Ordering::Greater)),
+            age(Some(8), Some(7), None, None, || unreachable!()),
             Age::Newer
         );
         assert_eq!(
-            age(Some(8), Some(8), || Some(Ordering::Equal)),
+            age(Some(6), Some(7), None, None, || unreachable!()),
+            Age::Upgrade
+        );
+        assert_eq!(
+            age(Some(8), Some(8), None, None, || Some(Ordering::Greater)),
+            Age::Newer
+        );
+        assert_eq!(
+            age(Some(8), Some(8), None, None, || Some(Ordering::Equal)),
             Age::NotNewer
         );
-        assert_eq!(age(Some(8), Some(8), || None), Age::Unknown);
-        assert_eq!(age(None, Some(8), || unreachable!()), Age::Unknown);
+        assert_eq!(age(Some(8), Some(8), None, None, || None), Age::Unknown);
+        assert_eq!(
+            age(None, Some(8), None, None, || unreachable!()),
+            Age::Unknown
+        );
+    }
+
+    #[test]
+    fn cross_version_world_upgrade_warns_irreversibly_and_same_line_stays_silent() {
+        let line_26_3 = GameLine::parse("26.3").unwrap();
+        let line_26_4 = GameLine::parse("26.4").unwrap();
+        let line_26_4_1 = GameLine::parse("26.4.1").unwrap();
+        let commit = "1234567890123456789012345678901234567890";
+
+        let home = tempfile::tempdir().unwrap();
+        write_world(
+            home.path(),
+            "Survival",
+            4700,
+            Tag::compound([("LastSavedCommit", Tag::String(commit.into()))]),
+        );
+
+        let (_, upgrade_26_4) = Fence::hold(
+            home.path(),
+            SuspectMods::new(),
+            |_| "",
+            Some(TargetAge {
+                data_version: Some(4800),
+                current_line: Some(line_26_3.clone()),
+                target_line: Some(line_26_4.clone()),
+                compare_saved: &mut |_| unreachable!(),
+            }),
+        )
+        .unwrap();
+        assert_eq!(upgrade_26_4.upgrade, ["Survival"]);
+        assert!(upgrade_26_4.needed());
+        assert!(upgrade_26_4
+            .lines()
+            .iter()
+            .any(|line| line.contains("irreversibly upgrade") && line.contains("Survival")));
+
+        assert_eq!(
+            age(
+                Some(4800),
+                Some(4801),
+                Some(&line_26_4),
+                Some(&line_26_4_1),
+                || unreachable!()
+            ),
+            Age::Upgrade
+        );
+        assert_eq!(
+            age(
+                Some(4800),
+                Some(4800),
+                Some(&line_26_4),
+                Some(&line_26_4_1),
+                || unreachable!()
+            ),
+            Age::Upgrade
+        );
+        assert_eq!(
+            age(
+                Some(4800),
+                Some(4800),
+                Some(&line_26_4),
+                Some(&line_26_3),
+                || unreachable!()
+            ),
+            Age::Newer
+        );
+
+        let (_, same_line) = Fence::hold(
+            home.path(),
+            SuspectMods::new(),
+            |_| "",
+            Some(TargetAge {
+                data_version: Some(4700),
+                current_line: Some(line_26_3.clone()),
+                target_line: Some(line_26_3),
+                compare_saved: &mut |saved| {
+                    assert_eq!(saved, commit);
+                    Some(Ordering::Less)
+                },
+            }),
+        )
+        .unwrap();
+        assert!(same_line.upgrade.is_empty());
+        assert!(same_line.newer.is_empty());
+        assert!(same_line.unknown_order.is_empty());
+        assert!(!same_line.needed());
     }
 }

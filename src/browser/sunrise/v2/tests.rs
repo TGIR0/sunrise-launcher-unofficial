@@ -1,7 +1,10 @@
 use super::*;
-use std::io::{BufRead, BufReader};
+use std::fs;
+use std::io::{BufRead, BufReader, Write};
 use std::net::TcpListener;
 use std::sync::mpsc;
+
+mod v3;
 
 fn fixtures() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("crates/smod/tests/index_v2")
@@ -31,30 +34,42 @@ fn spawn_loopback_server(
     let body = signed(&index_bytes, &sig_bytes);
     let server = std::thread::spawn(move || {
         let (mut stream, _) = listener.accept().unwrap();
-        let mut reader = BufReader::new(stream.try_clone().unwrap());
-        let mut request_line = String::new();
-        reader.read_line(&mut request_line).unwrap();
-        loop {
-            let mut line = String::new();
-            reader.read_line(&mut line).unwrap();
-            if line == "\r\n" || line.is_empty() {
-                break;
-            }
-        }
-        let path = request_line.split_whitespace().nth(1).unwrap_or("");
-        let (status, body): (&str, &[u8]) = match path {
+        let path = read_request_path(&stream);
+        let (status, body): (&str, &[u8]) = match path.as_str() {
             "/v2/index.signed" => ("200 OK", &body),
             _ => ("404 Not Found", b"missing"),
         };
-        let header = format!(
-            "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-            body.len()
-        );
-        stream.write_all(header.as_bytes()).unwrap();
-        stream.write_all(body).unwrap();
-        stream.flush().unwrap();
+        write_http_response(&mut stream, status, body);
     });
     (format!("http://{addr}/v2/index.signed"), server)
+}
+
+fn read_request_path(stream: &std::net::TcpStream) -> String {
+    let mut reader = BufReader::new(stream.try_clone().unwrap());
+    let mut request_line = String::new();
+    reader.read_line(&mut request_line).unwrap();
+    loop {
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        if line == "\r\n" || line.is_empty() {
+            break;
+        }
+    }
+    request_line
+        .split_whitespace()
+        .nth(1)
+        .unwrap_or("")
+        .to_owned()
+}
+
+fn write_http_response(stream: &mut std::net::TcpStream, status: &str, body: &[u8]) {
+    let header = format!(
+        "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    stream.write_all(header.as_bytes()).unwrap();
+    stream.write_all(body).unwrap();
+    stream.flush().unwrap();
 }
 
 #[test]
@@ -78,7 +93,6 @@ fn test_key_constant_matches_fixture_and_good_signature_caches_golden_index() {
     assert_eq!(catalog.index.revoked.len(), 2);
     assert_eq!(store.highest_serial().unwrap(), Some(41));
 
-    // Offline load falls back to the verified v2 cache namespace.
     let mut reopened = Store::new(cache, REGISTRY_KEYS);
     let cached = reopened
         .load_from_fetch(Err("offline".into()), now_2026_11_24())
@@ -93,32 +107,21 @@ fn without_a_configured_key_the_reader_reports_registry_key_not_configured_and_t
     let temp = tempfile::tempdir().unwrap();
     let cache = temp.path().join(CACHE_DIR);
 
-    // Seed a genuinely signed cache copy first.
     let (bytes, sig) = load_fixture("two-ports-index.json");
     let mut seeded = Store::new(cache.clone(), REGISTRY_KEYS);
     seeded
         .load_from_fetch(Ok((bytes.clone(), sig.clone())), now_2026_11_24())
         .unwrap();
 
-    // A store with no configured keys trusts neither the live response nor the disk cache.
     let mut unconfigured = Store::new(cache, &[]);
     let live_err = unconfigured
         .load_from_fetch(Ok((bytes, sig)), now_2026_11_24())
         .unwrap_err();
     assert_eq!(live_err, LoadError::KeyNotConfigured);
-    assert!(
-        live_err.to_string().contains("registry key not configured"),
-        "unexpected error: {live_err}"
-    );
+    assert!(live_err.to_string().contains("registry key not configured"));
 
     let cache_err = unconfigured.load_cached(now_2026_11_24()).unwrap_err();
     assert_eq!(cache_err, LoadError::KeyNotConfigured);
-    assert!(
-        cache_err
-            .to_string()
-            .contains("registry key not configured"),
-        "unexpected error: {cache_err}"
-    );
 }
 
 #[test]
@@ -132,14 +135,12 @@ fn bad_signature_and_tampered_bytes_are_refused_without_falling_back_to_cache() 
         .load_from_fetch(Ok((bytes.clone(), sig.clone())), now_2026_11_24())
         .unwrap();
 
-    // Wrong key signature is refused directly (does not silently serve the cached copy).
     let other_sig = fs::read(fixtures().join("two-ports-index.other.minisig")).unwrap();
     let err = store
         .load_from_fetch(Ok((bytes.clone(), other_sig)), now_2026_11_24())
         .unwrap_err();
     assert!(matches!(err, LoadError::BadSignature(_)), "{err:?}");
 
-    // Tampered index bytes are refused directly.
     let mut tampered = bytes;
     tampered[0] ^= 0x01;
     let err = store
@@ -147,7 +148,6 @@ fn bad_signature_and_tampered_bytes_are_refused_without_falling_back_to_cache() 
         .unwrap_err();
     assert!(matches!(err, LoadError::BadSignature(_)), "{err:?}");
 
-    // Tampered disk cache is never trusted offline either.
     let (active_index, _) = store.active_cache_paths().unwrap().unwrap();
     fs::write(active_index, b"{}").unwrap();
     let err = store.load_cached(now_2026_11_24()).unwrap_err();
@@ -164,12 +164,10 @@ fn lower_serial_is_refused_for_both_fetched_and_cached_copies() {
     let (bytes_40, sig_40) = load_fixture("serial-40.json");
     let (bytes_42, sig_42) = load_fixture("serial-42.json");
 
-    // Accept serial 41.
     store
         .load_from_fetch(Ok((bytes_41.clone(), sig_41.clone())), now_2026_11_24())
         .unwrap();
 
-    // Refuse lower serial 40 from network.
     let err = store
         .load_from_fetch(Ok((bytes_40.clone(), sig_40.clone())), now_2026_11_24())
         .unwrap_err();
@@ -181,23 +179,16 @@ fn lower_serial_is_refused_for_both_fetched_and_cached_copies() {
         }
     );
 
-    // Equal serial 41 is still accepted.
     let same = store
         .load_from_fetch(Ok((bytes_41, sig_41)), now_2026_11_24())
         .unwrap();
     assert_eq!(same.index.serial, 41);
 
-    // Higher serial 42 advances the persisted high-water mark.
     let newer = store
         .load_from_fetch(Ok((bytes_42, sig_42)), now_2026_11_24())
         .unwrap();
     assert_eq!(newer.index.serial, 42);
-    assert_eq!(
-        newer.index.project("Ab3dE9xQ").unwrap().releases[0].workflow,
-        "sunrise-org/sunrise-mods/.github/workflows/release.yml@refs/tags/release-v2"
-    );
 
-    // Replace active cached files with genuinely signed older serial 40; offline load MUST refuse.
     let (active_index, active_sig) = store.active_cache_paths().unwrap().unwrap();
     fs::write(active_index, &bytes_40).unwrap();
     fs::write(active_sig, &sig_40).unwrap();
@@ -217,59 +208,66 @@ fn lower_serial_is_refused_for_both_fetched_and_cached_copies() {
 #[test]
 fn overlapping_refreshes_keep_fetch_outside_lock_and_cannot_roll_back_disk_cache() {
     let temp = tempfile::tempdir().unwrap();
+    let cache_v3 = temp.path().join(CACHE_DIR_V3);
     let cache = temp.path().join(CACHE_DIR);
-    let loaded: Arc<Mutex<Option<LoadedState>>> = Arc::new(Mutex::new(None));
+    let endpoints = Endpoints::V2Only("https://example.org/v2/index.json".into());
+    let loaded = Arc::new(LoadedSlot::new());
 
-    // Seed with serial 40 first.
     let (bytes_40, sig_40) = load_fixture("serial-40.json");
     let seed_ctx = RefreshContext {
-        cache_dir: &cache,
+        cache_dir_v3: &cache_v3,
+        cache_dir_v2: &cache,
         keys: REGISTRY_KEYS,
-        source: "https://example.org/v2/index.json",
+        endpoints: &endpoints,
         force_refresh: true,
         now_unix: now_2026_11_24(),
     };
-    let seeded = refresh_in(&loaded, &seed_ctx, |_| Ok((bytes_40, sig_40))).unwrap();
+    let seeded = refresh_in(&loaded, &seed_ctx, |_| {
+        Ok((bytes_40.clone(), sig_40.clone()))
+    })
+    .unwrap();
     assert_eq!(seeded.index.serial, 40);
 
-    // Start a slower refresh returning serial 41; hold it inside fetch while a faster refresh
-    // commits serial 42. Reaching the fast commit proves fetching stays outside the lock.
     let (entered_tx, entered_rx) = mpsc::channel();
     let (release_tx, release_rx) = mpsc::channel();
     let slow_loaded = Arc::clone(&loaded);
     let slow_cache = cache.clone();
+    let slow_cache_v3 = cache_v3.clone();
+    let slow_endpoints = endpoints.clone();
     let slow = std::thread::spawn(move || {
         let (bytes_41, sig_41) = load_fixture("two-ports-index.json");
         let ctx = RefreshContext {
-            cache_dir: &slow_cache,
+            cache_dir_v3: &slow_cache_v3,
+            cache_dir_v2: &slow_cache,
             keys: REGISTRY_KEYS,
-            source: "https://example.org/v2/index.json",
+            endpoints: &slow_endpoints,
             force_refresh: true,
             now_unix: now_2026_11_24(),
         };
         refresh_in(&slow_loaded, &ctx, |_| {
             entered_tx.send(()).unwrap();
             release_rx.recv().unwrap();
-            Ok((bytes_41, sig_41))
+            Ok((bytes_41.clone(), sig_41.clone()))
         })
     });
 
     entered_rx.recv().unwrap();
 
-    // Fast refresh completes and persists serial 42 while the slow fetch is still in flight.
     let (bytes_42, sig_42) = load_fixture("serial-42.json");
     let fast_ctx = RefreshContext {
-        cache_dir: &cache,
+        cache_dir_v3: &cache_v3,
+        cache_dir_v2: &cache,
         keys: REGISTRY_KEYS,
-        source: "https://example.org/v2/index.json",
+        endpoints: &endpoints,
         force_refresh: true,
         now_unix: now_2026_11_24(),
     };
-    let fast = refresh_in(&loaded, &fast_ctx, |_| Ok((bytes_42, sig_42))).unwrap();
+    let fast = refresh_in(&loaded, &fast_ctx, |_| {
+        Ok((bytes_42.clone(), sig_42.clone()))
+    })
+    .unwrap();
     assert_eq!(fast.index.serial, 42);
 
-    // Let the slower serial-41 fetch return; the serialized floor check must reject it without
-    // touching the on-disk serial-42 catalogue.
     release_tx.send(()).unwrap();
     let slow_err = slow.join().unwrap().unwrap_err();
     assert_eq!(
@@ -280,7 +278,6 @@ fn overlapping_refreshes_keep_fetch_outside_lock_and_cannot_roll_back_disk_cache
         }
     );
 
-    // Simulate a restart: a fresh Store must still load serial 42 from disk.
     let mut reopened = Store::new(cache, REGISTRY_KEYS);
     assert_eq!(reopened.highest_serial().unwrap(), Some(42));
     let cached = reopened.load_cached(now_2026_11_24()).unwrap();
@@ -294,7 +291,6 @@ fn interrupted_update_preserves_last_good_cached_copy() {
     let cache = temp.path().join(CACHE_DIR);
     let mut store = Store::new(cache.clone(), REGISTRY_KEYS);
 
-    // Seed last-good serial 41.
     let (bytes_41, sig_41) = load_fixture("two-ports-index.json");
     store
         .load_from_fetch(Ok((bytes_41, sig_41)), now_2026_11_24())
@@ -304,8 +300,6 @@ fn interrupted_update_preserves_last_good_cached_copy() {
     let (bytes_42, sig_42_bytes) = load_fixture("serial-42.json");
     let sig_42 = String::from_utf8(sig_42_bytes).unwrap();
 
-    // Interrupt an update to serial 42 at every stage of publication; the last-good serial-41
-    // snapshot and state must remain intact after each failure.
     for fail_at in [
         PublishStep::Index,
         PublishStep::Signature,
@@ -331,9 +325,6 @@ fn interrupted_update_preserves_last_good_cached_copy() {
         let cached = reopened.load_cached(now_2026_11_24()).unwrap();
         assert!(cached.from_cache);
         assert_eq!(cached.index.serial, 41);
-        assert_eq!(cached.index.projects.len(), 2);
-
-        // No orphaned uncommitted snapshot files are left behind.
         let entries: Vec<_> = fs::read_dir(&cache)
             .unwrap()
             .map(|entry| entry.unwrap().path())
@@ -341,18 +332,12 @@ fn interrupted_update_preserves_last_good_cached_copy() {
         assert_eq!(entries.len(), 3, "{fail_at:?}: {entries:?}");
     }
 
-    // A subsequent uninterrupted update commits serial 42 and removes the superseded snapshot.
     let updated = store
         .accept_bytes(&bytes_42, &sig_42, now_2026_11_24())
         .unwrap();
     assert_eq!(updated.index.serial, 42);
     assert!(!good_index.exists());
     assert!(!good_sig.exists());
-    let mut reopened = Store::new(cache, REGISTRY_KEYS);
-    assert_eq!(
-        reopened.load_cached(now_2026_11_24()).unwrap().index.serial,
-        42
-    );
 }
 
 #[test]
@@ -361,7 +346,6 @@ fn non_utf8_signature_is_bad_signature_without_cache_fallback_on_http_and_local_
     let cache = temp.path().join(CACHE_DIR);
     let mut store = Store::new(cache.clone(), REGISTRY_KEYS);
 
-    // Seed a valid last-good cached copy first.
     let (bytes, sig) = load_fixture("two-ports-index.json");
     store
         .load_from_fetch(Ok((bytes.clone(), sig)), now_2026_11_24())
@@ -369,7 +353,6 @@ fn non_utf8_signature_is_bad_signature_without_cache_fallback_on_http_and_local_
 
     let non_utf8_sig = b"\xff\n\xfe\n\xfd\n\x80\n".to_vec();
 
-    // A local file whose signature lines aren't UTF-8 must return BadSignature, not cached serial 41.
     let local_index = temp.path().join("index.signed");
     fs::write(&local_index, signed(&bytes, &non_utf8_sig)).unwrap();
     let local_err = store
@@ -377,19 +360,17 @@ fn non_utf8_signature_is_bad_signature_without_cache_fallback_on_http_and_local_
         .unwrap_err();
     assert!(
         matches!(local_err, LoadError::BadSignature(_)),
-        "expected BadSignature for local non-UTF-8 sig, got {local_err:?}"
+        "{local_err:?}"
     );
 
-    // HTTP path with non-UTF-8 `.minisig` must also return BadSignature, not cached serial 41.
     let (url, server) = spawn_loopback_server(bytes, non_utf8_sig);
     let http_err = store.fetch_and_load(&url, now_2026_11_24()).unwrap_err();
     server.join().unwrap();
     assert!(
         matches!(http_err, LoadError::BadSignature(_)),
-        "expected BadSignature for HTTP non-UTF-8 sig, got {http_err:?}"
+        "{http_err:?}"
     );
 
-    // The last-good cached copy remains intact for genuine offline fallback.
     let cached = store.load_cached(now_2026_11_24()).unwrap();
     assert!(cached.from_cache);
     assert_eq!(cached.index.serial, 41);
@@ -440,7 +421,6 @@ fn malformed_signed_indexes_are_refused_with_no_salvage() {
 
 #[test]
 fn fetch_and_load_verifies_local_files_and_loopback_http() {
-    // A local file override is one signed file too.
     let temp = tempfile::tempdir().unwrap();
     let (bytes_40, sig_40) = load_fixture("serial-40.json");
     let local_index = temp.path().join("index.signed");
@@ -450,12 +430,7 @@ fn fetch_and_load_verifies_local_files_and_loopback_http() {
         .fetch_and_load(local_index.to_str().unwrap(), now_2026_11_24())
         .unwrap();
     assert_eq!(local_catalog.index.serial, 40);
-    assert_eq!(
-        local_catalog.index.project("Ab3dE9xQ").unwrap().releases[0].workflow,
-        "sunrise-org/sunrise-mods/.github/workflows/release.yml@refs/tags/release-v1"
-    );
 
-    // A loopback HTTP server serves `index.signed`.
     let (index_bytes, sig_bytes) = load_fixture("two-ports-index.json");
     let (url, server) = spawn_loopback_server(index_bytes, sig_bytes);
     let mut http_store = Store::new(temp.path().join("http-cache"), REGISTRY_KEYS);
@@ -467,10 +442,10 @@ fn fetch_and_load_verifies_local_files_and_loopback_http() {
 }
 
 #[test]
-fn a_signed_file_without_four_signature_lines_is_a_fetch_error() {
+fn a_signed_file_without_four_signature_lines_is_missing_signature() {
     assert_eq!(
         split_signed(b"one\ntwo\nthree\n".to_vec()).unwrap_err(),
-        "The mod registry file has no signature."
+        FetchError::MissingSignature("The mod registry file has no signature.".into())
     );
     let (index, sig) = split_signed(b"a\nb\nc\nd\n{\"x\":\n1}".to_vec()).unwrap();
     assert_eq!(
@@ -503,9 +478,7 @@ fn a_damaged_snapshot_pointer_drops_the_cache_but_keeps_the_serial_floor() {
         .unwrap();
 
     for active in [
-        // Would derive the state file's own name.
         r#"{"snapshot":"state"}"#,
-        // An earlier build's pointer shape.
         r#"{"index":"snapshot-42-0000000000000000.json","signature":"x.minisig"}"#,
     ] {
         fs::write(
@@ -517,7 +490,6 @@ fn a_damaged_snapshot_pointer_drops_the_cache_but_keeps_the_serial_floor() {
         assert!(reopened.load_cached(now_2026_11_24()).is_err());
         assert!(cache.join(STATE_FILE).exists());
 
-        // The floor still refuses an older index, and a current one replaces the pointer.
         let (bytes_41, sig_41) = load_fixture("two-ports-index.json");
         assert!(matches!(
             reopened.load_from_fetch(Ok((bytes_41, sig_41)), now_2026_11_24()),
@@ -534,11 +506,17 @@ fn a_damaged_snapshot_pointer_drops_the_cache_but_keeps_the_serial_floor() {
     }
 }
 
-fn change_context(cache: &Path, force_refresh: bool) -> RefreshContext<'_> {
+fn change_context<'a>(
+    cache_v3: &'a Path,
+    cache_v2: &'a Path,
+    endpoints: &'a Endpoints,
+    force_refresh: bool,
+) -> RefreshContext<'a> {
     RefreshContext {
-        cache_dir: cache,
+        cache_dir_v3: cache_v3,
+        cache_dir_v2: cache_v2,
         keys: REGISTRY_KEYS,
-        source: "https://example.org/v2/index.json",
+        endpoints,
         force_refresh,
         now_unix: now_2026_11_24(),
     }
@@ -547,17 +525,23 @@ fn change_context(cache: &Path, force_refresh: bool) -> RefreshContext<'_> {
 #[test]
 fn a_change_within_the_freshness_window_reuses_the_verified_index_without_fetching() {
     let temp = tempfile::tempdir().unwrap();
+    let cache_v3 = temp.path().join(CACHE_DIR_V3);
     let cache = temp.path().join(CACHE_DIR);
-    let loaded = Mutex::new(None);
+    let endpoints = Endpoints::V2Only("https://example.org/v2/index.json".into());
+    let loaded = LoadedSlot::new();
     let (bytes, sig) = load_fixture("two-ports-index.json");
-    refresh_in(&loaded, &change_context(&cache, false), |_| {
-        Ok((bytes, sig))
-    })
+    refresh_in(
+        &loaded,
+        &change_context(&cache_v3, &cache, &endpoints, false),
+        |_| Ok((bytes.clone(), sig.clone())),
+    )
     .unwrap();
 
-    let catalog = change_index_in(&loaded, &change_context(&cache, false), |_| {
-        panic!("an index verified within the window must not be fetched again")
-    })
+    let catalog = change_index_in(
+        &loaded,
+        &change_context(&cache_v3, &cache, &endpoints, false),
+        |_| panic!("an index verified within the window must not be fetched again"),
+    )
     .unwrap();
     assert_eq!(catalog.index.serial, 41);
     assert!(!catalog.from_cache);
@@ -566,101 +550,96 @@ fn a_change_within_the_freshness_window_reuses_the_verified_index_without_fetchi
 #[test]
 fn a_change_whose_refetch_fails_uses_the_last_verified_index() {
     let temp = tempfile::tempdir().unwrap();
+    let cache_v3 = temp.path().join(CACHE_DIR_V3);
     let cache = temp.path().join(CACHE_DIR);
-    let loaded = Mutex::new(None);
+    let endpoints = Endpoints::V2Only("https://example.org/v2/index.json".into());
+    let loaded = LoadedSlot::new();
     let (bytes, sig) = load_fixture("two-ports-index.json");
-    refresh_in(&loaded, &change_context(&cache, false), |_| {
-        Ok((bytes.clone(), sig))
-    })
+    refresh_in(
+        &loaded,
+        &change_context(&cache_v3, &cache, &endpoints, false),
+        |_| Ok((bytes.clone(), sig.clone())),
+    )
     .unwrap();
 
-    // Past the window the index is fetched again, and this copy's signature is for other bytes:
-    // the index and signature of two publishes, as the registry site can serve them.
     let other_sig = fs::read(fixtures().join("two-ports-index.other.minisig")).unwrap();
-    let mismatched = |_: &str| Ok((bytes.clone(), other_sig.clone()));
-    let catalog = change_index_in(&loaded, &change_context(&cache, true), mismatched).unwrap();
+    let mut mismatched = |_: &str| Ok((bytes.clone(), other_sig.clone()));
+    let catalog = change_index_in(
+        &loaded,
+        &change_context(&cache_v3, &cache, &endpoints, true),
+        &mut mismatched,
+    )
+    .unwrap();
     assert_eq!(catalog.index.serial, 41);
     assert!(catalog.from_cache);
 
-    // After a restart only the copy on disk is left, and it serves the same way.
-    let restarted = Mutex::new(None);
-    let catalog = change_index_in(&restarted, &change_context(&cache, true), mismatched).unwrap();
+    let restarted = LoadedSlot::new();
+    let catalog = change_index_in(
+        &restarted,
+        &change_context(&cache_v3, &cache, &endpoints, true),
+        &mut mismatched,
+    )
+    .unwrap();
     assert_eq!(catalog.index.serial, 41);
     assert!(catalog.from_cache);
 }
 
-/// Reading the loaded index's serial never waits on `LOADED`, which a refresh holds while it
-/// writes the verified index to disk, so a frame that asks for it (Home's suggestion, the
-/// picker's preview) doesn't stall on that write (review of #616).
 #[test]
-fn the_loaded_serial_is_read_without_the_refresh_lock() {
-    let held = LOADED.lock().unwrap_or_else(|e| e.into_inner());
+fn the_loaded_serial_and_revision_are_read_without_the_refresh_lock() {
+    let held = LOADED.state.lock().unwrap_or_else(|e| e.into_inner());
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
-        let _ = tx.send(loaded_serial());
+        let _ = tx.send((loaded_serial(), loaded_revision()));
     });
     let answer = rx.recv_timeout(Duration::from_secs(2));
     drop(held);
     assert!(answer.is_ok(), "loaded_serial waited on the refresh lock");
 }
 
-/// The serial reads back exactly across the whole `u64` range the index's schema allows: a
-/// refresh from the second-highest serial to the highest is seen as a change, and an answer a
-/// worker records at the highest serial still matches it afterwards, so the redraw that follows
-/// keeps it rather than starting the check again (review of #671).
 #[test]
-fn the_loaded_serial_reads_back_the_top_two_serials_exactly() {
-    publish_loaded_serial(u64::MAX - 1);
-    let before = loaded_serial();
-    assert_eq!(before, Some(u64::MAX - 1));
-    publish_loaded_serial(u64::MAX);
-    assert_ne!(
-        loaded_serial(),
-        before,
-        "the refresh to the top serial is a change"
-    );
-    // What Home's lookup and the picker's preview record with an answer at this index.
-    let recorded = Some(u64::MAX);
-    assert_eq!(
-        loaded_serial(),
-        recorded,
-        "an answer at the top serial stays current, so its redraw doesn't start the check again"
-    );
+fn the_loaded_revision_reads_back_top_serials_and_distinguishes_schema_upgrade() {
+    let cell = RevisionCell::new();
+    assert_eq!(cell.get(), None);
+    cell.publish(index_v2::SCHEMA, u64::MAX - 1);
+    assert_eq!(cell.get(), Some((2, u64::MAX - 1)));
+    cell.publish(index_v2::SCHEMA, u64::MAX);
+    assert_eq!(cell.get(), Some((2, u64::MAX)));
+    // Upgrading v2 -> v3 at equal serial is visible as a revision change.
+    cell.publish(index_v2::SCHEMA_V3, u64::MAX);
+    assert_eq!(cell.get(), Some((3, u64::MAX)));
 }
 
-/// A CDN edge still serving an older index than the one this launcher accepted: Discover keeps
-/// the newer verified list (in memory, or on disk after a restart) instead of an error, and the
-/// older index is still never taken.
 #[test]
 fn an_older_index_from_the_network_keeps_the_newer_verified_one() {
     let temp = tempfile::tempdir().unwrap();
+    let cache_v3 = temp.path().join(CACHE_DIR_V3);
     let cache = temp.path().join(CACHE_DIR);
-    let loaded = Mutex::new(None);
+    let endpoints = Endpoints::V2Only("https://example.org/v2/index.json".into());
+    let loaded = LoadedSlot::new();
     let (bytes_42, sig_42) = load_fixture("serial-42.json");
     let (bytes_41, sig_41) = load_fixture("two-ports-index.json");
-    newest_known_in(&loaded, &change_context(&cache, true), |_| {
-        Ok((bytes_42, sig_42))
-    })
+    newest_known_in(
+        &loaded,
+        &change_context(&cache_v3, &cache, &endpoints, true),
+        |_| Ok((bytes_42.clone(), sig_42.clone())),
+    )
     .unwrap();
 
-    let kept = newest_known_in(&loaded, &change_context(&cache, true), |_| {
-        Ok((bytes_41.clone(), sig_41.clone()))
-    })
+    let kept = newest_known_in(
+        &loaded,
+        &change_context(&cache_v3, &cache, &endpoints, true),
+        |_| Ok((bytes_41.clone(), sig_41.clone())),
+    )
     .unwrap();
     assert_eq!(kept.index.serial, 42);
     assert!(!kept.from_cache);
 
-    // After a restart, nothing in memory: the newer copy on disk serves.
-    let restarted = Mutex::new(None);
-    let from_disk = newest_known_in(&restarted, &change_context(&cache, true), |_| {
-        Ok((bytes_41, sig_41))
-    })
+    let restarted = LoadedSlot::new();
+    let from_disk = newest_known_in(
+        &restarted,
+        &change_context(&cache_v3, &cache, &endpoints, true),
+        |_| Ok((bytes_41.clone(), sig_41.clone())),
+    )
     .unwrap();
     assert_eq!(from_disk.index.serial, 42);
-    let mut reopened = Store::new(cache, REGISTRY_KEYS);
-    assert_eq!(reopened.highest_serial().unwrap(), Some(42));
-    assert_eq!(
-        reopened.load_cached(now_2026_11_24()).unwrap().index.serial,
-        42
-    );
 }

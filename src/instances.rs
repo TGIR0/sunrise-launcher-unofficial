@@ -123,7 +123,7 @@ pub fn adopt_icon(home: &Path, url: &str) {
     }
 }
 
-pub use sunrise_launcher_domain::{Channel, Icon, Kind, Meta};
+pub use sunrise_launcher_domain::{Channel, GameLine, Icon, Kind, Meta};
 
 /// The texture's file in prepared resources, if it is a texture they hold. Only a name
 /// [`Icon::parse`] takes is looked for, and only a file that really is inside the resources'
@@ -156,6 +156,20 @@ pub fn icon_texture(icon: &Icon, resources: &Path) -> Option<PathBuf> {
 pub fn newest_installed(channel: Channel, installed: &[String]) -> Option<&String> {
     installed.iter().find(|tag| {
         Channel::of_build(tag) == Some(channel) && !crate::draft_releases::is_test_build(tag)
+    })
+}
+
+/// The installed build on this channel and game line, from the newest-first on-disk list. A test
+/// build from a draft's files is chosen only by its exact tag, never as the newest.
+pub fn newest_installed_for_line<'a>(
+    line: &GameLine,
+    channel: Channel,
+    installed: &'a [String],
+) -> Option<&'a String> {
+    installed.iter().find(|tag| {
+        Channel::of_build(tag) == Some(channel)
+            && GameLine::of_tag(tag).as_ref() == Some(line)
+            && !crate::draft_releases::is_test_build(tag)
     })
 }
 
@@ -193,6 +207,53 @@ pub fn play_target<'a>(
         (None, None) if channel == Channel::Nightly => {
             selected.filter(|tag| Channel::of_build(tag).is_none())
         }
+        (None, None) => None,
+    }
+}
+
+/// The target of an unpinned profile on `line`: stay on an installed build on that line until the
+/// player updates. A Stable install on `line` keeps working without the catalogue; before there is
+/// one, Stable follows `line`'s Nightly when `line` has no downloadable Stable.
+pub fn play_target_for_line<'a>(
+    line: &GameLine,
+    channel: Channel,
+    releases: &'a [backend::Release],
+    installed: &'a [String],
+    nightly: Option<&'a String>,
+    selected: Option<&'a String>,
+) -> Option<&'a String> {
+    let line_matches = |tag: &&String| GameLine::of_tag(tag).as_ref() == Some(line);
+    let nightly = nightly.filter(line_matches);
+    let has_stable_install = channel == Channel::Stable
+        && newest_installed_for_line(line, Channel::Stable, installed).is_some();
+    let effective = if has_stable_install {
+        Channel::Stable
+    } else {
+        channel.following_for_line(line, releases)
+    };
+    let latest = effective
+        .builds_for_line(line, releases)
+        .next()
+        .map(|release| &release.tag);
+    let have = match effective {
+        Channel::Stable | Channel::Dev => newest_installed_for_line(line, effective, installed),
+        Channel::Nightly => nightly,
+    };
+    match (have, latest) {
+        // The newest published build wins a same-day tie once it is actually on disk.
+        (Some(have), Some(latest))
+            if installed.contains(latest)
+                && backend::compare_game_versions(latest, have).is_ge() =>
+        {
+            Some(latest)
+        }
+        (Some(have), _) => Some(have),
+        (None, Some(latest)) => Some(latest),
+        (None, None) if effective == Channel::Nightly => selected.filter(|tag| {
+            Channel::of_build(tag).is_none()
+                && (GameLine::of_tag(tag).as_ref() == Some(line)
+                    || (GameLine::of_tag(tag).is_none() && *line == GameLine::legacy()))
+        }),
         (None, None) => None,
     }
 }
@@ -395,6 +456,8 @@ pub struct Instance {
     pub version: Option<String>,
     /// Which builds it follows when it keeps no version.
     pub channel: Channel,
+    /// The Minecraft game line this profile follows (`26.3`, `26.4`, `26.4.1`).
+    pub game_line: GameLine,
     /// Its saved native build choice, or Optimized before the player chooses one.
     pub native_profile: crate::native_mods::Profile,
     pub played: Duration,
@@ -441,17 +504,26 @@ impl Instance {
             (Some(tag), _) => backend::resolve_version(Some(tag)),
             (None, None) => {
                 let selected = backend::Settings::load().selected;
-                let (installed, nightly) = backend::play_installations(selected.as_deref());
-                let selected = selected.filter(|tag| installed.contains(tag));
-                play_target(
+                let installed = backend::installed();
+                let selected = selected
+                    .as_deref()
+                    .and_then(|s| installed.iter().find(|t| t.as_str() == s));
+                let nightly = crate::nightly::known_install_for_line(
+                    &backend::versions_dir(),
+                    &self.game_line,
+                    &installed,
+                    selected,
+                );
+                play_target_for_line(
+                    &self.game_line,
                     self.channel,
                     &[],
-                        &installed,
-                        nightly.as_ref(),
-                        selected.as_ref().or(installed.first()),
-                    )
-                    .cloned()
-                    .ok_or_else(backend::no_version_installed)
+                    &installed,
+                    nightly,
+                    selected.or(installed.first()),
+                )
+                .cloned()
+                .ok_or_else(backend::no_version_installed)
             }
         }
     }

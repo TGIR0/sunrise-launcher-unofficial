@@ -1,0 +1,86 @@
+{
+  "schema": 2,
+  "serial": 100,
+  "generated": "2026-12-20T00:00:00Z",
+  "builds": [
+    {
+      "id": "26.3-0.1.0",
+      "commit": "0c02067000000000000000000000000000000001"
+    },
+    {
+      "id": "nightly-2026-12-20-0c02067",
+      "commit": "0c02067000000000000000000000000000000001"
+    },
+    {
+      "id": "dev-2026-12-20-0c02067",
+      "commit": "0c02067000000000000000000000000000000001"
+    }
+  ],
+  "categories": [
+    {
+      "id": "utility",
+      "icon": "wrench",
+      "kinds": [
+        "mod",
+        "native-mod"
+      ]
+    }
+  ],
+  "projects": [
+    {
+      "id": "Ab3dE9xQ",
+      "slug": "wayfinder",
+      "mod": "wayfinder",
+      "kind": "native-mod",
+      "name": "Wayfinder",
+      "summary": "Find your way across Minecraft lines.",
+      "description": "Legacy v2 projection fixture.",
+      "authors": [
+        "Example"
+      ],
+      "owners": [
+        "Example"
+      ],
+      "license": "MIT",
+      "icon": "pages/Ab3dE9xQ/icon.png",
+      "screenshots": [
+        {
+          "path": "pages/Ab3dE9xQ/map.png",
+          "caption": "Map display."
+        }
+      ],
+      "categories": [
+        "utility"
+      ],
+      "repository": {
+        "id": 123456789,
+        "name": "example/wayfinder",
+        "path": "."
+      },
+      "workflow": "sunrise-org/sunrise-mods/.github/workflows/release.yml",
+      "releases": [
+        {
+          "version": "1.0.0",
+          "published": "2026-12-20",
+          "sunrise": "26.3-0.1.0",
+          "workflow": "sunrise-org/sunrise-mods/.github/workflows/release.yml@refs/tags/release-v1",
+          "fits": [
+            "26.3-0.1.0",
+            "nightly-2026-12-20-0c02067",
+            "dev-2026-12-20-0c02067"
+          ],
+          "does_not_fit": [],
+          "file": {
+            "url": "https://github.com/example/wayfinder/releases/download/v1.0.0/wayfinder-1.0.0.smod",
+            "size": 123456,
+            "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "attestation": "https://github.com/example/wayfinder/releases/download/v1.0.0/wayfinder-1.0.0.smod.sigstore.json"
+          },
+          "dependencies": []
+        }
+      ]
+    }
+  ],
+  "collections": [],
+  "revoked": []
+}

@@ -216,9 +216,13 @@ pub(super) fn nightly_of(commit: &str) -> Option<String> {
         .and_then(|bytes| Index::build_of(&bytes).ok())
         .and_then(|build| build.nightly)
         .or_else(|| {
-            crate::backend::installed()
-                .into_iter()
-                .find(|tag| tag.starts_with("nightly-") && tag.ends_with(&commit[..7]))
+            crate::backend::installed().into_iter().find(|tag| {
+                sunrise_launcher_release_verify::parse_build(
+                    sunrise_launcher_release_verify::Channel::Nightly,
+                    tag,
+                )
+                .is_some_and(|build| commit.starts_with(build.commit))
+            })
         })
 }
 
@@ -525,6 +529,15 @@ fn checked(bytes: &[u8], commit: &str, dir: PathBuf) -> Result<Sdk, Refusal> {
         },
     })?;
     let build = shown(commit, index.build.nightly.as_deref());
+    if !sunrise_launcher_release_verify::is_game_version(&index.build.game) {
+        return Err(Refusal::Refused {
+            build,
+            why: format!(
+                "its index names invalid Minecraft version {:?}",
+                index.build.game
+            ),
+        });
+    }
     let rust = &index.toolchain.rust;
     match compare_versions(rust, rust_toolchain::VERSION) {
         Some(std::cmp::Ordering::Equal) => {}
@@ -1128,19 +1141,20 @@ fn build_of_in(
     // Only the full build version, never the release title, identifies a Nightly or Dev index.
     let channel = sunrise_launcher_release_verify::Channel::of(version)
         .filter(|channel| sunrise_launcher_release_verify::is_build(*channel, version));
-    // The Nightly being served is published as `nightly` and renamed `nightly-<date>` when the
-    // next one goes out: the current tag is tried first. Its v2 signature binds the exact
-    // version, so whichever tag serves it, only that version's index is accepted. A Dev build is
-    // served under its version alone.
-    let tags: Vec<String> = match (
-        channel,
-        sunrise_launcher_release_verify::nightly_date(version),
-    ) {
-        (Some(sunrise_launcher_release_verify::Channel::Nightly), Some(date)) => vec![
-            sunrise_launcher_release_verify::NIGHTLY.to_owned(),
-            format!("nightly-{date}"),
-        ],
-        _ => vec![version.to_owned()],
+    let tags: Vec<String> = match channel.and_then(|c| {
+        (c == sunrise_launcher_release_verify::Channel::Nightly)
+            .then(|| sunrise_launcher_release_verify::parse_build(c, version))
+            .flatten()
+    }) {
+        Some(build) => {
+            let rolling = sunrise_launcher_release_verify::channel_tag_for(
+                sunrise_launcher_release_verify::Channel::Nightly,
+                build.game,
+            );
+            let dated = format!("{rolling}-{}", build.date);
+            vec![rolling, dated]
+        }
+        None => vec![version.to_owned()],
     };
     let mut bytes = None;
     let mut last = Refusal::NoSdk {
@@ -1181,9 +1195,23 @@ fn game_commit(
         },
         other => refused(other.to_string()),
     })?;
+    if !sunrise_launcher_release_verify::is_game_version(&build.game) {
+        return Err(refused(format!(
+            "its index names invalid Minecraft version {:?}",
+            build.game
+        )));
+    }
+    if let Some(expected_mc) = sunrise_launcher_release_verify::tag_game_line(version) {
+        sunrise_launcher_release_verify::check_game_version(version, expected_mc, &build.game)
+            .map_err(refused)?;
+    }
     let commit = build.commit;
-    let named = version.rsplit('-').next().unwrap_or_default();
-    if !super::is_revision(&commit) || (channel.is_some() && !commit.starts_with(named)) {
+    let commit_ok = match channel {
+        Some(ch) => sunrise_launcher_release_verify::parse_build(ch, version)
+            .is_some_and(|parsed| commit.starts_with(parsed.commit)),
+        None => true,
+    };
+    if !super::is_revision(&commit) || !commit_ok {
         return Err(refused(trf(
             "its index names build {commit}, not {version}'s",
             &[("commit", &commit), ("version", version)],
@@ -1227,14 +1255,18 @@ fn signed_game_index(
         // validly signed for it: the build asked for is gone, which is no safety failure. The
         // index names that build only as a guess to check; the signature decides.
         digest(version).map_err(|why| {
-            let named = version.rsplit('-').next().unwrap_or_default();
-            let same_day = Index::build_of(&bytes)
-                .ok()
-                .map(|build| build.commit)
-                .filter(|commit| super::is_revision(commit) && !commit.starts_with(named))
-                .map(|commit| {
-                    let day = &version[..version.len() - named.len()];
-                    format!("{day}{}", &commit[..named.len()])
+            let same_day =
+                sunrise_launcher_release_verify::parse_build(channel, version).and_then(|parsed| {
+                    let prefix = version.strip_suffix(parsed.commit)?;
+                    let build = Index::build_of(&bytes).ok()?;
+                    let valid = super::is_revision(&build.commit)
+                        && !build.commit.starts_with(parsed.commit)
+                        && sunrise_launcher_release_verify::is_game_version(&build.game)
+                        && build.game == parsed.game_line();
+                    valid
+                        .then(|| build.commit.get(..parsed.commit.len()))
+                        .flatten()
+                        .map(|short| format!("{prefix}{short}"))
                 });
             match same_day {
                 Some(same_day)

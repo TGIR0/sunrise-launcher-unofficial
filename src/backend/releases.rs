@@ -195,6 +195,7 @@ fn parse_releases_from(
             asset: found,
             prerelease: r["prerelease"].as_bool().unwrap_or(false),
             nightly: None,
+            target_commitish: r["target_commitish"].as_str().map(str::to_owned),
         });
     }
     out
@@ -311,6 +312,7 @@ fn check_sdk_offer(
         && !crate::native_mods::sdk_cache::offers_game(
             &release.tag,
             release.nightly.as_deref().unwrap_or(&release.tag),
+            release.target_commitish.as_deref(),
             target,
             base,
             keys,
@@ -332,6 +334,7 @@ pub(super) fn check_sdk_offer_strict(
         match crate::native_mods::sdk_cache::check_game_offer(
             &release.tag,
             release.nightly.as_deref().unwrap_or(&release.tag),
+            release.target_commitish.as_deref(),
             target,
             base,
             keys,
@@ -349,21 +352,54 @@ pub(super) fn game_releases_with(
     list: &[serde_json::Value],
     assets: &[Option<&str>],
 ) -> Vec<Release> {
-    use sunrise_launcher_release_verify::{build_title_version, Channel, NIGHTLY};
-    let keep = |tag: &str| tag == NIGHTLY || dev_date(tag).is_some() || is_game_tag(tag);
+    use sunrise_launcher_release_verify::{
+        build_title_version, parse_build, parse_nightly_tag, tag_game_line, Channel,
+    };
+    let keep = |tag: &str| {
+        parse_nightly_tag(tag).is_some_and(|n| n.date.is_none())
+            || dev_date(tag).is_some()
+            || is_game_tag(tag)
+    };
     let mut out = parse_releases(list, assets, keep);
     out.retain_mut(|r| match Channel::of(&r.tag) {
         Some(Channel::Nightly) => {
+            let Some(rolling) = parse_nightly_tag(&r.tag).filter(|n| n.date.is_none()) else {
+                return false;
+            };
             let version = crate::nightly::version_of(r);
-            let tag = std::mem::replace(&mut r.tag, version);
+            let version_game = parse_build(Channel::Nightly, &version)
+                .map(|b| b.game)
+                .or_else(|| parse_nightly_tag(&version).map(|n| n.game));
+            if tag_game_line(&version) != Some(rolling.game_line())
+                || version_game != Some(rolling.game)
+            {
+                return false;
+            }
+            if let (Some(tc), Some(build)) = (
+                r.target_commitish.as_deref(),
+                parse_build(Channel::Nightly, &version),
+            ) {
+                if !super::release_selection::full_commit(tc) || !tc.starts_with(build.commit) {
+                    return false;
+                }
+            }
+            let source_tag = std::mem::replace(&mut r.tag, version);
             r.prerelease = false;
-            r.nightly = Some(tag);
+            r.nightly = Some(source_tag);
             true
         }
         Some(Channel::Dev) => {
             if !r.prerelease || build_title_version(Channel::Dev, &r.name).as_ref() != Some(&r.tag)
             {
                 return false;
+            }
+            let Some(parsed) = parse_build(Channel::Dev, &r.tag) else {
+                return false;
+            };
+            if let Some(tc) = r.target_commitish.as_deref() {
+                if !super::release_selection::full_commit(tc) || !tc.starts_with(parsed.commit) {
+                    return false;
+                }
             }
             r.nightly = Some(r.tag.clone());
             true
@@ -426,25 +462,55 @@ pub struct Updates {
     pub launcher_error: Option<LauncherCheckError>,
 }
 
-/// An update stays on the profile's followed channel. Installed builds on another channel
-/// do not suppress it. Another build published on the same day can still be an update.
+/// Update check scoped to one Minecraft game line and channel.
+pub fn sunrise_update_for_line<'a>(
+    releases: &'a [Release],
+    installed: &[String],
+    line: &sunrise_launcher_domain::GameLine,
+    channel: crate::instances::Channel,
+) -> Option<&'a Release> {
+    let newest = channel.builds_for_line(line, releases).next()?;
+    if installed.contains(&newest.tag) {
+        return None;
+    }
+    let newest_on_line = installed.iter().find(|tag| {
+        sunrise_launcher_domain::GameLine::of_tag(tag).as_ref() == Some(line)
+            && crate::instances::Channel::of_build(tag) == Some(channel)
+            && !crate::draft_releases::is_test_build(tag)
+    });
+    let newer = newest_on_line.is_none_or(|tag| {
+        let order = compare_game_versions(&newest.tag, tag);
+        match channel {
+            crate::instances::Channel::Stable => order.is_gt(),
+            crate::instances::Channel::Nightly | crate::instances::Channel::Dev => order.is_ge(),
+        }
+    });
+    newer.then_some(newest)
+}
+
+/// An update stays on the profile's followed channel and installed Minecraft game line.
 pub fn sunrise_update<'a>(
     releases: &'a [Release],
     installed: &[String],
     channel: crate::instances::Channel,
 ) -> Option<&'a Release> {
-    let newest = channel.builds(releases).next()?;
-    let newer = !installed.contains(&newest.tag)
-        && crate::instances::newest_installed(channel, installed).is_none_or(|tag| {
-            let order = compare_game_versions(&newest.tag, tag);
-            match channel {
-                crate::instances::Channel::Stable => order.is_gt(),
-                crate::instances::Channel::Nightly | crate::instances::Channel::Dev => {
-                    order.is_ge()
-                }
-            }
-        });
-    newer.then_some(newest)
+    if let Some(installed_line) = crate::instances::newest_installed(channel, installed)
+        .and_then(|tag| sunrise_launcher_domain::GameLine::of_tag(tag))
+    {
+        return sunrise_update_for_line(releases, installed, &installed_line, channel);
+    }
+    sunrise_update_for_line(
+        releases,
+        installed,
+        &sunrise_launcher_domain::GameLine::legacy(),
+        channel,
+    )
+    .or_else(|| {
+        channel
+            .builds(releases)
+            .next()
+            .filter(|r| !installed.contains(&r.tag))
+    })
 }
 
 /// The newest launcher release with an archive for this platform, if newer than this launcher ([`own_tag`]).
@@ -549,4 +615,87 @@ pub(super) fn releases_and_updates_with_sdk(
 /// A fresh release-list request for both kinds of update (plus older-launcher fallback if needed).
 pub fn check_updates() -> Updates {
     releases_and_updates(|_| {})
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::instances::Channel::{Dev, Nightly, Stable};
+    use sunrise_launcher_domain::GameLine;
+
+    #[test]
+    fn game_releases_accepts_multiline_tags_and_rejects_mismatches() {
+        let asset = "sunrise-linux-x86_64.tar.gz";
+        let files = serde_json::json!([{"name": asset, "size": 1}]);
+        let commit_264 = "1a2b3c4000000000000000000000000000000002";
+        let commit_2641 = "2b3c4d5000000000000000000000000000000003";
+        let list = serde_json::json!([
+            {"tag_name": "nightly", "name": "Nightly 2026-12-20 · 0c02067", "prerelease": true, "assets": files},
+            {"tag_name": "nightly-26.4", "name": "Nightly 26.4 2026-12-20 · 1a2b3c4", "prerelease": true, "target_commitish": commit_264, "assets": files},
+            {"tag_name": "nightly-26.4.1", "name": "Nightly 26.4.1 2026-12-20 · 2b3c4d5", "prerelease": true, "target_commitish": commit_2641, "assets": files},
+            {"tag_name": "nightly-26.4-2026-12-20", "name": "Nightly 26.4 2026-12-20 · 1a2b3c4", "prerelease": true, "assets": files},
+            {"tag_name": "nightly-26.4", "name": "Nightly 26.3 2026-12-20 · 1a2b3c4", "prerelease": true, "assets": files},
+            {"tag_name": "nightly-26.4", "name": "Nightly 2026-12-20 · 1a2b3c4", "prerelease": true, "assets": files},
+            {"tag_name": "dev-26.4-2026-12-20-1a2b3c4", "name": "Dev 26.4 2026-12-20 · 1a2b3c4", "prerelease": true, "target_commitish": commit_264, "assets": files},
+            {"tag_name": "dev-26.4-2026-12-20-1a2b3c4", "name": "Dev 26.4 2026-12-20 · 1a2b3c4", "prerelease": true, "target_commitish": commit_2641, "assets": files},
+            {"tag_name": "26.3-0.1.0", "assets": files},
+            {"tag_name": "26.4-0.1.0", "target_commitish": commit_264, "assets": files},
+            {"tag_name": "26.4.1-0.1.0", "target_commitish": commit_2641, "assets": files},
+        ]);
+        let releases = game_releases_with(list.as_array().unwrap(), &[Some(asset)]);
+        let tags: Vec<&str> = releases.iter().map(|r| r.tag.as_str()).collect();
+        assert!(tags.contains(&"nightly-2026-12-20-0c02067"));
+        assert!(tags.contains(&"nightly-26.4-2026-12-20-1a2b3c4"));
+        assert!(tags.contains(&"nightly-26.4.1-2026-12-20-2b3c4d5"));
+        assert!(tags.contains(&"dev-26.4-2026-12-20-1a2b3c4"));
+        assert!(tags.contains(&"26.3-0.1.0"));
+        assert!(tags.contains(&"26.4-0.1.0"));
+        assert!(tags.contains(&"26.4.1-0.1.0"));
+        assert_eq!(tags.len(), 7, "{tags:?}");
+        let n264 = releases
+            .iter()
+            .find(|r| r.tag == "nightly-26.4-2026-12-20-1a2b3c4")
+            .unwrap();
+        assert_eq!(n264.nightly.as_deref(), Some("nightly-26.4"));
+        assert_eq!(n264.target_commitish.as_deref(), Some(commit_264));
+        assert!(!n264.prerelease);
+    }
+
+    #[test]
+    fn sunrise_update_isolates_game_lines() {
+        let asset = "sunrise-linux-x86_64.tar.gz";
+        let files = serde_json::json!([{"name": asset, "size": 1}]);
+        let list = serde_json::json!([
+            {"tag_name": "26.3-0.1.1", "assets": files},
+            {"tag_name": "26.4-0.1.0", "assets": files},
+            {"tag_name": "nightly", "name": "Nightly 2026-12-20 · 0c02067", "prerelease": true, "assets": files},
+            {"tag_name": "nightly-26.4", "name": "Nightly 26.4 2026-12-20 · 1a2b3c4", "prerelease": true, "assets": files},
+            {"tag_name": "dev-26.4-2026-12-20-1a2b3c4", "name": "Dev 26.4 2026-12-20 · 1a2b3c4", "prerelease": true, "assets": files},
+        ]);
+        let releases = game_releases_with(list.as_array().unwrap(), &[Some(asset)]);
+        let l263 = GameLine::parse("26.3").unwrap();
+        let l264 = GameLine::parse("26.4").unwrap();
+        assert!(sunrise_update(&releases, &["26.3-0.1.1".into()], Stable).is_none());
+        assert_eq!(
+            sunrise_update(&releases, &["26.3-0.1.0".into()], Stable).map(|r| r.tag.as_str()),
+            Some("26.3-0.1.1")
+        );
+        assert_eq!(
+            sunrise_update_for_line(&releases, &["26.3-0.1.1".into()], &l264, Stable)
+                .map(|r| r.tag.as_str()),
+            Some("26.4-0.1.0")
+        );
+        assert_eq!(
+            sunrise_update_for_line(&releases, &[], &l263, Nightly).map(|r| r.tag.as_str()),
+            Some("nightly-2026-12-20-0c02067")
+        );
+        assert_eq!(
+            sunrise_update_for_line(&releases, &[], &l264, Nightly).map(|r| r.tag.as_str()),
+            Some("nightly-26.4-2026-12-20-1a2b3c4")
+        );
+        assert_eq!(
+            sunrise_update_for_line(&releases, &[], &l264, Dev).map(|r| r.tag.as_str()),
+            Some("dev-26.4-2026-12-20-1a2b3c4")
+        );
+    }
 }
