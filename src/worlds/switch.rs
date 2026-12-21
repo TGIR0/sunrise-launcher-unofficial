@@ -14,16 +14,12 @@ pub struct WorldRisk {
 pub struct Question {
     pub affected: Vec<WorldRisk>,
     pub newer: Vec<String>,
-    pub upgrade: Vec<String>,
     pub unknown_order: Vec<String>,
 }
 
 impl Question {
     pub fn needed(&self) -> bool {
-        !self.affected.is_empty()
-            || !self.newer.is_empty()
-            || !self.upgrade.is_empty()
-            || !self.unknown_order.is_empty()
+        !self.affected.is_empty() || !self.newer.is_empty() || !self.unknown_order.is_empty()
     }
 
     pub fn lines(&self) -> Vec<String> {
@@ -41,12 +37,6 @@ impl Question {
             out.push(trf(
                 "These worlds were last played on a newer game: {worlds}",
                 &[("worlds", &self.newer.join(", "))],
-            ));
-        }
-        if !self.upgrade.is_empty() {
-            out.push(trf(
-                "Switching to a newer Minecraft version will irreversibly upgrade these worlds and they will not open on the older version again: {worlds}",
-                &[("worlds", &self.upgrade.join(", "))],
             ));
         }
         if !self.unknown_order.is_empty() {
@@ -90,7 +80,6 @@ pub(crate) struct Fence {
 enum Age {
     NotNewer,
     Newer,
-    Upgrade,
     Unknown,
 }
 
@@ -113,9 +102,9 @@ fn age(
 ) -> Age {
     match (saved, target) {
         (Some(a), Some(b)) if a > b => Age::Newer,
-        (Some(a), Some(b)) if a < b => Age::Upgrade,
+        (Some(a), Some(b)) if a < b => Age::NotNewer,
         (Some(_), Some(_)) => match (current_line, target_line) {
-            (Some(cur), Some(tgt)) if tgt > cur => Age::Upgrade,
+            (Some(cur), Some(tgt)) if tgt > cur => Age::NotNewer,
             (Some(cur), Some(tgt)) if tgt < cur => Age::Newer,
             (Some(cur), Some(tgt))
                 if cur == tgt && !has_saved_commit && allow_vanilla_same_format =>
@@ -129,7 +118,7 @@ fn age(
             },
         },
         _ => match (current_line, target_line) {
-            (Some(cur), Some(tgt)) if tgt > cur => Age::Upgrade,
+            (Some(cur), Some(tgt)) if tgt > cur => Age::NotNewer,
             (Some(cur), Some(tgt)) if tgt < cur => Age::Newer,
             _ => Age::Unknown,
         },
@@ -213,7 +202,6 @@ impl Fence {
                     },
                 ) {
                     Age::Newer => question.newer.push(world.name.clone()),
-                    Age::Upgrade => question.upgrade.push(world.name.clone()),
                     Age::Unknown => question.unknown_order.push(world.name.clone()),
                     Age::NotNewer => {}
                 }
@@ -362,7 +350,7 @@ mod tests {
                 false,
                 || unreachable!()
             ),
-            Age::Upgrade
+            Age::NotNewer
         );
         assert_eq!(
             age(Some(8), Some(8), None, None, true, false, || Some(
@@ -387,7 +375,7 @@ mod tests {
     }
 
     #[test]
-    fn cross_version_world_upgrade_warns_irreversibly_and_same_line_stays_silent() {
+    fn cross_version_world_upgrade_stays_silent_while_downgrade_and_unknown_warn() {
         let line_26_3 = GameLine::parse("26.3").unwrap();
         let line_26_4 = GameLine::parse("26.4").unwrap();
         let line_26_4_1 = GameLine::parse("26.4.1").unwrap();
@@ -413,12 +401,10 @@ mod tests {
             }),
         )
         .unwrap();
-        assert_eq!(upgrade_26_4.upgrade, ["Survival"]);
-        assert!(upgrade_26_4.needed());
-        assert!(upgrade_26_4
-            .lines()
-            .iter()
-            .any(|line| line.contains("irreversibly upgrade") && line.contains("Survival")));
+        assert!(upgrade_26_4.newer.is_empty());
+        assert!(upgrade_26_4.unknown_order.is_empty());
+        assert!(!upgrade_26_4.needed());
+        assert!(upgrade_26_4.lines().is_empty());
 
         assert_eq!(
             age(
@@ -430,7 +416,7 @@ mod tests {
                 false,
                 || unreachable!()
             ),
-            Age::Upgrade
+            Age::NotNewer
         );
         assert_eq!(
             age(
@@ -442,7 +428,19 @@ mod tests {
                 false,
                 || unreachable!()
             ),
-            Age::Upgrade
+            Age::NotNewer
+        );
+        assert_eq!(
+            age(
+                Some(4800),
+                Some(4800),
+                Some(&line_26_4_1),
+                Some(&line_26_4),
+                false,
+                false,
+                || unreachable!()
+            ),
+            Age::Newer
         );
         assert_eq!(
             age(
@@ -466,7 +464,7 @@ mod tests {
                 false,
                 || unreachable!()
             ),
-            Age::Upgrade
+            Age::NotNewer
         );
         assert_eq!(
             age(
@@ -508,7 +506,6 @@ mod tests {
             }),
         )
         .unwrap();
-        assert!(same_line.upgrade.is_empty());
         assert!(same_line.newer.is_empty());
         assert!(same_line.unknown_order.is_empty());
         assert!(!same_line.needed());
@@ -548,7 +545,7 @@ mod tests {
                 true,
                 || unreachable!()
             ),
-            Age::Upgrade
+            Age::NotNewer
         );
         assert_eq!(
             age(
@@ -560,7 +557,7 @@ mod tests {
                 true,
                 || unreachable!()
             ),
-            Age::Upgrade
+            Age::NotNewer
         );
         assert_eq!(
             age(

@@ -13,7 +13,7 @@ pub(super) struct UpdateArgs {
     /// The profile to update (name or id; defaults to the selected profile)
     #[arg(long)]
     pub(super) profile: Option<String>,
-    /// Allow switching to a newer Minecraft version that could irreversibly upgrade or risk saved worlds
+    /// Allow switching to another Minecraft version that could risk saved worlds
     #[arg(long)]
     pub(super) confirm_world_loss: bool,
 }
@@ -822,7 +822,7 @@ mod tests {
             removed: vec![("Revoked263".into(), "taken down by registry".into())],
             wanted_left_out: Vec::new(),
         };
-        question.worlds.upgrade.push("Survival".into());
+        question.worlds.newer.push("Survival".into());
 
         let mut stderr = Vec::new();
         let outcome = apply_profile_target(

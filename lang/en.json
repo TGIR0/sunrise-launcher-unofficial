@@ -2769,8 +2769,6 @@
   "{a} and {b}": "{a} and {b}",
   "{a}, {b}, and {c}": "{a}, {b}, and {c}",
   "{a}, {b}, {c}, and {d}": "{a}, {b}, {c}, and {d}",
-  "Switching to a newer Minecraft version will irreversibly upgrade these worlds and they will not open on the older version again: {worlds}": "Switching to a newer Minecraft version will irreversibly upgrade these worlds and they will not open on the older version again: {worlds}",
-  "will be irreversibly upgraded for a newer Minecraft version": "will be irreversibly upgraded for a newer Minecraft version",
   "{version} is not an installed base. Choose an installed release, Nightly, Dev or local unsigned developer build.": "{version} is not an installed base. Choose an installed release, Nightly, Dev or local unsigned developer build.",
   "Install a release, Nightly or Dev build, or explicitly select a local unsigned developer base first: an imported build reuses its game files.": "Install a release, Nightly or Dev build, or explicitly select a local unsigned developer base first: an imported build reuses its game files.",
   "No version is installed for Minecraft {game}.": "No version is installed for Minecraft {game}.",

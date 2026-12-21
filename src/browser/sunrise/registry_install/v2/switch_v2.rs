@@ -1158,7 +1158,7 @@ mod imported_line_tests {
     use super::*;
 
     #[test]
-    fn imported_build_target_age_classifies_equal_data_version_as_upgrade() {
+    fn imported_build_target_age_allows_upgrade_and_flags_downgrade_on_equal_data_version() {
         use std::io::Write;
         use sunrise_launcher_nbt::{write_named, Limits, NamedTag, Tag};
 
@@ -1212,7 +1212,7 @@ mod imported_line_tests {
         assert_eq!(target_line, GameLine::parse("26.4.1"));
 
         let mut compare = |_: &str| None;
-        let (_fence, question) = Fence::hold(
+        let (fence, question) = Fence::hold(
             &home,
             crate::worlds::SuspectMods::new(),
             |_| "",
@@ -1224,8 +1224,25 @@ mod imported_line_tests {
             }),
         )
         .unwrap();
-        assert_eq!(question.upgrade, vec!["Survival".to_owned()]);
-        assert!(question.unknown_order.is_empty());
+        assert!(!question.needed());
         assert!(question.newer.is_empty());
+        assert!(question.unknown_order.is_empty());
+        drop(fence);
+
+        let (_fence, downgrade) = Fence::hold(
+            &home,
+            crate::worlds::SuspectMods::new(),
+            |_| "",
+            Some(TargetAge {
+                data_version: Some(4800),
+                current_line: GameLine::parse("26.4.1"),
+                target_line: GameLine::parse("26.4"),
+                compare_saved: &mut compare,
+            }),
+        )
+        .unwrap();
+        assert!(downgrade.needed());
+        assert_eq!(downgrade.newer, vec!["Survival".to_owned()]);
+        assert!(downgrade.unknown_order.is_empty());
     }
 }

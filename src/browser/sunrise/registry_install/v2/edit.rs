@@ -441,28 +441,31 @@ mod initial_world_fence_tests {
         seed_build("26.3-0.1.0", "26.3", 4700);
         seed_build("26.4-0.1.0", "26.4", 4800);
 
-        let profile = crate::instances::create("Unplayed263", None).unwrap();
-        crate::instances::edit(&profile.id, |meta| {
-            meta.game_line = sunrise_launcher_domain::GameLine::parse("26.3");
-        })
-        .unwrap();
-        let save = profile.home.join("saves/Vanilla263");
-        fs::create_dir_all(&save).unwrap();
-        let level = write_named(
-            &NamedTag {
-                name: "".into(),
-                tag: Tag::compound([(
-                    "Data",
-                    Tag::compound([
-                        ("LevelName", Tag::String("Vanilla263".into())),
-                        ("DataVersion", Tag::Int(4700)),
-                    ]),
-                )]),
-            },
-            Limits::saved(),
-        )
-        .unwrap();
-        fs::write(save.join("level.dat"), &level).unwrap();
+        let make_profile = |name: &str, line: &str, world: &str, dv: i32| {
+            let profile = crate::instances::create(name, None).unwrap();
+            crate::instances::edit(&profile.id, |meta| {
+                meta.game_line = sunrise_launcher_domain::GameLine::parse(line);
+            })
+            .unwrap();
+            let save = profile.home.join("saves").join(world);
+            fs::create_dir_all(&save).unwrap();
+            let level = write_named(
+                &NamedTag {
+                    name: "".into(),
+                    tag: Tag::compound([(
+                        "Data",
+                        Tag::compound([
+                            ("LevelName", Tag::String(world.into())),
+                            ("DataVersion", Tag::Int(dv)),
+                        ]),
+                    )]),
+                },
+                Limits::saved(),
+            )
+            .unwrap();
+            fs::write(save.join("level.dat"), &level).unwrap();
+            crate::instances::find(&profile.id).unwrap()
+        };
 
         let scratch = tempfile::tempdir().unwrap();
         let manifest = format!(
@@ -534,9 +537,8 @@ mod initial_world_fence_tests {
             })
         };
 
-        let instance = crate::instances::find(&profile.id).unwrap();
-        let install_on = |base: &str| {
-            let target = Target::of(&instance).unwrap();
+        let install_on = |instance: &crate::instances::Instance, base: &str| {
+            let target = Target::of(instance).unwrap();
             let request = V2EditRequest {
                 target: &target,
                 identity: target.identity(),
@@ -563,64 +565,78 @@ mod initial_world_fence_tests {
                 hooks,
             )
         };
+        let play_on = |instance: &crate::instances::Instance, base: &str, stop: Option<&str>| {
+            managed_play::Client {
+                instance,
+                accepted_account: Some("fixture"),
+                explicit_account: false,
+                piped: false,
+                registry: || None,
+            }
+            .start(
+                || FirstBuild::installed(base),
+                |_| match stop {
+                    Some(msg) => Err(msg.into()),
+                    None => unreachable!("cross-line Play must remain blocked"),
+                },
+                |_| unreachable!(),
+                &native_mods::Cancellation::default(),
+                |_| {},
+            )
+        };
 
-        // Cross-line first mod install targeting 26.4-0.1.0 is refused with no active-build.json.
-        let Err(InstallError::Refused(msg)) = install_on("26.4-0.1.0") else {
-            panic!("expected cross-line first mod install refusal");
+        let inst_264 = make_profile("Unplayed264", "26.4", "Vanilla264", 4800);
+        let Err(InstallError::Refused(msg)) = install_on(&inst_264, "26.3-0.1.0") else {
+            panic!("expected downgrade first mod install refusal");
         };
         assert!(
-            msg.contains("irreversibly upgrade") && msg.contains("Vanilla263"),
+            msg.contains("last played on a newer game") && msg.contains("Vanilla264"),
             "{msg}"
         );
-        assert!(managed_play::Active::read_pointer(&instance.home)
+        assert!(managed_play::Active::read_pointer(&inst_264.home)
             .unwrap()
             .is_none());
 
-        // Subsequent first Play on 26.4-0.1.0 is still blocked (no bypass via first mod install).
-        let play_264 = managed_play::Client {
-            instance: &instance,
-            accepted_account: Some("fixture"),
-            explicit_account: false,
-            piped: false,
-            registry: || None,
-        }
-        .start(
-            || FirstBuild::installed("26.4-0.1.0"),
-            |_| unreachable!("cross-line Play must remain blocked"),
-            |_| unreachable!(),
-            &native_mods::Cancellation::default(),
-            |_| {},
-        );
+        let play_downgrade = play_on(&inst_264, "26.3-0.1.0", None);
         assert!(
-            matches!(play_264, Err(managed_play::StartError::Other(ref m)) if m.contains("irreversibly upgrade"))
+            matches!(play_downgrade, Err(managed_play::StartError::Other(ref m)) if m.contains("last played on a newer game"))
         );
 
-        // Same-line first mod install targeting 26.3-0.1.0 succeeds and subsequent Play launches.
-        let installed = install_on("26.3-0.1.0").unwrap();
-        assert_eq!(installed.added.len(), 1);
+        let installed_264 = install_on(&inst_264, "26.4-0.1.0").unwrap();
+        assert_eq!(installed_264.added.len(), 1);
         assert_eq!(
-            managed_play::Active::read_pointer(&instance.home)
+            managed_play::Active::read_pointer(&inst_264.home)
                 .unwrap()
                 .expect("same-line first mod install commits active pointer")
                 .base(),
-            "26.3-0.1.0"
+            "26.4-0.1.0"
         );
-        let play_263 = managed_play::Client {
-            instance: &instance,
-            accepted_account: Some("fixture"),
-            explicit_account: false,
-            piped: false,
-            registry: || None,
-        }
-        .start(
-            || FirstBuild::installed("26.3-0.1.0"),
-            |_| Err("reached-launch-after-mod-install".into()),
-            |_| unreachable!(),
-            &native_mods::Cancellation::default(),
-            |_| {},
+        let play_264 = play_on(
+            &inst_264,
+            "26.4-0.1.0",
+            Some("reached-launch-after-mod-install"),
         );
         assert!(
-            matches!(play_263.err(), Some(managed_play::StartError::Other(ref m)) if m == "reached-launch-after-mod-install")
+            matches!(play_264.err(), Some(managed_play::StartError::Other(ref m)) if m == "reached-launch-after-mod-install")
+        );
+
+        let inst_263 = make_profile("Unplayed263", "26.3", "Vanilla263", 4700);
+        let installed_263 = install_on(&inst_263, "26.4-0.1.0").unwrap();
+        assert_eq!(installed_263.added.len(), 1);
+        assert_eq!(
+            managed_play::Active::read_pointer(&inst_263.home)
+                .unwrap()
+                .expect("upgrade first mod install commits active pointer")
+                .base(),
+            "26.4-0.1.0"
+        );
+        let play_upgrade = play_on(
+            &inst_263,
+            "26.4-0.1.0",
+            Some("reached-launch-after-upgrade"),
+        );
+        assert!(
+            matches!(play_upgrade.err(), Some(managed_play::StartError::Other(ref m)) if m == "reached-launch-after-upgrade")
         );
     }
 
