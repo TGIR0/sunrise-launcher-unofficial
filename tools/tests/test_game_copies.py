@@ -266,6 +266,10 @@ SAME_ITEMS = (
     # The launcher reads a project's own manifest too, which may leave out what the mod tool fills in.
     ("crates/sunrise-mod-package/src/manifest.rs", "crates/smod/src/manifest.rs", (
         ('#[serde(deserialize_with = "version_from_str")] pub version: semver::Version,', "pub version: String,"),
+        # Forward-compatibility for sunrise-org/sunrise#8451 (top-level `game` line) so v1.5.0
+        # ships before the game packer writes it; drop once tools/ci/sunrise-commit passes #8451.
+        ('#[serde(default = "api")] pub api: String,',
+         '#[serde(default = "api")] pub api: String, #[serde(default)] pub game: Option<String>,'),
         ('#[serde(default, deserialize_with = "policy_map")]', "#[serde(default)]"),
         ('#[serde(default, deserialize_with = "load_before_ids")]', "#[serde(default)]"),
         ("pub dependencies: BTreeMap<", "pub dependencies: std::collections::BTreeMap<"),
