@@ -418,14 +418,14 @@ fn holding_a_staged_replacement_puts_back_its_archive_row_and_pin() {
 }
 
 #[test]
-fn world_upgrade_question_formats_warning_and_keep_every_mod_still_asks_user() {
+fn world_downgrade_question_formats_warning_and_keep_every_mod_still_asks_user() {
     use crate::browser::sunrise::registry_install::SwitchPolicy;
     use crate::worlds::switch::Question;
 
     let question = SwitchQuestion {
-        build: "26.4-0.1.0".into(),
+        build: "26.3-0.1.0".into(),
         worlds: Question {
-            upgrade: vec!["Survival".into()],
+            newer: vec!["Survival".into()],
             ..Question::default()
         },
         held: Vec::new(),
@@ -438,7 +438,7 @@ fn world_upgrade_question_formats_warning_and_keep_every_mod_still_asks_user() {
     assert_eq!(SwitchPolicy::KeepEveryMod.answer(&question), None);
     assert_eq!(
         question.world_lines(),
-        ["Survival: will be irreversibly upgraded for a newer Minecraft version."]
+        ["Survival: last played on a newer game."]
     );
 }
 
@@ -529,8 +529,8 @@ fn run_isolated_child(env_key: &str, test_name: &str) -> bool {
 }
 
 #[test]
-fn unplayed_imported_26_3_profile_switch_flags_upgrade_with_equal_or_missing_data_version() {
-    const TEST: &str = "browser::sunrise::registry_install::v2::switch_v2::tests::unplayed_imported_26_3_profile_switch_flags_upgrade_with_equal_or_missing_data_version";
+fn unplayed_imported_26_3_profile_upgrade_skips_prompt_while_downgrade_prompts() {
+    const TEST: &str = "browser::sunrise::registry_install::v2::switch_v2::tests::unplayed_imported_26_3_profile_upgrade_skips_prompt_while_downgrade_prompts";
     if !run_isolated_child("SUNRISE_TEST_UNPLAYED_IMPORTED_SWITCH", TEST) {
         return;
     }
@@ -548,55 +548,38 @@ fn unplayed_imported_26_3_profile_switch_flags_upgrade_with_equal_or_missing_dat
         .unwrap()
         .is_none());
 
-    let run_switch = |decision: SwitchDecision| {
-        let inst = crate::instances::find(&profile.id).unwrap();
-        let target = Target::of(&inst).unwrap();
-        let cancel = Cancellation::default();
-        switch_profile_build_v2_with(
-            &target,
-            target.identity(),
-            "26.4-0.1.0",
-            Some(BuildChoice::Follow(Channel::Stable)),
-            V2SwitchHooks {
-                switch: SwitchHooks {
-                    cancellation: &cancel,
-                    progress: &|_| {},
-                    approve: &|question| {
-                        assert_eq!(question.worlds.upgrade, ["EqualWorld", "MissingWorld"]);
-                        assert!(question.worlds.unknown_order.is_empty(), "{question:?}");
-                        Ok(decision)
+    let run_switch =
+        |tag: &str, approve: &dyn Fn(&SwitchQuestion) -> Result<SwitchDecision, String>| {
+            let inst = crate::instances::find(&profile.id).unwrap();
+            let target = Target::of(&inst).unwrap();
+            let cancel = Cancellation::default();
+            switch_profile_build_v2_with(
+                &target,
+                target.identity(),
+                tag,
+                Some(BuildChoice::Follow(Channel::Stable)),
+                V2SwitchHooks {
+                    switch: SwitchHooks {
+                        cancellation: &cancel,
+                        progress: &|_| {},
+                        approve,
+                        at_cutoff: &|| Ok(()),
                     },
-                    at_cutoff: &|| Ok(()),
+                    confirm_publisher_change: None,
+                    pin_dir: None,
+                    recover_held: false,
                 },
-                confirm_publisher_change: None,
-                pin_dir: None,
-                recover_held: false,
-            },
-            || Ok(empty_v2_index("26.4-0.1.0")),
-            &fetch_release_bytes,
-            &attestation::verify_release,
-        )
-    };
+                || Ok(empty_v2_index(tag)),
+                &fetch_release_bytes,
+                &attestation::verify_release,
+            )
+        };
 
-    assert!(matches!(
-        run_switch(SwitchDecision::Cancel).unwrap(),
-        Switched::Stayed
-    ));
-    assert!(crate::managed_play::Active::read_pointer(&profile.home)
-        .unwrap()
-        .is_none());
-    assert_eq!(
-        crate::instances::find(&profile.id)
-            .unwrap()
-            .game_line
-            .as_str(),
-        "26.3"
-    );
-    assert_eq!(fs::read(&equal_path).unwrap(), equal_before);
-    assert_eq!(fs::read(&missing_path).unwrap(), missing_before);
-
-    let Switched::Changed(active) = run_switch(SwitchDecision::TurnOff).unwrap() else {
-        panic!("expected confirmed switch to 26.4-0.1.0");
+    let Switched::Changed(active) = run_switch("26.4-0.1.0", &|_| {
+        unreachable!("cross-line upgrade must not prompt")
+    })
+    .unwrap() else {
+        panic!("expected upgrade switch to 26.4-0.1.0");
     };
     assert_eq!(active.base(), "26.4-0.1.0");
     assert_eq!(
@@ -605,6 +588,49 @@ fn unplayed_imported_26_3_profile_switch_flags_upgrade_with_equal_or_missing_dat
             .game_line
             .as_str(),
         "26.4"
+    );
+    assert_eq!(fs::read(&equal_path).unwrap(), equal_before);
+    assert_eq!(fs::read(&missing_path).unwrap(), missing_before);
+
+    setup_isolated_build("26.3-0.1.0", 4800);
+    let downgrade_check = |decision: SwitchDecision| {
+        run_switch("26.3-0.1.0", &|question| {
+            assert_eq!(question.worlds.newer, ["EqualWorld", "MissingWorld"]);
+            assert!(question.worlds.unknown_order.is_empty(), "{question:?}");
+            Ok(decision)
+        })
+    };
+    assert!(matches!(
+        downgrade_check(SwitchDecision::Cancel).unwrap(),
+        Switched::Stayed
+    ));
+    assert_eq!(
+        crate::managed_play::Active::read_pointer(&profile.home)
+            .unwrap()
+            .unwrap()
+            .base(),
+        "26.4-0.1.0"
+    );
+    assert_eq!(
+        crate::instances::find(&profile.id)
+            .unwrap()
+            .game_line
+            .as_str(),
+        "26.4"
+    );
+    assert_eq!(fs::read(&equal_path).unwrap(), equal_before);
+    assert_eq!(fs::read(&missing_path).unwrap(), missing_before);
+
+    let Switched::Changed(active) = downgrade_check(SwitchDecision::TurnOff).unwrap() else {
+        panic!("expected confirmed downgrade switch to 26.3-0.1.0");
+    };
+    assert_eq!(active.base(), "26.3-0.1.0");
+    assert_eq!(
+        crate::instances::find(&profile.id)
+            .unwrap()
+            .game_line
+            .as_str(),
+        "26.3"
     );
     assert_eq!(fs::read(&equal_path).unwrap(), equal_before);
     assert_eq!(fs::read(&missing_path).unwrap(), missing_before);

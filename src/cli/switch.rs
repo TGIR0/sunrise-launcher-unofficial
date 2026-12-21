@@ -16,7 +16,7 @@ pub(super) struct SwitchArgs {
     /// The profile to switch (name or id; defaults to the selected profile)
     #[arg(long)]
     pub(super) profile: Option<String>,
-    /// Allow a switch that could irreversibly upgrade or risk saved worlds
+    /// Allow a switch that could risk saved worlds
     #[arg(long)]
     pub(super) confirm_world_loss: bool,
 }
@@ -381,7 +381,7 @@ mod tests {
     #[test]
     fn confirm_world_loss_blocks_revoked_only_and_wanted_mod_impacts_non_tty() {
         let mut world_only = blank_question("26.4-0.1.0");
-        world_only.worlds.upgrade.push("Survival".into());
+        world_only.worlds.newer.push("Survival".into());
 
         let mut out = Vec::new();
         assert_eq!(
@@ -436,7 +436,7 @@ mod tests {
     }
 
     #[test]
-    fn write_question_prints_incompatible_26_3_mods_and_26_4_world_upgrade_warning() {
+    fn write_question_prints_incompatible_mods_and_world_downgrade_warning() {
         let mut q = blank_question("26.4-0.1.0");
         q.held.push("Zoom263".into());
         q.unproved.push("ShaderBridge263".into());
@@ -449,7 +449,7 @@ mod tests {
             "ShaderBridge263".into(),
             "Revoked263".into(),
         ]);
-        q.worlds.upgrade.push("Survival".into());
+        q.worlds.newer.push("Survival".into());
 
         let mut out = Vec::new();
         assert_eq!(
@@ -469,7 +469,7 @@ mod tests {
         for line in q.world_lines() {
             assert!(text.contains(&line), "{text}");
         }
-        assert!(text.contains("irreversibly upgraded"), "{text}");
+        assert!(text.contains("last played on a newer game"), "{text}");
         assert!(
             text.contains("To decide, run Switch in a terminal."),
             "{text}"

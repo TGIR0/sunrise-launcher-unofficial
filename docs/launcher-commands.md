@@ -116,7 +116,7 @@ Switch a profile to an exact installed and prepared game build.
 
 - `TAG`: The target build tag
 - `--profile`: The profile to switch (name or id; defaults to the selected profile)
-- `--confirm-world-loss`: Allow a switch that could irreversibly upgrade or risk saved worlds
+- `--confirm-world-loss`: Allow a switch that could risk saved worlds
 
 MCP: none: the player's switch.
 
@@ -312,7 +312,7 @@ Look for a newer Sunrise release and launcher, and install them.
 - `--check`: Only report what is available
 - `--game`: Target Minecraft version line (e.g. 26.3, 26.4, 26.4.1)
 - `--profile`: The profile to update (name or id; defaults to the selected profile)
-- `--confirm-world-loss`: Allow switching to a newer Minecraft version that could irreversibly upgrade or risk saved worlds
+- `--confirm-world-loss`: Allow switching to another Minecraft version that could risk saved worlds
 
 MCP: `update`.
 

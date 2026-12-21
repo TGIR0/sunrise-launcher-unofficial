@@ -700,7 +700,7 @@ fn switch_approve_enforces_confirm_world_loss_and_omission_gates() {
         removed: Vec::new(),
         wanted_left_out: Vec::new(),
     };
-    world_only.worlds.upgrade.push("Survival".into());
+    world_only.worlds.newer.push("Survival".into());
 
     let mut guidance = Vec::new();
     assert_eq!(

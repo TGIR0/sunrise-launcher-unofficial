@@ -115,7 +115,6 @@ impl SwitchQuestion {
         #[derive(Default)]
         struct Summary<'a> {
             newer: bool,
-            upgrade: bool,
             unknown_order: bool,
             mods: Option<&'a [String]>,
         }
@@ -127,9 +126,6 @@ impl SwitchQuestion {
         }
         for world in &self.worlds.newer {
             by_world.entry(world.as_str()).or_default().newer = true;
-        }
-        for world in &self.worlds.upgrade {
-            by_world.entry(world.as_str()).or_default().upgrade = true;
         }
         for world in &self.worlds.unknown_order {
             by_world.entry(world.as_str()).or_default().unknown_order = true;
@@ -145,10 +141,6 @@ impl SwitchQuestion {
             .filter_map(|(world, summary)| {
                 let age = if summary.newer {
                     Some(tr("last played on a newer game"))
-                } else if summary.upgrade {
-                    Some(tr(
-                        "will be irreversibly upgraded for a newer Minecraft version",
-                    ))
                 } else if summary.unknown_order {
                     Some(tr("last game build is unknown"))
                 } else {

@@ -852,48 +852,60 @@ mod cli_log_tests {
             return;
         }
         use sunrise_launcher_nbt::{write_named, Limits, NamedTag, Tag};
-        let tag = "26.4-0.1.0";
-        let base = backend::version_dir(tag);
-        std::fs::create_dir_all(&base).unwrap();
-        std::fs::write(
-            base.join("research-lock.json"),
-            r#"{"minecraft":{"version":"26.4","client_sha1":"c","server_sha1":"s"}}"#,
-        )
-        .unwrap();
-        std::fs::write(base.join(".installed"), []).unwrap();
-        std::fs::write(base.join(backend::CLIENT), b"fixture 26.4 client").unwrap();
-        let resources = backend::resources(tag);
-        std::fs::create_dir_all(&resources).unwrap();
-        std::fs::write(
-            resources.join("sunrise-resources.json"),
-            r#"{"data_version":4800}"#,
-        )
-        .unwrap();
+        let seed_build = |tag: &str, mc: &str, dv: i32| {
+            let base = backend::version_dir(tag);
+            std::fs::create_dir_all(&base).unwrap();
+            std::fs::write(
+                base.join("research-lock.json"),
+                format!(
+                    r#"{{"minecraft":{{"version":"{mc}","client_sha1":"c","server_sha1":"s"}}}}"#
+                ),
+            )
+            .unwrap();
+            std::fs::write(base.join(".installed"), []).unwrap();
+            std::fs::write(base.join(backend::CLIENT), format!("fixture {mc} client")).unwrap();
+            let resources = backend::resources(tag);
+            std::fs::create_dir_all(&resources).unwrap();
+            std::fs::write(
+                resources.join("sunrise-resources.json"),
+                format!(r#"{{"data_version":{dv}}}"#),
+            )
+            .unwrap();
+        };
+        let (tag_263, tag_264) = ("26.3-0.1.0", "26.4-0.1.0");
+        seed_build(tag_263, "26.3", 4700);
+        seed_build(tag_264, "26.4", 4800);
 
-        let imported = instances::create("Imported", None).unwrap();
-        instances::edit(&imported.id, |meta| {
-            meta.game_line = sunrise_launcher_domain::GameLine::parse("26.3");
-        })
-        .unwrap();
-        let save = imported.home.join("saves/ImportedWorld");
-        std::fs::create_dir_all(&save).unwrap();
-        let level_bytes = write_named(
-            &NamedTag {
-                name: "".into(),
-                tag: Tag::compound([(
-                    "Data",
-                    Tag::compound([
-                        ("LevelName", Tag::String("ImportedWorld".into())),
-                        ("DataVersion", Tag::Int(4700)),
-                    ]),
-                )]),
-            },
-            Limits::saved(),
-        )
-        .unwrap();
-        let level_path = save.join("level.dat");
-        std::fs::write(&level_path, &level_bytes).unwrap();
-        let imported = instances::find(&imported.id).unwrap();
+        let make_world = |profile: &str, line: &str, world: &str, dv: i32| {
+            let created = instances::create(profile, None).unwrap();
+            instances::edit(&created.id, |meta| {
+                meta.game_line = sunrise_launcher_domain::GameLine::parse(line);
+            })
+            .unwrap();
+            let save = created.home.join("saves").join(world);
+            std::fs::create_dir_all(&save).unwrap();
+            let level_bytes = write_named(
+                &NamedTag {
+                    name: "".into(),
+                    tag: Tag::compound([(
+                        "Data",
+                        Tag::compound([
+                            ("LevelName", Tag::String(world.into())),
+                            ("DataVersion", Tag::Int(dv)),
+                        ]),
+                    )]),
+                },
+                Limits::saved(),
+            )
+            .unwrap();
+            let level_path = save.join("level.dat");
+            std::fs::write(&level_path, &level_bytes).unwrap();
+            (
+                instances::find(&created.id).unwrap(),
+                level_path,
+                level_bytes,
+            )
+        };
         let make_client = |instance| Client {
             instance,
             accepted_account: Some("fixture"),
@@ -901,41 +913,30 @@ mod cli_log_tests {
             piped: false,
             registry: || None,
         };
-        let blocked = make_client(&imported).start(
-            || FirstBuild::installed(tag),
-            |_| unreachable!("world fence must block before launch"),
+
+        let (newer, newer_level, newer_bytes) = make_world("Newer", "26.4", "NewerWorld", 4800);
+        let blocked = make_client(&newer).start(
+            || FirstBuild::installed(tag_263),
+            |_| unreachable!("world fence must block downgrade before launch"),
             |_| unreachable!(),
             &native_mods::Cancellation::default(),
             |_| {},
         );
         let Err(StartError::Other(msg)) = blocked else {
-            panic!("expected first Play world fence refusal");
+            panic!("expected first Play downgrade world fence refusal");
         };
         assert!(
-            msg.contains("irreversibly upgrade") && msg.contains("ImportedWorld"),
+            msg.contains("last played on a newer game") && msg.contains("NewerWorld"),
             "{msg}"
         );
-        assert!(Active::read_pointer(&imported.home).unwrap().is_none());
-        let reopened = Profile::open(&imported.home, None).unwrap();
+        assert!(Active::read_pointer(&newer.home).unwrap().is_none());
+        let reopened = Profile::open(&newer.home, None).unwrap();
         assert!(reopened.active().unwrap().is_none());
         drop(reopened);
-        assert!(!crate::profile_txn::recovery_pending(&imported.home).unwrap());
-        assert_eq!(std::fs::read(&level_path).unwrap(), level_bytes);
-
-        let tag_263 = "26.3-0.1.0";
-        let base_263 = backend::version_dir(tag_263);
-        std::fs::create_dir_all(&base_263).unwrap();
-        std::fs::write(base_263.join(".installed"), []).unwrap();
-        std::fs::write(base_263.join(backend::CLIENT), b"fixture 26.3 client").unwrap();
-        let res_263 = backend::resources(tag_263);
-        std::fs::create_dir_all(&res_263).unwrap();
-        std::fs::write(
-            res_263.join("sunrise-resources.json"),
-            r#"{"data_version":4700}"#,
-        )
-        .unwrap();
-        let same_line = make_client(&imported).start(
-            || FirstBuild::installed(tag_263),
+        assert!(!crate::profile_txn::recovery_pending(&newer.home).unwrap());
+        assert_eq!(std::fs::read(&newer_level).unwrap(), newer_bytes);
+        let same_line = make_client(&newer).start(
+            || FirstBuild::installed(tag_264),
             |_| Err("reached-launch-same-line".into()),
             |_| unreachable!(),
             &native_mods::Cancellation::default(),
@@ -945,16 +946,34 @@ mod cli_log_tests {
             matches!(same_line.err(), Some(StartError::Other(ref m)) if m == "reached-launch-same-line")
         );
         assert_eq!(
+            Active::read_pointer(&newer.home).unwrap().unwrap().base(),
+            tag_264
+        );
+
+        let (imported, imported_level, imported_bytes) =
+            make_world("Imported", "26.3", "ImportedWorld", 4700);
+        let upgrade = make_client(&imported).start(
+            || FirstBuild::installed(tag_264),
+            |_| Err("reached-launch-upgrade".into()),
+            |_| unreachable!(),
+            &native_mods::Cancellation::default(),
+            |_| {},
+        );
+        assert!(
+            matches!(upgrade.err(), Some(StartError::Other(ref m)) if m == "reached-launch-upgrade")
+        );
+        assert_eq!(
             Active::read_pointer(&imported.home)
                 .unwrap()
                 .unwrap()
                 .base(),
-            tag_263
+            tag_264
         );
+        assert_eq!(std::fs::read(&imported_level).unwrap(), imported_bytes);
 
         let empty = instances::create("Empty", None).unwrap();
         let reached = make_client(&empty).start(
-            || FirstBuild::installed(tag),
+            || FirstBuild::installed(tag_264),
             |_| Err("reached-launch-after-commit".into()),
             |_| unreachable!(),
             &native_mods::Cancellation::default(),
@@ -970,7 +989,7 @@ mod cli_log_tests {
                 .unwrap()
                 .expect("empty profile commits active pointer")
                 .base(),
-            tag
+            tag_264
         );
     }
 }

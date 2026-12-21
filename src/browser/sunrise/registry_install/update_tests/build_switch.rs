@@ -785,69 +785,94 @@ fn switch_with_approve(
     )
 }
 
+fn assert_switched(f: &Fixture, s: Switched, to: (&str, &str), lvl: (&Path, &[u8])) {
+    let Switched::Changed(active) = s else {
+        panic!("expected switch to {}", to.0)
+    };
+    assert_eq!((active.base(), played_base(f).as_str()), (to.0, to.0));
+    assert_eq!(saved_game_line(f).as_deref(), Some(to.1));
+    assert_active_pointer_has_no_game_line(f);
+    assert_eq!(fs::read(lvl.0).unwrap(), lvl.1);
+}
+
+fn assert_upgrade_silent(f: &mut Fixture, to: (&str, &str), ch: Option<BuildChoice>, lvl: &Path) {
+    let before = fs::read(lvl).unwrap();
+    let s = switch_with_approve(f, to.0, ch, &|_| unreachable!("upgrade must not prompt")).unwrap();
+    assert_switched(f, s, to, (lvl, &before));
+    f.instance = crate::instances::find(&f.instance.id).unwrap();
+}
+
+fn assert_downgrade(
+    f: &Fixture,
+    [from, to]: [(&str, &str); 2],
+    ch: Option<BuildChoice>,
+    (world, lvl): (&str, &Path),
+) {
+    let before = fs::read(lvl).unwrap();
+    let prompted = std::cell::Cell::new(0);
+    let cancelled = switch_with_approve(f, to.0, ch, &|q| {
+        prompted.set(prompted.get() + 1);
+        assert_eq!(q.worlds.newer, [world]);
+        let lines = q.world_lines();
+        assert!(lines
+            .iter()
+            .any(|l| l.contains("last played on a newer game")));
+        assert_eq!(SwitchPolicy::KeepEveryMod.answer(q), None);
+        Ok(SwitchDecision::Cancel)
+    })
+    .unwrap();
+    assert!(matches!(cancelled, Switched::Stayed));
+    assert_eq!((prompted.get(), played_base(f).as_str()), (1, from.0));
+    assert_eq!(saved_game_line(f).as_deref(), Some(from.1));
+    assert_eq!(fs::read(lvl).unwrap(), before);
+
+    let confirmed = switch_with_approve(f, to.0, ch, &|q| {
+        prompted.set(prompted.get() + 1);
+        assert_eq!(q.worlds.newer, [world]);
+        Ok(SwitchDecision::TurnOff)
+    })
+    .unwrap();
+    assert_eq!(prompted.get(), 2);
+    assert_switched(f, confirmed, to, (lvl, &before));
+}
+
 #[test]
-fn cross_mc_upgrade_26_3_to_26_4_cancels_atomically_and_confirms_game_line() {
+fn cross_mc_upgrade_26_3_to_26_4_switches_without_prompt_and_downgrade_prompts() {
     Fixture::run(
         concat!(
             module_path!(),
-            "::cross_mc_upgrade_26_3_to_26_4_cancels_atomically_and_confirms_game_line"
+            "::cross_mc_upgrade_26_3_to_26_4_switches_without_prompt_and_downgrade_prompts"
         ),
-        |fixture| {
+        |mut fixture| {
             installed_version("26.3-0.1.0", 4700);
             installed_version("26.4-0.1.0", 4800);
             fs::create_dir_all(fixture.home()).unwrap();
             fixture.play_on("26.3-0.1.0");
             let level = world_with_version(fixture.home(), "Main World", 4700);
-            let level_before = fs::read(&level).unwrap();
             assert_eq!(played_base(&fixture), "26.3-0.1.0");
             assert_eq!(saved_game_line(&fixture), None);
 
-            let prompted = std::cell::Cell::new(0);
             let choice = Some(BuildChoice::Follow(crate::instances::Channel::Stable));
-            let cancelled = switch_with_approve(&fixture, "26.4-0.1.0", choice, &|question| {
-                prompted.set(prompted.get() + 1);
-                assert_eq!(question.worlds.upgrade, ["Main World"]);
-                assert!(question
-                    .world_lines()
-                    .iter()
-                    .any(|line| line.contains("irreversibly upgraded")));
-                assert_eq!(SwitchPolicy::KeepEveryMod.answer(question), None);
-                Ok(SwitchDecision::Cancel)
-            })
-            .unwrap();
-            assert!(matches!(cancelled, Switched::Stayed));
-            assert_eq!(prompted.get(), 1);
-            assert_eq!(played_base(&fixture), "26.3-0.1.0");
-            assert_eq!(saved_game_line(&fixture), None);
-            assert_eq!(fs::read(&level).unwrap(), level_before);
-
-            let confirmed = switch_with_approve(&fixture, "26.4-0.1.0", choice, &|question| {
-                prompted.set(prompted.get() + 1);
-                assert_eq!(question.worlds.upgrade, ["Main World"]);
-                Ok(SwitchDecision::TurnOff)
-            })
-            .unwrap();
-            let Switched::Changed(active) = confirmed else {
-                panic!("expected confirmed switch to 26.4-0.1.0");
-            };
-            assert_eq!(prompted.get(), 2);
-            assert_eq!(active.base(), "26.4-0.1.0");
-            assert_eq!(played_base(&fixture), "26.4-0.1.0");
-            assert_eq!(saved_game_line(&fixture).as_deref(), Some("26.4"));
-            assert_active_pointer_has_no_game_line(&fixture);
-            assert_eq!(fs::read(&level).unwrap(), level_before);
+            assert_upgrade_silent(&mut fixture, ("26.4-0.1.0", "26.4"), choice, &level);
+            let level = world_with_version(fixture.home(), "Main World", 4800);
+            assert_downgrade(
+                &fixture,
+                [("26.4-0.1.0", "26.4"), ("26.3-0.1.0", "26.3")],
+                choice,
+                ("Main World", &level),
+            );
         },
     );
 }
 
 #[test]
-fn cross_mc_patch_upgrade_26_4_to_26_4_1_cancels_atomically_and_confirms_game_line() {
+fn cross_mc_patch_upgrade_26_4_to_26_4_1_switches_without_prompt_and_downgrade_prompts() {
     Fixture::run(
         concat!(
             module_path!(),
-            "::cross_mc_patch_upgrade_26_4_to_26_4_1_cancels_atomically_and_confirms_game_line"
+            "::cross_mc_patch_upgrade_26_4_to_26_4_1_switches_without_prompt_and_downgrade_prompts"
         ),
-        |fixture| {
+        |mut fixture| {
             installed_version("26.4-0.1.0", 4800);
             installed_version("26.4.1-0.1.0", 4800);
             fs::create_dir_all(fixture.home()).unwrap();
@@ -857,51 +882,25 @@ fn cross_mc_patch_upgrade_26_4_to_26_4_1_cancels_atomically_and_confirms_game_li
             })
             .unwrap();
             let level = world_with_version(fixture.home(), "Patch World", 4800);
-            let level_before = fs::read(&level).unwrap();
             assert_eq!(saved_game_line(&fixture).as_deref(), Some("26.4"));
 
-            let prompted = std::cell::Cell::new(0);
-            let cancelled = switch_with_approve(&fixture, "26.4.1-0.1.0", None, &|question| {
-                prompted.set(prompted.get() + 1);
-                assert_eq!(question.worlds.upgrade, ["Patch World"]);
-                assert!(question
-                    .world_lines()
-                    .iter()
-                    .any(|line| line.contains("irreversibly upgraded")));
-                Ok(SwitchDecision::Cancel)
-            })
-            .unwrap();
-            assert!(matches!(cancelled, Switched::Stayed));
-            assert_eq!(prompted.get(), 1);
-            assert_eq!(played_base(&fixture), "26.4-0.1.0");
-            assert_eq!(saved_game_line(&fixture).as_deref(), Some("26.4"));
-            assert_eq!(fs::read(&level).unwrap(), level_before);
-
-            let confirmed = switch_with_approve(&fixture, "26.4.1-0.1.0", None, &|question| {
-                prompted.set(prompted.get() + 1);
-                assert_eq!(question.worlds.upgrade, ["Patch World"]);
-                Ok(SwitchDecision::TurnOff)
-            })
-            .unwrap();
-            let Switched::Changed(active) = confirmed else {
-                panic!("expected confirmed switch to 26.4.1-0.1.0");
-            };
-            assert_eq!(prompted.get(), 2);
-            assert_eq!(active.base(), "26.4.1-0.1.0");
-            assert_eq!(played_base(&fixture), "26.4.1-0.1.0");
-            assert_eq!(saved_game_line(&fixture).as_deref(), Some("26.4.1"));
-            assert_active_pointer_has_no_game_line(&fixture);
-            assert_eq!(fs::read(&level).unwrap(), level_before);
+            assert_upgrade_silent(&mut fixture, ("26.4.1-0.1.0", "26.4.1"), None, &level);
+            assert_downgrade(
+                &fixture,
+                [("26.4.1-0.1.0", "26.4.1"), ("26.4-0.1.0", "26.4")],
+                None,
+                ("Patch World", &level),
+            );
         },
     );
 }
 
 #[test]
-fn same_line_26_3_update_does_not_prompt_cross_version_world_upgrade() {
+fn same_line_26_3_update_prompts_unknown_order_without_downgrade_warning() {
     Fixture::run(
         concat!(
             module_path!(),
-            "::same_line_26_3_update_does_not_prompt_cross_version_world_upgrade"
+            "::same_line_26_3_update_prompts_unknown_order_without_downgrade_warning"
         ),
         |fixture| {
             installed_version("26.3-0.1.0", 4700);
@@ -910,18 +909,21 @@ fn same_line_26_3_update_does_not_prompt_cross_version_world_upgrade() {
             fixture.play_on("26.3-0.1.0");
             world_with_version(fixture.home(), "Same Line World", 4700);
 
+            let prompted = std::cell::Cell::new(0);
             let outcome = switch_with_approve(&fixture, "26.3-0.2.0", None, &|question| {
-                assert!(question.worlds.upgrade.is_empty(), "{question:?}");
+                prompted.set(prompted.get() + 1);
+                assert_eq!(question.worlds.unknown_order, ["Same Line World"]);
                 assert!(question.worlds.newer.is_empty(), "{question:?}");
-                assert!(question
+                assert!(!question
                     .world_lines()
                     .iter()
-                    .all(|line| !line.contains("irreversibly upgraded")));
+                    .any(|l| l.contains("newer game")));
                 Ok(SwitchDecision::TurnOff)
             })
             .unwrap();
+            assert_eq!(prompted.get(), 1);
             let Switched::Changed(active) = outcome else {
-                panic!("expected switch to 26.3-0.2.0");
+                panic!("expected switch to 26.3-0.2.0")
             };
             assert_eq!(active.base(), "26.3-0.2.0");
             assert_eq!(saved_game_line(&fixture).as_deref(), Some("26.3"));
