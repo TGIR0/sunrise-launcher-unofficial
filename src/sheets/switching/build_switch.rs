@@ -892,8 +892,8 @@ pub(super) fn can_fast_save_choice(
         Ok(None) => {
             unplayed_target == Some(tag)
                 && installed
-                && sunrise_launcher::instances::GameLine::of_tag(tag)
-                    .is_none_or(|line| line == instance.game_line)
+                && managed_play::installed_game_line(tag)
+                    .is_some_and(|line| line == instance.game_line)
                 && matches!(
                     sunrise_launcher::worlds::review_risk(
                         &instance.home,

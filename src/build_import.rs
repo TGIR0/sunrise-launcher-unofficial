@@ -1,8 +1,8 @@
 //! Game builds the player imports: a `sunrise-client` they already have (one built on their
 //! fork's Actions, to try a merged change before the next Nightly), installed as its own
 //! version beside the releases. The program alone can't start: it needs a version folder's
-//! game files. So an import copies an installed base's folder (a signed release/Nightly, or an
-//! explicitly selected unsigned developer base), including its
+//! game files. So an import copies an installed base's folder (a signed release, Nightly or Dev
+//! build, or an explicitly selected unsigned developer base), including its
 //! research-lock.json, preparer sources and prepared resources) with the picked program in
 //! place of that version's own, as a native build is (`native_mods::install`).
 //!
@@ -67,11 +67,12 @@ fn eligible_base(version: &str) -> bool {
             .strip_prefix('v')
             .is_some_and(|rest| rest.starts_with(|c: char| c.is_ascii_digit()))
         || crate::nightly::date_of(version).is_some()
+        || backend::dev_date(version).is_some()
         || crate::developer_install::is_developer(version)
 }
 
 /// The installed version an import takes its game files from: `requested` (`--version`), else
-/// `selected` when it is an eligible base, else the newest installed release or Nightly.
+/// `selected` when it is an eligible base, else the newest installed release, Nightly or Dev build.
 /// Legacy and developer bases never enter that automatic fallback.
 fn base_for(
     installed: &[String],
@@ -81,15 +82,18 @@ fn base_for(
     let usable = |v: &str| eligible_base(v) && installed.iter().any(|t| t == v);
     match requested {
         Some(b) if usable(b) => Ok(b.to_owned()),
-        Some(b) => Err(trf("{version} is not an installed base. Choose an installed release, Nightly or local unsigned developer build.", &[("version", b)])),
+        Some(b) => Err(trf(
+            "{version} is not an installed base. Choose an installed release, Nightly, Dev or local unsigned developer build.",
+            &[("version", b)],
+        )),
         None => {
             selected
                 .filter(|s| usable(s))
                 .map(str::to_owned)
                 .or_else(|| native_mods::newest_installed(installed).cloned())
                 .ok_or_else(|| {
-                    tr("Install a release or Nightly, or explicitly select a local unsigned developer base first: an imported build reuses its game files.")
-                .to_string()
+                    tr("Install a release, Nightly or Dev build, or explicitly select a local unsigned developer base first: an imported build reuses its game files.")
+                        .to_string()
                 })
         }
     }
@@ -712,6 +716,46 @@ mod tests {
             "imported-2026-10-31-abcdef0",
         ] {
             assert!(asked(b).is_err(), "{b}");
+        }
+    }
+
+    #[test]
+    fn eligible_bases_accept_dev_versioned_nightly_and_multiline_stable_only() {
+        let accepted = [
+            "dev-2026-12-20-0c02067",
+            "dev-26.3-2026-12-20-0c02067",
+            "dev-26.4-2026-12-20-1a2b3c4",
+            "dev-26.4.1-2026-12-20-2b3c4d5",
+            "nightly-26.4-2026-12-20-1a2b3c4",
+            "nightly-26.4.1-2026-12-20-2b3c4d5",
+            "26.4-0.1.0",
+            "26.4.1-0.1.0",
+        ];
+        let installed: Vec<String> = accepted.iter().map(|&tag| tag.to_owned()).collect();
+        for tag in accepted {
+            assert!(eligible_base(tag), "{tag}");
+            assert_eq!(base_for(&installed, Some(tag), None), Ok(tag.to_owned()));
+            assert_eq!(base_for(&installed, None, Some(tag)), Ok(tag.to_owned()));
+            let solo = [tag.to_owned()];
+            assert_eq!(base_for(&solo, None, None), Ok(tag.to_owned()));
+        }
+
+        let rejected = [
+            "dev-026.4-2026-12-20-1a2b3c4",
+            "dev-26.4.1.2-2026-12-20-1a2b3c4",
+            "dev-notadate-1a2b3c4",
+            "dev-2026-12-20",
+            "imported-2026-12-20-abcdef0",
+            "native-c9d474d-0123456789ab",
+            "test-2026-12-20-1a2b3c4",
+        ];
+        for tag in rejected {
+            assert!(!eligible_base(tag), "{tag}");
+            let solo = [tag.to_owned()];
+            assert!(base_for(&solo, Some(tag), None).is_err(), "{tag}");
+            assert!(base_for(&solo, None, Some(tag)).is_err(), "{tag}");
+            assert!(base_for(&solo, None, None).is_err(), "{tag}");
+            assert!(base_for(&installed, Some(tag), None).is_err(), "{tag}");
         }
     }
 }

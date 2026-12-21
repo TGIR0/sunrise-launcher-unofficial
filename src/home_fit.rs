@@ -160,8 +160,7 @@ pub(crate) fn names<'a>(mods: impl IntoIterator<Item = &'a str>) -> String {
     )
 }
 
-/// Each build's name, with its short commit when two of `tags` would read the same
-/// ("Nightly · Nov 20 · 0c02067"), so a suggestion and a blocker row can't be confused.
+/// Each build's name, adding a short commit (or raw tag if commitless) when two labels match.
 pub(crate) fn distinct_names(tags: &[&str]) -> Vec<String> {
     let plain: Vec<String> = tags
         .iter()
@@ -171,12 +170,12 @@ pub(crate) fn distinct_names(tags: &[&str]) -> Vec<String> {
         .zip(&plain)
         .map(|(tag, name)| {
             let twins = plain.iter().filter(|other| *other == name).count() > 1;
-            match tag.rsplit('-').next().filter(|_| twins) {
-                Some(commit) if commit != *tag => format!(
-                    "{name} · {}",
-                    sunrise_launcher::nightly::short_commit(commit)
-                ),
-                _ => name.clone(),
+            if !twins {
+                return name.clone();
+            }
+            match crate::sheets::build_commit(tag) {
+                Some(commit) => format!("{name} · {}", commit.get(..7).unwrap_or(commit)),
+                None => (*tag).to_owned(),
             }
         })
         .collect()
@@ -474,6 +473,35 @@ mod tests {
         assert_eq!(
             names[2],
             crate::sheets::build_name("nightly-2026-11-18-ccccccc")
+        );
+    }
+
+    #[test]
+    fn stable_builds_across_lines_stay_plain_and_versioned_twins_use_commit() {
+        assert_eq!(
+            distinct_names(&["26.3-0.1.0", "26.4-0.1.0", "26.4.1-0.1.0"]),
+            [
+                "26.3 · Stable 0.1.0",
+                "26.4 · Stable 0.1.0",
+                "26.4.1 · Stable 0.1.0",
+            ]
+        );
+        assert_eq!(
+            distinct_names(&[
+                "nightly-26.4-2026-12-20-1a2b3c4",
+                "nightly-26.4-2026-12-20-2b3c4d5",
+            ]),
+            [
+                "26.4 · Nightly Dec 20 · 1a2b3c4",
+                "26.4 · Nightly Dec 20 · 2b3c4d5",
+            ]
+        );
+        assert_eq!(
+            distinct_names(&[
+                "nightly-26.4-2026-12-20",
+                "nightly-26.4-2026-12-20-1a2b3c4567890",
+            ]),
+            ["nightly-26.4-2026-12-20", "26.4 · Nightly Dec 20 · 1a2b3c4",]
         );
     }
 

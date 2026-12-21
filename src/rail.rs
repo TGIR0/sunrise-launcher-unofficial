@@ -30,6 +30,41 @@ fn label_opacity(open: f32) -> f32 {
     ((open - 0.3) / 0.7).clamp(0., 1.)
 }
 
+fn profile_line_badge(line: &str, open: f32) -> Div {
+    div()
+        .flex_none()
+        .overflow_hidden()
+        .whitespace_nowrap()
+        .opacity(label_opacity(open))
+        .font_family(crate::theme::MONO)
+        .text_size(px(tokens::CAPTION))
+        .line_height(px(13.))
+        .text_color(rgb(palette().chrome_muted))
+        .child(line.to_owned())
+}
+
+fn profile_label(name: String, line: &str, open: f32) -> Div {
+    div()
+        .min_w_0()
+        .flex_1()
+        .flex()
+        .flex_col()
+        .justify_center()
+        .overflow_hidden()
+        .child(
+            div()
+                .min_w_0()
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .when(open >= 1., |d| d.text_ellipsis())
+                .opacity(label_opacity(open))
+                .text_size(px(tokens::LABEL))
+                .line_height(px(15.))
+                .child(name),
+        )
+        .child(profile_line_badge(line, open))
+}
+
 /// The column a sidebar icon is centred in, open or closed: a closed row's inside (the closed
 /// rail less its 1 px edges, its 5 px padding and the row's own 1 px edges). Labels follow it,
 /// so no icon moves when the sidebar opens or closes.
@@ -402,7 +437,9 @@ impl Launcher {
                 icon_slot(self.profile_mark(&i, 28.))
                     .when(on, |d| d.debug_selector(|| "selected-profile-mark".into())),
             )
-            .when(labelled, |d| d.child(txt(i.name.clone())))
+            .when(labelled, |d| {
+                d.child(profile_label(i.name.clone(), i.game_line.as_str(), open))
+            })
             .when(labelled && more, |d| d.pr(px(36.)))
             .when(deletable, |d| {
                 let (drawn, at) = (i.clone(), rows.clone());

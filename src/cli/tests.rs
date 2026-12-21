@@ -478,3 +478,385 @@ fn export_mode_base_is_an_installed_release_not_a_native_build() {
     }
     assert_eq!(native_mods::base_for(None, &[], false), None);
 }
+
+#[test]
+fn version_selector_cli_flags_parse_across_commands() {
+    match Cli::try_parse_from([
+        "sunrise-launcher",
+        "instance",
+        "create",
+        "foo",
+        "--game",
+        "26.4",
+        "--channel",
+        "stable",
+    ])
+    .unwrap()
+    .command
+    {
+        Some(Cmd::Instance {
+            action:
+                Some(InstanceCmd::Create {
+                    name,
+                    copy,
+                    game,
+                    channel,
+                    version,
+                }),
+        }) => {
+            assert_eq!(name, "foo");
+            assert_eq!(copy, None);
+            assert_eq!(game.as_deref(), Some("26.4"));
+            assert_eq!(channel.as_deref(), Some("stable"));
+            assert_eq!(version, None);
+        }
+        _ => panic!("expected instance create"),
+    }
+
+    match Cli::try_parse_from([
+        "sunrise-launcher",
+        "instance",
+        "create",
+        "foo",
+        "--game",
+        "26.4.1",
+        "--channel",
+        "dev",
+        "--version",
+        "dev-26.4.1-2026-12-20-2b3c4d5",
+    ])
+    .unwrap()
+    .command
+    {
+        Some(Cmd::Instance {
+            action:
+                Some(InstanceCmd::Create {
+                    name,
+                    game,
+                    channel,
+                    version,
+                    ..
+                }),
+        }) => {
+            assert_eq!(name, "foo");
+            assert_eq!(game.as_deref(), Some("26.4.1"));
+            assert_eq!(channel.as_deref(), Some("dev"));
+            assert_eq!(version.as_deref(), Some("dev-26.4.1-2026-12-20-2b3c4d5"));
+        }
+        _ => panic!("expected instance create with version"),
+    }
+
+    match Cli::try_parse_from([
+        "sunrise-launcher",
+        "versions",
+        "--game",
+        "26.4",
+        "--installed",
+    ])
+    .unwrap()
+    .command
+    {
+        Some(Cmd::Versions { installed, game }) => {
+            assert!(installed);
+            assert_eq!(game.as_deref(), Some("26.4"));
+        }
+        _ => panic!("expected versions"),
+    }
+
+    match Cli::try_parse_from([
+        "sunrise-launcher",
+        "update",
+        "--game",
+        "26.4",
+        "--confirm-world-loss",
+        "--profile",
+        "myprof",
+    ])
+    .unwrap()
+    .command
+    {
+        Some(Cmd::Update(update::UpdateArgs {
+            check,
+            game,
+            profile,
+            confirm_world_loss,
+        })) => {
+            assert!(!check);
+            assert_eq!(game.as_deref(), Some("26.4"));
+            assert_eq!(profile.as_deref(), Some("myprof"));
+            assert!(confirm_world_loss);
+        }
+        _ => panic!("expected update"),
+    }
+
+    match Cli::try_parse_from([
+        "sunrise-launcher",
+        "switch",
+        "26.4-0.1.0",
+        "--profile",
+        "myprof",
+        "--confirm-world-loss",
+    ])
+    .unwrap()
+    .command
+    {
+        Some(Cmd::Switch(switch::SwitchArgs {
+            tag,
+            profile,
+            confirm_world_loss,
+        })) => {
+            assert_eq!(tag, "26.4-0.1.0");
+            assert_eq!(profile.as_deref(), Some("myprof"));
+            assert!(confirm_world_loss);
+        }
+        _ => panic!("expected switch"),
+    }
+}
+
+#[test]
+fn parse_create_choice_validates_game_lines_channels_and_tag_consistency() {
+    use instances::{Channel, GameLine};
+
+    for raw in ["26.3", "26.4", "26.4.1"] {
+        let parsed = instance::parse_create_choice(Some(raw), Some("stable"), None).unwrap();
+        assert_eq!(parsed.game_line, GameLine::parse(raw));
+        assert_eq!(parsed.channel, Some(Channel::Stable));
+        assert_eq!(parsed.version, None);
+    }
+
+    let derived =
+        instance::parse_create_choice(None, None, Some("dev-26.4.1-2026-12-20-2b3c4d5")).unwrap();
+    assert_eq!(derived.game_line, GameLine::parse("26.4.1"));
+    assert_eq!(derived.channel, Some(Channel::Dev));
+    assert_eq!(
+        derived.version.as_deref(),
+        Some("dev-26.4.1-2026-12-20-2b3c4d5")
+    );
+
+    let matched = instance::parse_create_choice(
+        Some("26.4.1"),
+        Some("DEV"),
+        Some("dev-26.4.1-2026-12-20-2b3c4d5"),
+    )
+    .unwrap();
+    assert_eq!(matched.game_line, GameLine::parse("26.4.1"));
+    assert_eq!(matched.channel, Some(Channel::Dev));
+
+    for bad in ["026.4", "26.4.1.2", "../26.4", "v26.4", ""] {
+        assert!(
+            instance::parse_create_choice(Some(bad), None, None).is_err(),
+            "{bad:?}"
+        );
+    }
+    assert!(instance::parse_create_choice(None, Some("beta"), None).is_err());
+    assert!(instance::parse_create_choice(Some("26.3"), None, Some("26.4-0.1.0")).is_err());
+    assert!(instance::parse_create_choice(Some("26.4"), None, Some("v2026.10.19")).is_err());
+    assert!(instance::parse_create_choice(
+        None,
+        Some("stable"),
+        Some("nightly-26.4-2026-12-20-1a2b3c4")
+    )
+    .is_err());
+
+    let source = instances::Instance {
+        id: "main".into(),
+        name: "Main".into(),
+        kind: instances::Kind::Own,
+        work: PathBuf::from("/tmp/main"),
+        home: PathBuf::from("/tmp/main"),
+        incarnation: None,
+        icon: None,
+        group: None,
+        version: None,
+        channel: Channel::Stable,
+        game_line: GameLine::legacy(),
+        native_profile: native_mods::Profile::Optimized,
+        played: std::time::Duration::ZERO,
+        last_played: None,
+        launch: Default::default(),
+    };
+    let conflict_game = instance::parse_create_choice(Some("26.4"), None, None).unwrap();
+    assert!(instance::validate_copy_choice(&source, Some("26.3-0.1.0"), &conflict_game).is_err());
+    assert!(instance::validate_copy_choice(&source, None, &conflict_game).is_err());
+    let conflict_ver = instance::parse_create_choice(None, None, Some("26.3-0.2.0")).unwrap();
+    assert!(instance::validate_copy_choice(&source, Some("26.3-0.1.0"), &conflict_ver).is_err());
+    let conflict_ch = instance::parse_create_choice(None, Some("nightly"), None).unwrap();
+    assert!(instance::validate_copy_choice(&source, Some("26.3-0.1.0"), &conflict_ch).is_err());
+    let compatible = instance::parse_create_choice(Some("26.3"), Some("stable"), None).unwrap();
+    assert!(instance::validate_copy_choice(&source, Some("26.3-0.1.0"), &compatible).is_ok());
+}
+
+#[test]
+fn switch_approve_enforces_confirm_world_loss_and_omission_gates() {
+    use std::collections::BTreeMap;
+    use sunrise_launcher::browser::sunrise::{SwitchDecision, SwitchQuestion};
+
+    let mut world_only = SwitchQuestion {
+        build: "26.4-0.1.0".into(),
+        worlds: Default::default(),
+        held: Vec::new(),
+        unproved: Vec::new(),
+        reasons: BTreeMap::new(),
+        removed: Vec::new(),
+        wanted_left_out: Vec::new(),
+    };
+    world_only.worlds.upgrade.push("Survival".into());
+
+    let mut guidance = Vec::new();
+    assert_eq!(
+        switch::approve(&world_only, false, false, &[][..], &mut guidance).unwrap(),
+        SwitchDecision::Cancel
+    );
+    assert!(String::from_utf8(guidance)
+        .unwrap()
+        .contains("--confirm-world-loss"));
+
+    let mut confirmed_out = Vec::new();
+    assert_eq!(
+        switch::approve(&world_only, false, true, &[][..], &mut confirmed_out).unwrap(),
+        SwitchDecision::TurnOff
+    );
+    assert!(confirmed_out.is_empty());
+
+    let mut omitted = world_only.clone();
+    omitted.held.push("Zoom263".into());
+    let mut omitted_out = Vec::new();
+    assert_eq!(
+        switch::approve(&omitted, false, true, &[][..], &mut omitted_out).unwrap(),
+        SwitchDecision::Cancel
+    );
+    assert!(String::from_utf8(omitted_out)
+        .unwrap()
+        .contains("To decide, run Switch in a terminal."));
+
+    let mut revoked = world_only;
+    revoked
+        .removed
+        .push(("Revoked263".into(), "taken down".into()));
+    let mut revoked_out = Vec::new();
+    assert_eq!(
+        switch::approve(&revoked, false, true, &[][..], &mut revoked_out).unwrap(),
+        SwitchDecision::Cancel
+    );
+    assert!(String::from_utf8(revoked_out)
+        .unwrap()
+        .contains("To decide, run Switch in a terminal."));
+}
+
+#[test]
+fn resolve_cross_line_target_handles_installed_remote_and_offline_targets() {
+    use instances::{Channel, GameLine};
+
+    let release = |tag: &str, prerelease: bool, nightly: Option<&str>| Release {
+        tag: tag.to_owned(),
+        name: String::new(),
+        body: String::new(),
+        date: String::new(),
+        time: String::new(),
+        published_at: String::new(),
+        asset: Some(("asset".to_owned(), 1)),
+        prerelease,
+        nightly: nightly.map(str::to_owned),
+        target_commitish: None,
+    };
+    let l264 = GameLine::parse("26.4").unwrap();
+    let catalogue = vec![
+        release("26.3-0.1.0", false, None),
+        release("26.4-0.1.0", false, None),
+    ];
+
+    let ok = |result: Result<Option<(String, bool)>, Error>| match result {
+        Ok(target) => target,
+        Err(error) => panic!("unexpected error: {error}"),
+    };
+    assert_eq!(
+        ok(update::resolve_cross_line_target(
+            &l264,
+            Channel::Stable,
+            &catalogue,
+            &[],
+            None,
+        )),
+        Some(("26.4-0.1.0".to_owned(), true))
+    );
+    assert_eq!(
+        ok(update::resolve_cross_line_target(
+            &l264,
+            Channel::Stable,
+            &catalogue,
+            &["26.4-0.1.0".to_owned()],
+            None,
+        )),
+        Some(("26.4-0.1.0".to_owned(), false))
+    );
+    assert_eq!(
+        ok(update::resolve_cross_line_target(
+            &l264,
+            Channel::Stable,
+            &[],
+            &["nightly-26.4-2026-12-20-1a2b3c4".to_owned()],
+            None,
+        )),
+        Some(("nightly-26.4-2026-12-20-1a2b3c4".to_owned(), false))
+    );
+}
+
+#[test]
+fn profile_game_version_prefers_committed_active_base_and_profile_line_over_legacy() {
+    use instances::{Channel, GameLine, Instance, Kind};
+
+    let root = tempfile::tempdir().unwrap();
+    let active_home = root.path().join("played-264");
+    std::fs::create_dir_all(active_home.join("mod-browser")).unwrap();
+    let mut active: serde_json::Value = serde_json::from_str(include_str!(
+        "../../tests/fixtures/active-build-v1.2.0.json"
+    ))
+    .unwrap();
+    active["base"]["tag"] = serde_json::json!("26.4-0.1.0");
+    active["executable"]["tag"] = serde_json::json!("26.4-0.1.0");
+    std::fs::write(
+        active_home.join("mod-browser/active-build.json"),
+        serde_json::to_vec(&active).unwrap(),
+    )
+    .unwrap();
+
+    let played = Instance {
+        id: "played-264".into(),
+        name: "Played 26.4".into(),
+        kind: Kind::Own,
+        work: active_home.clone(),
+        home: active_home,
+        incarnation: None,
+        icon: None,
+        group: None,
+        version: None,
+        channel: Channel::Stable,
+        game_line: GameLine::legacy(),
+        native_profile: native_mods::Profile::Optimized,
+        played: std::time::Duration::ZERO,
+        last_played: None,
+        launch: Default::default(),
+    };
+    assert_eq!(mods::profile_game_version(&played), "26.4");
+
+    let unplayed_home = root.path().join("unplayed-2641");
+    std::fs::create_dir_all(&unplayed_home).unwrap();
+    let unplayed = Instance {
+        id: "unplayed-2641".into(),
+        name: "Unplayed 26.4.1".into(),
+        kind: Kind::Own,
+        work: unplayed_home.clone(),
+        home: unplayed_home,
+        incarnation: None,
+        icon: None,
+        group: None,
+        version: None,
+        channel: Channel::Dev,
+        game_line: GameLine::parse("26.4.1").unwrap(),
+        native_profile: native_mods::Profile::Optimized,
+        played: std::time::Duration::ZERO,
+        last_played: None,
+        launch: Default::default(),
+    };
+    assert_eq!(mods::profile_game_version(&unplayed), "26.4.1");
+}

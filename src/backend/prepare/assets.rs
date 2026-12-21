@@ -48,15 +48,19 @@ pub(crate) fn complete_assets_lacking_staged(
     );
 }
 
-/// Whether Sunrise's own store is asked to download again: the version lacks some extra (any kind:
-/// the download fetches the whole asset index, which holds the sounds, languages, fonts, panorama
-/// and built-in packs) and it was not asked this run yet.
+/// Whether Sunrise's own store should refill for `version` during this launcher run.
 pub(in crate::backend) fn refill_wanted(
     missing: Option<&crate::preparer::Extras>,
-    asked: &std::sync::atomic::AtomicBool,
+    version: &str,
+    asked: &Mutex<std::collections::BTreeSet<String>>,
 ) -> bool {
-    missing.is_some_and(|m| !m.is_empty())
-        && !asked.swap(true, std::sync::atomic::Ordering::Relaxed)
+    if !missing.is_some_and(|m| !m.is_empty()) {
+        return false;
+    }
+    asked
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(version.to_owned())
 }
 
 /// Read-only check for missing extras, run without `.preparing.lock`. A stale "nothing missing"
@@ -82,7 +86,8 @@ pub(in crate::backend) fn probe_missing_extras(
 /// the same owner gate as any download from Mojang (`download_for_owner`), which keeps the files
 /// already whole. Called where a download is expected (`reuse_prepared_everywhere`), never on Play.
 pub(in crate::backend) fn refill_own_store(tag: &str, missing: Option<&crate::preparer::Extras>) {
-    static ASKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    static ASKED: Mutex<std::collections::BTreeSet<String>> =
+        Mutex::new(std::collections::BTreeSet::new());
     let own = data_dir().join("minecraft");
     refill_own_store_with(&version_dir(tag), &own, missing, &ASKED, &|pins, own| {
         let fetch = |url: &str| -> Result<Vec<u8>, String> {
@@ -109,10 +114,10 @@ pub(in crate::backend) fn refill_own_store_with(
     dir: &Path,
     own: &Path,
     missing: Option<&crate::preparer::Extras>,
-    asked: &std::sync::atomic::AtomicBool,
+    asked: &Mutex<std::collections::BTreeSet<String>>,
     download: &dyn Fn(&sources::Pins, &Path),
 ) {
-    if !refill_wanted(missing, asked) {
+    if !missing.is_some_and(|m| !m.is_empty()) {
         return;
     }
     let Some(pins) =
@@ -120,6 +125,9 @@ pub(in crate::backend) fn refill_own_store_with(
     else {
         return;
     };
+    if !refill_wanted(missing, &pins.version, asked) {
+        return;
+    }
     download(&pins, own);
 }
 

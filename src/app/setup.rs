@@ -61,13 +61,18 @@ impl Launcher {
                 let _ = sunrise_launcher::desktop::repair(backend::exe_path());
             });
         }
-        let (installed, known_nightly) = backend::play_installations(settings.selected.as_deref());
+        let backend::PlaySnapshot {
+            installed,
+            known_nightly,
+            known_installs_by_line,
+            installed_lines,
+        } = backend::play_snapshot(settings.selected.as_deref());
         if settings
             .selected
             .as_ref()
             .is_none_or(|s| !installed.contains(s))
         {
-            settings.selected = known_nightly.clone().or_else(|| {
+            settings.selected = known_nightly.or_else(|| {
                 installed
                     .iter()
                     .find(|tag| sunrise_launcher::nightly::date_of(tag).is_none())
@@ -104,7 +109,8 @@ impl Launcher {
             install_next: None,
             releases: Load::Loading,
             installed,
-            known_nightly,
+            known_installs_by_line,
+            installed_lines,
             installing: None,
             install_stop: None,
             jobs: Default::default(),

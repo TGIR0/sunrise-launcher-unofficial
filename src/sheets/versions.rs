@@ -45,25 +45,49 @@ pub(crate) struct State {
     /// The keyboard focus of each row, by line: a row that is not drawn has no element, so the
     /// handles live here for the arrow keys to land on a row before it is on screen.
     rows: std::collections::HashMap<usize, FocusHandle>,
+    line_filter: Option<instances::GameLine>,
+    show_dev: bool,
 }
 
 impl Launcher {
     /// Opens the sheet on the build the setup keeps now.
     pub(crate) fn open_versions(&mut self) {
+        let line = self.selected_instance().map(|i| i.game_line.clone());
         self.open_sheet(Sheet::Versions);
-        self.reset_versions();
+        self.reset_versions_for_line(line);
     }
 
-    pub(crate) fn reset_versions(&mut self) {
+    pub(super) fn open_versions_for_line(
+        &mut self,
+        line: Option<instances::GameLine>,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_sheet(Sheet::Versions);
+        self.reset_versions_for_line(line);
+        cx.notify();
+    }
+
+    fn reset_versions_for_line(&mut self, line: Option<instances::GameLine>) {
         self.ui.sheets.error = None;
-        let pinned = self
+        let (pinned, profile_line, show_dev) = self
             .selected_instance()
-            .and_then(|i| self.profile_target(i));
+            .map(|i| {
+                (
+                    self.profile_target(i),
+                    Some(i.game_line.clone()),
+                    i.channel == instances::Channel::Dev,
+                )
+            })
+            .unwrap_or((None, None, false));
+        let line_filter = line.or_else(|| profile_line.clone());
+        let keep_pick = line_filter.is_none() || line_filter == profile_line;
         let v = &mut self.ui.sheets.versions;
         v.find.set(String::new());
-        v.pick = pinned;
+        v.pick = keep_pick.then_some(pinned).flatten();
         v.preview = None;
         v.rows.clear();
+        v.line_filter = line_filter;
+        v.show_dev = show_dev;
     }
 
     /// Reads whether the field has the keyboard, before the sheet is drawn.
@@ -97,10 +121,27 @@ impl Launcher {
         lines(
             releases,
             &self.installed,
+            &self.installed_lines,
             plays,
             instance.channel,
-            self.ui.sheets.versions.find.text(),
+            ListFilter {
+                query: self.ui.sheets.versions.find.text(),
+                line: self.ui.sheets.versions.line_filter.as_ref(),
+                show_dev: self.ui.sheets.versions.show_dev,
+            },
         )
+    }
+
+    fn reconcile_versions_pick(&mut self) {
+        let Some(instance) = self.selected_instance() else {
+            self.ui.sheets.versions.pick = None;
+            self.ui.sheets.versions.preview = None;
+            return;
+        };
+        let plays = self.profile_target(instance);
+        let rows = self.version_lines(instance, plays.as_deref());
+        let v = &mut self.ui.sheets.versions;
+        reconcile_pick(&mut v.pick, &mut v.preview, &rows);
     }
 
     /// Every build `instance` could switch to besides `plays` (the picker's list), to find one
@@ -118,6 +159,7 @@ impl Launcher {
         line_switch_candidates(
             releases,
             &self.installed,
+            &self.installed_lines,
             plays,
             instance.channel,
             &instance.game_line,
@@ -127,7 +169,72 @@ impl Launcher {
     /// How tall the list of `lines` is drawn: as tall as what it lists, up to the room the
     /// window has; past that it scrolls.
     fn versions_list_height(&self, lines: usize) -> f32 {
-        (lines as f32 * LINE_H).min((self.window_height - 330.).clamp(LINE_H * 4., LINE_H * 9.))
+        (lines as f32 * LINE_H).min((self.window_height - 366.).clamp(LINE_H * 4., LINE_H * 9.))
+    }
+
+    fn versions_filter_bar(&self, instance: &instances::Instance, cx: &mut Context<Self>) -> Div {
+        let lines = backend::available_game_lines_with(
+            self.game_releases(),
+            &self.installed,
+            &self.installed_lines,
+            Some(&instance.game_line),
+        );
+        let active_line = self.ui.sheets.versions.line_filter.as_ref();
+        let dev_forced = instance.channel == Channel::Dev;
+        let dev_on = self.ui.sheets.versions.show_dev || dev_forced;
+        let mut line_chips = div().flex().flex_wrap().gap(px(6.)).child(
+            super::build_menu::line_chip(
+                ElementId::Name("alt-versions-line-all".into()),
+                tr("All"),
+                active_line.is_none(),
+            )
+            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                let v = &mut this.ui.sheets.versions;
+                v.line_filter = None;
+                v.rows.clear();
+                this.reconcile_versions_pick();
+                cx.notify();
+            })),
+        );
+        for line in lines {
+            let active = active_line == Some(&line);
+            let pick = line.clone();
+            let id = ElementId::Name(format!("alt-versions-line-{}", line.as_str()).into());
+            line_chips = line_chips.child(
+                super::build_menu::line_chip(id, line.as_str().to_owned(), active).on_click(
+                    cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        let v = &mut this.ui.sheets.versions;
+                        v.line_filter = Some(pick.clone());
+                        v.rows.clear();
+                        this.reconcile_versions_pick();
+                        cx.notify();
+                    }),
+                ),
+            );
+        }
+        let dev_chip = super::build_menu::line_chip(
+            ElementId::Name("alt-versions-dev".into()),
+            tr("Dev"),
+            dev_on,
+        )
+        .when(dev_forced, |d| d.cursor_default().tab_stop(false))
+        .when(!dev_forced, |d| {
+            d.on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                let v = &mut this.ui.sheets.versions;
+                v.show_dev = !v.show_dev;
+                v.rows.clear();
+                this.reconcile_versions_pick();
+                cx.notify();
+            }))
+        });
+        div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .justify_between()
+            .gap(px(8.))
+            .child(line_chips)
+            .child(dev_chip)
     }
 
     fn versions_content(&mut self, cx: &mut Context<Self>) -> Div {
@@ -138,12 +245,17 @@ impl Launcher {
         let is_pack = instance.kind == instances::Kind::Pack;
         let home = instance.home.clone();
         let current = plays.as_deref();
+        let already_kept = instance.version.as_deref() == current;
         let query = self.ui.sheets.versions.find.text().to_owned();
+        let filter_bar = self.versions_filter_bar(instance, cx);
         let list = Rc::new(self.version_lines(instance, current));
+        {
+            let v = &mut self.ui.sheets.versions;
+            reconcile_pick(&mut v.pick, &mut v.preview, &list);
+        }
         let list_height = self.versions_list_height(list.len());
         let pick = self.ui.sheets.versions.pick.clone();
         let choice = Some(BuildChoice::Keep);
-        let already_kept = instance.version.as_deref() == current;
 
         let focus = self
             .ui
@@ -450,7 +562,14 @@ impl Launcher {
                 cx.notify();
             }))
             .child(title(tr("Choose a version").into()))
-            .child(field)
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.))
+                    .child(field)
+                    .child(filter_bar),
+            )
             .child(
                 div()
                     .rounded(crate::tokens::r(crate::tokens::R_CARD))
@@ -497,24 +616,48 @@ impl Launcher {
     }
 }
 
+fn reconcile_pick(pick: &mut Option<String>, preview: &mut Option<FitPreview>, rows: &[Line]) {
+    let visible = pick.as_deref().is_some_and(|tag| {
+        rows.iter()
+            .any(|row| matches!(row, Line::Build(b) if b.tag == tag))
+    });
+    if !visible {
+        *pick = None;
+        *preview = None;
+    }
+}
+
 fn line_switch_candidates(
     releases: &[Release],
     installed: &[String],
+    installed_lines: &std::collections::BTreeMap<String, instances::GameLine>,
     plays: Option<&str>,
     channel: Channel,
     profile_line: &instances::GameLine,
 ) -> Vec<String> {
-    let mut tags: Vec<String> = lines(releases, installed, plays, channel, "")
-        .into_iter()
-        .filter_map(|line| match line {
-            Line::Build(b)
-                if instances::GameLine::of_tag(&b.tag).as_ref() == Some(profile_line) =>
-            {
-                Some(b.tag)
-            }
-            _ => None,
-        })
-        .collect();
+    let mut tags: Vec<String> = lines(
+        releases,
+        installed,
+        installed_lines,
+        plays,
+        channel,
+        ListFilter {
+            query: "",
+            line: Some(profile_line),
+            show_dev: false,
+        },
+    )
+    .into_iter()
+    .filter_map(|line| match line {
+        Line::Build(b)
+            if backend::installed_tag_line(&b.tag, installed_lines).as_ref()
+                == Some(profile_line) =>
+        {
+            Some(b.tag)
+        }
+        _ => None,
+    })
+    .collect();
     let elsewhere = |tag: &str| channel_build(tag).map(|(c, _)| c) != Some(channel);
     tags.sort_by(|a, b| {
         elsewhere(a)
@@ -563,8 +706,9 @@ mod candidate_tests {
             "nightly-2026-12-18-bbbbbbb".to_owned(),
         ];
 
+        let empty = std::collections::BTreeMap::new();
         assert_eq!(
-            line_switch_candidates(&releases, &installed, None, Channel::Nightly, &l263),
+            line_switch_candidates(&releases, &installed, &empty, None, Channel::Nightly, &l263),
             [
                 "nightly-2026-12-19-0c02067",
                 "nightly-2026-12-18-bbbbbbb",
@@ -572,7 +716,7 @@ mod candidate_tests {
             ]
         );
         assert_eq!(
-            line_switch_candidates(&releases, &installed, None, Channel::Stable, &l264),
+            line_switch_candidates(&releases, &installed, &empty, None, Channel::Stable, &l264),
             [
                 "26.4-0.1.0",
                 "nightly-26.4-2026-12-20-1a2b3c4",

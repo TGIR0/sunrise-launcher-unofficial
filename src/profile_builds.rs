@@ -33,13 +33,7 @@ impl Launcher {
     }
 
     pub(super) fn known_nightly_for_line<'a>(&'a self, line: &GameLine) -> Option<&'a String> {
-        resolve_known_nightly(
-            &backend::data_dir().join("versions"),
-            line,
-            &self.installed,
-            self.known_nightly.as_ref(),
-            self.launcher_version(),
-        )
+        self.known_installs_by_line.get(line)
     }
 
     /// The exact build a profile on `line` will play, including an explicit pin.
@@ -73,15 +67,6 @@ impl Launcher {
         home_update(profile, self.game_releases(), display_active)
     }
 
-    /// Stable can follow an installed build even when its release feed is unavailable.
-    pub(super) fn stable_available(&self) -> bool {
-        let line = self
-            .selected_instance()
-            .map(|profile| profile.game_line.clone())
-            .unwrap_or_else(GameLine::legacy);
-        self.stable_available_for_line(&line)
-    }
-
     pub(super) fn stable_available_for_line(&self, line: &GameLine) -> bool {
         instances::newest_installed_for_line(line, Channel::Stable, &self.installed).is_some()
             || Channel::Stable
@@ -90,13 +75,18 @@ impl Launcher {
                 .is_some()
     }
 
-    /// Exact choices include builds still on disk even after their releases are pruned.
-    pub(super) fn profile_build_choices(&self, channel: Channel) -> Vec<String> {
-        let line = self
-            .selected_instance()
-            .map(|profile| profile.game_line.clone())
-            .unwrap_or_else(GameLine::legacy);
-        profile_build_choices(&line, channel, self.game_releases(), &self.installed)
+    pub(crate) fn profile_build_choices_for_line(
+        &self,
+        line: &instances::GameLine,
+        channel: instances::Channel,
+    ) -> Vec<String> {
+        profile_build_choices(
+            line,
+            channel,
+            self.game_releases(),
+            &self.installed,
+            &self.installed_lines,
+        )
     }
 
     /// The release to download for the Sunrise version `tag`, when it isn't installed.
@@ -181,21 +171,6 @@ fn parse_published_at(value: &str) -> Option<chrono::DateTime<chrono::FixedOffse
         .flatten()
 }
 
-fn resolve_known_nightly<'a>(
-    versions: &Path,
-    line: &GameLine,
-    installed: &'a [String],
-    fallback_known: Option<&'a String>,
-    launcher_version: Option<&'a String>,
-) -> Option<&'a String> {
-    sunrise_launcher::nightly::known_install_for_line(versions, line, installed, launcher_version)
-        .or_else(|| {
-            fallback_known.filter(|tag| {
-                GameLine::of_tag(tag).as_ref() == Some(line) && installed.contains(tag)
-            })
-        })
-}
-
 /// Pick one tag for both the Home picker and Play. A pin is never replaced by another
 /// build just because it isn't installed yet. Channel release lists are newest first.
 fn profile_target<'a>(
@@ -226,14 +201,14 @@ fn profile_build_choices(
     channel: Channel,
     releases: &[Release],
     installed: &[String],
+    installed_lines: &std::collections::BTreeMap<String, GameLine>,
 ) -> Vec<String> {
     let published = channel.builds_for_line(line, releases).map(|r| &r.tag);
     let games = installed.iter().filter(|tag| {
         let installed_channel = Channel::of_build(tag);
-        let derived_base = native_mods::base_of(tag);
-        let tag_for_line = derived_base.as_deref().unwrap_or(tag);
-        let line_matches = GameLine::of_tag(tag_for_line).as_ref() == Some(line)
-            || (GameLine::of_tag(tag_for_line).is_none() && *line == GameLine::legacy());
+        let resolved = backend::installed_tag_line(tag, installed_lines);
+        let line_matches =
+            resolved.as_ref() == Some(line) || (resolved.is_none() && *line == GameLine::legacy());
         if !line_matches {
             return false;
         }
@@ -720,8 +695,9 @@ mod tests {
         // A build made with mods, even one left on disk after the permission went, is not
         // offered.
         let line = GameLine::legacy();
+        let empty = std::collections::BTreeMap::new();
         let choices = |releases: &[Release], installed: &[String]| {
-            profile_build_choices(&line, Channel::Nightly, releases, installed)
+            profile_build_choices(&line, Channel::Nightly, releases, installed, &empty)
         };
         let mut with_native = installed.to_vec();
         with_native.insert(0, "native-aaaaaaa-0123456789abcdef".to_string());
@@ -793,7 +769,13 @@ mod tests {
             Some(&pruned)
         );
         assert_eq!(
-            profile_build_choices(&line, Channel::Dev, &releases, &installed),
+            profile_build_choices(
+                &line,
+                Channel::Dev,
+                &releases,
+                &installed,
+                &std::collections::BTreeMap::new()
+            ),
             [newest, pruned]
         );
     }
@@ -824,41 +806,15 @@ mod tests {
         };
 
         // 26.3 profiles never see 26.4 or 26.4.1 updates on any channel.
-        assert_eq!(
-            offer(Channel::Stable, "26.3", "26.3-0.1.0", &newer_lines),
-            None
-        );
-        assert_eq!(
-            offer(
-                Channel::Nightly,
-                "26.3",
-                "nightly-2026-12-19-aaaaaaa",
-                &newer_lines
-            ),
-            None
-        );
-        assert_eq!(
-            offer(
-                Channel::Nightly,
-                "26.3",
-                "nightly-26.3-2026-12-19-aaaaaaa",
-                &newer_lines
-            ),
-            None
-        );
-        assert_eq!(
-            offer(Channel::Dev, "26.3", "dev-2026-12-19-aaaaaaa", &newer_lines),
-            None
-        );
-        assert_eq!(
-            offer(
-                Channel::Dev,
-                "26.3",
-                "dev-26.3-2026-12-19-aaaaaaa",
-                &newer_lines
-            ),
-            None
-        );
+        for (channel, base) in [
+            (Channel::Stable, "26.3-0.1.0"),
+            (Channel::Nightly, "nightly-2026-12-19-aaaaaaa"),
+            (Channel::Nightly, "nightly-26.3-2026-12-19-aaaaaaa"),
+            (Channel::Dev, "dev-2026-12-19-aaaaaaa"),
+            (Channel::Dev, "dev-26.3-2026-12-19-aaaaaaa"),
+        ] {
+            assert_eq!(offer(channel, "26.3", base, &newer_lines), None);
+        }
 
         // 26.3 profiles do see newer 26.3 updates when published alongside 26.4/26.4.1.
         let mut with_263 = newer_lines.to_vec();
@@ -868,24 +824,24 @@ mod tests {
             "nightly-26.3",
         ));
         with_263.push(tagged_dev("dev-26.3-2026-12-20-ccccccc"));
-        assert_eq!(
-            offer(Channel::Stable, "26.3", "26.3-0.1.0", &with_263).as_deref(),
-            Some("26.3-0.2.0")
-        );
-        assert_eq!(
-            offer(
+        for (channel, base, expected) in [
+            (Channel::Stable, "26.3-0.1.0", "26.3-0.2.0"),
+            (
                 Channel::Nightly,
-                "26.3",
                 "nightly-2026-12-19-aaaaaaa",
-                &with_263
-            )
-            .as_deref(),
-            Some("nightly-26.3-2026-12-20-ccccccc")
-        );
-        assert_eq!(
-            offer(Channel::Dev, "26.3", "dev-2026-12-19-aaaaaaa", &with_263).as_deref(),
-            Some("dev-26.3-2026-12-20-ccccccc")
-        );
+                "nightly-26.3-2026-12-20-ccccccc",
+            ),
+            (
+                Channel::Dev,
+                "dev-2026-12-19-aaaaaaa",
+                "dev-26.3-2026-12-20-ccccccc",
+            ),
+        ] {
+            assert_eq!(
+                offer(channel, "26.3", base, &with_263).as_deref(),
+                Some(expected)
+            );
+        }
 
         // 26.4 profiles see 26.4 updates and never 26.4.1 updates.
         let with_264_and_2641 = [
@@ -896,58 +852,33 @@ mod tests {
             tagged_dev("dev-26.4.1-2026-12-21-2b3c4d5"),
             tagged_dev("dev-26.4-2026-12-21-1a2b3c4"),
         ];
-        assert_eq!(
-            offer(Channel::Stable, "26.4", "26.4-0.1.0", &with_264_and_2641).as_deref(),
-            Some("26.4-0.2.0")
-        );
-        assert_eq!(
-            offer(Channel::Stable, "26.4", "26.4-0.2.0", &with_264_and_2641),
-            None
-        );
-        assert_eq!(
-            offer(
+        for (channel, base, expected) in [
+            (Channel::Stable, "26.4-0.1.0", Some("26.4-0.2.0")),
+            (Channel::Stable, "26.4-0.2.0", None),
+            (
                 Channel::Nightly,
-                "26.4",
                 "nightly-26.4-2026-12-20-0000000",
-                &with_264_and_2641
-            )
-            .as_deref(),
-            Some("nightly-26.4-2026-12-21-1a2b3c4")
-        );
-        assert_eq!(
-            offer(
-                Channel::Nightly,
-                "26.4",
-                "nightly-26.4-2026-12-21-1a2b3c4",
-                &with_264_and_2641
+                Some("nightly-26.4-2026-12-21-1a2b3c4"),
             ),
-            None
-        );
-        assert_eq!(
-            offer(
+            (Channel::Nightly, "nightly-26.4-2026-12-21-1a2b3c4", None),
+            (
                 Channel::Dev,
-                "26.4",
                 "dev-26.4-2026-12-20-0000000",
-                &with_264_and_2641
-            )
-            .as_deref(),
-            Some("dev-26.4-2026-12-21-1a2b3c4")
-        );
-        assert_eq!(
-            offer(
-                Channel::Dev,
-                "26.4",
-                "dev-26.4-2026-12-21-1a2b3c4",
-                &with_264_and_2641
+                Some("dev-26.4-2026-12-21-1a2b3c4"),
             ),
-            None
-        );
+            (Channel::Dev, "dev-26.4-2026-12-21-1a2b3c4", None),
+        ] {
+            assert_eq!(
+                offer(channel, "26.4", base, &with_264_and_2641).as_deref(),
+                expected
+            );
+        }
     }
 
     #[test]
     fn per_line_nightly_resolution_keeps_26_3_local_when_26_4_is_globally_newest() {
         let versions = tempfile::tempdir().unwrap();
-        let l263 = GameLine::parse("26.3").unwrap();
+        let l263 = GameLine::legacy();
         let l264 = GameLine::parse("26.4").unwrap();
         let n263_old = "nightly-2026-12-19-aaaaaaa".to_owned();
         let n264 = "nightly-26.4-2026-12-20-bbbbbbb".to_owned();
@@ -959,16 +890,20 @@ mod tests {
             },
             release("nightly-2026-12-20-ccccccc", true, true),
         ];
+        let cached = sunrise_launcher::nightly::known_installs_by_line(
+            versions.path(),
+            &installed,
+            Some(&n264),
+        );
         let resolve = |line: &GameLine, rels: &[Release]| {
-            let nightly =
-                resolve_known_nightly(versions.path(), line, &installed, Some(&n264), Some(&n264));
+            let n = cached.get(line);
             profile_target(
                 line,
                 None,
                 Channel::Nightly,
                 rels,
                 &installed,
-                nightly,
+                n,
                 Some(&n264),
             )
             .cloned()
@@ -976,5 +911,44 @@ mod tests {
         assert_eq!(resolve(&l263, &[]).as_ref(), Some(&n263_old));
         assert_eq!(resolve(&l263, &releases).as_ref(), Some(&n263_old));
         assert_eq!(resolve(&l264, &releases).as_ref(), Some(&n264));
+    }
+
+    #[test]
+    fn cached_known_installs_by_line_resolves_same_day_ties_without_rereading_disk() {
+        let versions = tempfile::tempdir().unwrap();
+        let l263 = GameLine::legacy();
+        let l264 = GameLine::parse("26.4").unwrap();
+        let a263 = "nightly-2026-12-20-aaaaaaa".to_owned();
+        let a264 = "nightly-26.4-2026-12-20-ccccccc".to_owned();
+        std::fs::write(versions.path().join(".nightly-current"), &a263).unwrap();
+        std::fs::write(versions.path().join(".nightly-current-26.4"), &a264).unwrap();
+        let installed = [
+            "nightly-26.4-2026-12-20-ddddddd".to_owned(),
+            a264.clone(),
+            "nightly-2026-12-20-bbbbbbb".to_owned(),
+            a263.clone(),
+        ];
+        let cached =
+            sunrise_launcher::nightly::known_installs_by_line(versions.path(), &installed, None);
+        drop(versions);
+        for (line, expected) in [(&l263, &a263), (&l264, &a264)] {
+            let n = cached.get(line);
+            assert_eq!(n, Some(expected));
+            let target = profile_target(line, None, Channel::Nightly, &[], &installed, n, None);
+            assert_eq!(target, Some(expected));
+        }
+    }
+
+    #[test]
+    fn imported_26_4_build_appears_in_26_4_choices_and_never_26_3() {
+        let (l263, l264) = (GameLine::legacy(), GameLine::parse("26.4").unwrap());
+        let imported = "imported-2026-12-20-1a2b3c4".to_owned();
+        let installed = [imported.clone()];
+        let lines = std::collections::BTreeMap::from([(imported.clone(), l264.clone())]);
+        assert_eq!(
+            profile_build_choices(&l264, Channel::Nightly, &[], &installed, &lines),
+            [imported]
+        );
+        assert!(profile_build_choices(&l263, Channel::Nightly, &[], &installed, &lines).is_empty());
     }
 }

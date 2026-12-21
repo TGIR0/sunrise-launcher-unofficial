@@ -270,6 +270,99 @@ pub fn played_version_id_by(tag: Option<&str>) -> String {
     played_by(tag, "version_id")
 }
 
+/// Minecraft version id for one profile, falling back to `tag`'s line or `fallback_line` instead of global state.
+pub fn played_version_id_for_line(
+    tag: Option<&str>,
+    fallback_line: &crate::instances::GameLine,
+) -> String {
+    if cfg!(test) {
+        return tag
+            .and_then(crate::instances::GameLine::of_tag)
+            .unwrap_or_else(|| fallback_line.clone())
+            .as_str()
+            .to_owned();
+    }
+    played_version_id_for_line_in(&versions_dir(), tag, fallback_line)
+}
+
+pub(crate) fn played_version_id_for_line_in(
+    versions: &Path,
+    tag: Option<&str>,
+    fallback_line: &crate::instances::GameLine,
+) -> String {
+    if let Some(tag) = tag {
+        let installed = installed_in(versions);
+        if installed.iter().any(|found| found == tag) {
+            let owner = resources_owner_in(versions, tag);
+            let from_disk = played_at(&versions.join(tag), "version_id").or_else(|| {
+                (owner != tag && installed.iter().any(|found| found == &owner))
+                    .then(|| played_at(&versions.join(&owner), "version_id"))
+                    .flatten()
+            });
+            if let Some(version) = from_disk {
+                return version;
+            }
+            if owner != tag {
+                if let Some(line) = crate::instances::GameLine::of_tag(&owner) {
+                    return line.as_str().to_owned();
+                }
+            }
+        }
+        if let Some(line) = crate::instances::GameLine::of_tag(tag) {
+            return line.as_str().to_owned();
+        }
+    }
+    fallback_line.as_str().to_owned()
+}
+
+/// Resolves an installed build's Minecraft game line from cached snapshot metadata, else its tag.
+pub fn installed_tag_line(
+    tag: &str,
+    installed_lines: &std::collections::BTreeMap<String, crate::instances::GameLine>,
+) -> Option<crate::instances::GameLine> {
+    installed_lines
+        .get(tag)
+        .cloned()
+        .or_else(|| crate::instances::GameLine::of_tag(tag))
+}
+
+/// Known Minecraft game lines from releases, installed builds with snapshot lines, and an active line.
+pub fn available_game_lines_with(
+    releases: &[Release],
+    installed: &[String],
+    installed_lines: &std::collections::BTreeMap<String, crate::instances::GameLine>,
+    extra: Option<&crate::instances::GameLine>,
+) -> Vec<crate::instances::GameLine> {
+    let mut lines: std::collections::BTreeSet<crate::instances::GameLine> = releases
+        .iter()
+        .filter_map(Release::game_line)
+        .chain(
+            installed
+                .iter()
+                .filter_map(|tag| installed_tag_line(tag, installed_lines)),
+        )
+        .chain(extra.cloned())
+        .collect();
+    if lines.is_empty() {
+        lines.insert(crate::instances::GameLine::legacy());
+    }
+    lines.into_iter().rev().collect()
+}
+
+/// Known Minecraft game lines from published releases, installed builds, and an optional active line, newest first.
+pub fn available_game_lines(
+    releases: &[Release],
+    installed: &[String],
+    extra: Option<&crate::instances::GameLine>,
+) -> Vec<crate::instances::GameLine> {
+    available_game_lines_with(
+        releases,
+        installed,
+        &std::collections::BTreeMap::new(),
+        extra,
+    )
+}
+
 fn played_by(tag: Option<&str>, field: &str) -> String {
     // Tests share one scratch launcher folder whose installed builds other tests change.
     if cfg!(test) {
@@ -279,16 +372,22 @@ fn played_by(tag: Option<&str>, field: &str) -> String {
     played_in(&versions_dir(), tag.or(selected.as_deref()), field)
 }
 
+fn played_at(dir: &Path, field: &str) -> Option<String> {
+    read_json(&dir.join(RELEASE_FILE))
+        .and_then(|release| {
+            release[field]
+                .as_str()
+                .filter(|value| !value.is_empty())
+                .map(String::from)
+        })
+        .or_else(|| locked_game(dir))
+}
+
 /// The played build's sunrise-release.json `field`, else its locked Minecraft, else [`PINNED_GAME`].
 fn played_in(versions: &Path, selected: Option<&str>, field: &str) -> String {
     let installed = installed_in(versions);
     launcher_build(selected, &installed)
-        .map(|t| versions.join(t))
-        .and_then(|dir| {
-            read_json(&dir.join(RELEASE_FILE))
-                .and_then(|release| release[field].as_str().map(String::from))
-                .or_else(|| locked_game(&dir))
-        })
+        .and_then(|t| played_at(&versions.join(t), field))
         .unwrap_or_else(|| PINNED_GAME.into())
 }
 
@@ -428,6 +527,62 @@ impl Logged {
 
 mod update_selection;
 pub use update_selection::select_after_update;
+
+/// Checks Sunrise updates strictly for `(line, channel, pinned)` alongside the launcher feed.
+pub fn check_updates_for_line(
+    line: &crate::instances::GameLine,
+    channel: crate::instances::Channel,
+    pinned: Option<&str>,
+) -> Updates {
+    check_updates_for_line_with(
+        line,
+        channel,
+        pinned,
+        releases::releases,
+        installed,
+        launcher_update_prefer_cache,
+    )
+}
+
+fn launcher_update_prefer_cache() -> Result<Option<Release>, LauncherCheckError> {
+    let list = crate::github::release_list(LAUNCHER_REPO, crate::github::CachePolicy::PreferCache)
+        .map_err(LauncherCheckError::Unavailable)?;
+    let Some(asset) = launcher_asset() else {
+        return Ok(None);
+    };
+    releases::signed_launcher_offer(
+        &list,
+        asset,
+        &sunrise_launcher_release_verify::trusted_launcher_keys(),
+        fetch_small,
+    )
+}
+
+fn check_updates_for_line_with<E: Into<String>>(
+    line: &crate::instances::GameLine,
+    channel: crate::instances::Channel,
+    pinned: Option<&str>,
+    load: impl FnOnce() -> Result<Vec<Release>, E>,
+    installed: impl FnOnce() -> Vec<String>,
+    launcher: impl FnOnce() -> Result<Option<Release>, LauncherCheckError>,
+) -> Updates {
+    let mut updates = Updates::default();
+    match load() {
+        Ok(offers) => {
+            if pinned.is_none() {
+                let versions = installed();
+                updates.sunrise =
+                    releases::sunrise_update_for_line(&offers, &versions, line, channel).cloned();
+            }
+        }
+        Err(error) => updates.sunrise_error = Some(error.into()),
+    }
+    match launcher() {
+        Ok(release) => updates.launcher = release,
+        Err(error) => updates.launcher_error = Some(error),
+    }
+    updates
+}
 
 /// Installs `tag` (or with "latest", the profile's latest release), then updates the selection as
 /// `select_after_update` says when `as_update`, or always selects it otherwise.

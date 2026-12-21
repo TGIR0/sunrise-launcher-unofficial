@@ -16,7 +16,7 @@ fn a_game_download_is_one_job_that_a_page_switch_keeps_and_stop_winds_down() {
                 let jobs = launcher.jobs();
                 assert_eq!(jobs.len(), 1, "on {page:?}");
                 let job = &jobs[0];
-                assert_eq!(job.what, "Installing Nightly · Nov 20");
+                assert_eq!(job.what, "Installing 26.3 · Nightly Nov 20");
                 assert_eq!(job.step.as_deref(), Some("Downloading the build"));
                 assert_eq!(job.fraction, Some(0.4));
                 assert_eq!(job.stop, Some(JobAct::StopGameDownload));
@@ -49,7 +49,7 @@ fn storage_work_shows_as_jobs_and_a_count_does_not() {
             assert_eq!(
                 named,
                 [
-                    "Removing Nightly · Nov 20…",
+                    "Removing 26.3 · Nightly Nov 20…",
                     "Importing a game build",
                     "Clearing downloads"
                 ]

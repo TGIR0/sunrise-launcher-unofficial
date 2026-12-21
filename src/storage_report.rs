@@ -223,6 +223,7 @@ impl Launcher {
         };
         if clearing {
             self.ui.settings.storage_clear = Some(result);
+            self.refresh_installed();
             if self.ui.page == frame::Page::Settings
                 && self.ui.settings.section == settings::Section::Storage
             {

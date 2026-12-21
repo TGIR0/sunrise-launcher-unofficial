@@ -142,7 +142,7 @@ impl Target {
                     }
                 }
             }
-            if let Some(line) = GameLine::of_tag(tag) {
+            if let Some(line) = installed_game_line(tag) {
                 meta.game_line = Some(line);
             }
         })
@@ -187,4 +187,46 @@ impl BuildChoice {
         };
         CommittedBuildChoice::new(channel, version).map_err(TargetError::from)
     }
+}
+
+/// Resolves an installed build's Minecraft game line from its metadata under the launcher data dir.
+pub fn installed_game_line(tag: &str) -> Option<GameLine> {
+    super::first::installed_base_game_line(tag)
+}
+
+/// Resolves an installed build's Minecraft game line from its metadata under `data`.
+pub fn installed_game_line_at(data: &Path, tag: &str) -> Option<GameLine> {
+    let versions = data.join("versions");
+    if native_mods::is_derived(tag) {
+        let base = derived_base_in(&versions, tag)?;
+        let base_dir = versions.join(&base);
+        let dir = if base_dir.is_dir() {
+            base_dir
+        } else {
+            versions.join(tag)
+        };
+        return super::first::installed_base_game_line_in(&dir, &base);
+    }
+    super::first::installed_base_game_line_in(&versions.join(tag), tag)
+}
+
+fn derived_base_in(versions: &Path, tag: &str) -> Option<String> {
+    if native_mods::is_native(tag) {
+        let base = native_mods::about_in(&versions.join(tag))?.base;
+        if crate::build_import::is_imported(&base) {
+            return imported_base_in(&versions.join(&base));
+        }
+        return Some(base);
+    }
+    if crate::build_import::is_imported(tag) {
+        return imported_base_in(&versions.join(tag));
+    }
+    None
+}
+
+fn imported_base_in(dir: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(dir.join(crate::build_import::RECORD)).ok()?;
+    let json: serde_json::Value = serde_json::from_str(&text).ok()?;
+    json["file"].as_str()?;
+    crate::browser::safe_name(json["base"].as_str()?).map(str::to_owned)
 }

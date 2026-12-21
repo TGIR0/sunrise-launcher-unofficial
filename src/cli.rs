@@ -95,6 +95,9 @@ enum Cmd {
         /// Only the versions installed here (no network)
         #[arg(long)]
         installed: bool,
+        /// Only versions for this Minecraft version line (e.g. 26.3, 26.4, 26.4.1)
+        #[arg(long)]
+        game: Option<String>,
     },
     /// Download and install a Sunrise build
     Install {
@@ -140,13 +143,7 @@ enum Cmd {
     /// Start the client (needs a signed-in Microsoft account that owns Minecraft: Java Edition)
     Play(play::PlayArgs),
     /// Switch a profile to an exact installed and prepared game build
-    Switch {
-        /// The target build tag
-        tag: String,
-        /// The profile to switch (name or id; defaults to the selected profile)
-        #[arg(long)]
-        profile: Option<String>,
-    },
+    Switch(switch::SwitchArgs),
     /// Run a dedicated server here; type commands into its console
     Server {
         /// Allow missing original Java asset/data jars to be downloaded from Modrinth
@@ -250,11 +247,7 @@ enum Cmd {
         crash: bool,
     },
     /// Look for a newer Sunrise release and launcher, and install them
-    Update {
-        /// Only report what is available
-        #[arg(long)]
-        check: bool,
-    },
+    Update(update::UpdateArgs),
     /// Linux: put Sunrise in the applications menu (an entry and the icon, under
     /// $XDG_DATA_HOME), or take it out with --remove
     DesktopEntry {
@@ -442,10 +435,35 @@ fn attached_status(status: std::process::ExitStatus) -> Result<i32, String> {
     }
 }
 
+fn parse_game_line(value: &str) -> Result<instances::GameLine, Error> {
+    let trimmed = value.trim();
+    instances::GameLine::parse(trimmed).ok_or_else(|| {
+        trf(
+            "Invalid Minecraft version {game}. Expected a version like 26.3, 26.4 or 26.4.1.",
+            &[("game", trimmed)],
+        )
+        .into()
+    })
+}
+
+fn channel_name(channel: instances::Channel) -> &'static str {
+    match channel {
+        instances::Channel::Stable => "stable",
+        instances::Channel::Nightly => "nightly",
+        instances::Channel::Dev => "dev",
+    }
+}
+
 fn release_json(r: &Release) -> serde_json::Value {
     serde_json::json!({
-        "tag": r.tag, "name": r.name, "date": r.date, "prerelease": r.prerelease,
-        "available_here": r.asset.is_some(), "installed": backend::installed().contains(&r.tag),
+        "tag": r.tag,
+        "name": r.name,
+        "date": r.date,
+        "prerelease": r.prerelease,
+        "game_line": r.game_line().map(|l| l.as_str().to_owned()),
+        "channel": instances::Channel::of_release(r).map(channel_name),
+        "available_here": r.asset.is_some(),
+        "installed": backend::installed().contains(&r.tag),
     })
 }
 
@@ -453,8 +471,7 @@ fn execute(command: Cmd, as_json: bool) -> Result<i32, Error> {
     builds::reuse_prepared(&command, as_json);
     match command {
         Cmd::Completions { shell } => about::completions(shell),
-        Cmd::Versions { installed: true } => builds::installed(as_json)?,
-        Cmd::Versions { installed: false } => return builds::releases(as_json),
+        Cmd::Versions { installed, game } => return builds::versions(installed, game, as_json),
         Cmd::Install { tag } => builds::install(tag, as_json)?,
         Cmd::Storage { clear } => return storage::report(clear, as_json),
         Cmd::NativeLock {
@@ -475,7 +492,7 @@ fn execute(command: Cmd, as_json: bool) -> Result<i32, Error> {
             version,
         } => return builds::prepare(minecraft, download, version),
         Cmd::Play(args) => return play::client(args),
-        Cmd::Switch { tag, profile } => switch::profile(tag, profile, as_json)?,
+        Cmd::Switch(args) => switch::profile(args, as_json)?,
         Cmd::Server {
             dir,
             version,
@@ -493,7 +510,7 @@ fn execute(command: Cmd, as_json: bool) -> Result<i32, Error> {
         Cmd::ShareLog { instance } => logs::share(instance, as_json)?,
         Cmd::UnshareLog { shared } => logs::unshare(shared)?,
         Cmd::Logs { lines, crash } => logs::show(lines, crash, as_json)?,
-        Cmd::Update { check } => update(check, as_json)?,
+        Cmd::Update(args) => update(args, as_json)?,
         Cmd::BugReport { text, log } => logs::bug_report(text, log, as_json)?,
         Cmd::DesktopEntry { remove } => settings::desktop_entry(remove)?,
         Cmd::Worlds { action } => worlds(

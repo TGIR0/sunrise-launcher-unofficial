@@ -22,7 +22,7 @@ pub(crate) use inputs::inputs;
 pub use inputs::{scan_packages, ScannedPackage};
 pub use journal::{recover_game_install, GameInstallProblem, ModLock, VerifiedRepository};
 pub(crate) use roots::remap_relocated_root;
-pub use target::{BuildChoice, Target, TargetError};
+pub use target::{installed_game_line, installed_game_line_at, BuildChoice, Target, TargetError};
 
 /// Check pending and committed references under the exclusive cache publication fence
 /// before detaching a build or publishing an ordinary download at its name.

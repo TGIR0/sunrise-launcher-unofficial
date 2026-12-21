@@ -19,13 +19,13 @@ fn supervisor_command(
     {
         return Err(tr("The server command cannot change its server folder.").into());
     }
-    let program = program().ok_or(tr(
+    let runtime = runtime_for_dir(&dir).ok_or(tr(
         "The server programs aren't set up yet: create a server, or press Prepare on its page.",
     ))?;
     if matches!(args.first(), Some(&"start" | &"restart" | &"run")) {
-        publish_host_runtime(&dir, resources)?;
+        publish_host_runtime(&dir, &runtime, resources)?;
     }
-    let mut cmd = crate::process::command(program);
+    let mut cmd = crate::process::command(&runtime.program);
     cmd.arg("--dir")
         .arg(&dir)
         .args(args)
@@ -36,10 +36,13 @@ fn supervisor_command(
 /// The dedicated game starts directly, not through Play. Like Play it must be able to take
 /// read leases on its install, resources and working directory. Publish them at explicit start:
 /// this also covers older copies and new directories selected by a supervisor update.
-fn publish_host_runtime(dir: &Path, resources: Option<&Path>) -> Result<(), String> {
-    let root = runtime_root();
-    let release = root
-        .join("current")
+fn publish_host_runtime(
+    dir: &Path,
+    runtime: &ResolvedRuntime,
+    resources: Option<&Path>,
+) -> Result<(), String> {
+    let release = runtime
+        .release_link
         .canonicalize()
         .map_err(|e| e.to_string())?;
     let releases = backend::data_dir()
@@ -410,5 +413,122 @@ pub(super) fn capitalised(s: &str) -> String {
     match c.next() {
         Some(f) => f.to_uppercase().chain(c).collect(),
         None => String::new(),
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+    use sunrise_launcher_smod::{
+        locks::LockMode,
+        runtime_leases::{open_directory, Registry},
+    };
+
+    #[test]
+    fn create_and_supervisor_command_use_per_mc_runtime_and_publish_its_leases() {
+        const CHILD: &str = "SUNRISE_TEST_PER_MC_SERVER_RUNTIME";
+        if std::env::var_os(CHILD).is_none() {
+            let root = tempfile::tempdir().unwrap();
+            assert!(Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "servers::runner::tests::create_and_supervisor_command_use_per_mc_runtime_and_publish_its_leases",
+                ])
+                .env(CHILD, "1")
+                .env("SUNRISE_LAUNCHER_HOME", root.path().join("data"))
+                .env("SUNRISE_HOME", root.path().join("game"))
+                .status()
+                .unwrap()
+                .success());
+            return;
+        }
+        let rt = runtime_root();
+        let install_build = |tag: &str, mc: &str, prepared: bool| {
+            let version = backend::version_dir(tag);
+            fs::create_dir_all(&version).unwrap();
+            fs::write(version.join(".installed"), "").unwrap();
+            fs::write(
+                version.join("research-lock.json"),
+                json!({"minecraft": {"version": mc}}).to_string(),
+            )
+            .unwrap();
+            let res = game_files(&rt, mc);
+            let script = format!(
+                "#!/bin/sh\nset -eu\nprintf '%s:%s\\n' '{mc}' \"$3\" >> \"$2/invoked\"\ncase \"$3\" in\n  init) printf '[server]\\nport = 25565\\n[panel]\\nbind = \"127.0.0.1:8130\"\\n' > \"$2/server.toml\" ;;\n  engine-command) printf '{{\"format\":1,\"program\":\"engine\",\"args\":[\"--resources\",\"%s\"],\"cwd\":\"%s\",\"resources\":\"%s\"}}\\n' '{}' \"$2\" '{}' ;;\nesac\n",
+                res.display(),
+                res.display(),
+            );
+            let prog = version.join(PROGRAM);
+            fs::write(&prog, script).unwrap();
+            fs::set_permissions(&prog, fs::Permissions::from_mode(0o755)).unwrap();
+            if prepared {
+                let prep = version.join(".local/sunrise-client").join(mc);
+                fs::create_dir_all(&prep).unwrap();
+                fs::write(prep.join("sunrise-resources.json"), "{}").unwrap();
+            }
+        };
+        install_build("v263", "26.3", true);
+        install_build("v264", "26.4", true);
+        install_build("v265", "26.5", false);
+
+        set_up("v263").unwrap();
+        assert!(game_files_ready());
+        assert!(!game_files_ready_for("26.4"));
+        assert!(create_blocked(Some("v264")).is_none());
+        assert_eq!(
+            create_blocked(Some("v265")).and_then(|p| p.fix),
+            Some(Fix::Prepare)
+        );
+
+        let spec = NewServer {
+            name: "mc264".into(),
+            eula: true,
+            ..NewServer::default()
+        };
+        let entry = create(&spec, Some("v264"), &|_| {}).unwrap();
+        assert_eq!(server_game_version(&entry.dir).as_deref(), Some("26.4"));
+        assert_eq!(
+            fs::canonicalize(rt.join("current")).unwrap(),
+            fs::canonicalize(rt.join("releases/v263")).unwrap()
+        );
+        assert_eq!(
+            fs::canonicalize(rt.join("current-26.4")).unwrap(),
+            fs::canonicalize(rt.join("releases/v264")).unwrap()
+        );
+
+        let cmd = supervisor_command(&entry.dir, &["start"], None).unwrap();
+        assert_eq!(cmd.get_program(), rt.join("current-26.4").join(PROGRAM));
+        assert_eq!(
+            fs::read_to_string(entry.dir.join("invoked")).unwrap(),
+            "26.4:init\n26.4:config\n26.4:engine-command\n"
+        );
+        assert!(rt.join("releases/v264/.installed").is_file());
+        assert!(!rt.join("releases/v263/.installed").exists());
+
+        let data = backend::data_dir();
+        let registry = Registry::existing(&data).unwrap();
+        for path in [
+            rt.join("releases/v264"),
+            game_files(&rt, "26.4"),
+            entry.dir.clone(),
+        ] {
+            registry
+                .lock(&open_directory(&path).unwrap(), LockMode::Shared)
+                .unwrap();
+        }
+
+        let legacy_dir = data.join("servers/legacy");
+        let missing_dir = data.join("servers/mc2641");
+        fs::create_dir_all(&legacy_dir).unwrap();
+        fs::create_dir_all(&missing_dir).unwrap();
+        write_server_game_version(&missing_dir, "26.4.1").unwrap();
+        assert!(supervisor_command(&missing_dir, &["status"], None).is_err());
+        assert_eq!(
+            supervisor_command(&legacy_dir, &["status"], None)
+                .unwrap()
+                .get_program(),
+            rt.join("current").join(PROGRAM)
+        );
     }
 }

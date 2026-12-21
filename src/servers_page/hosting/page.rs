@@ -104,13 +104,31 @@ impl Launcher {
 
     /// The Servers page's fixes; preparing the game files is Play's work in this look.
     pub(super) fn host_fix(&mut self, fix: Fix, cx: &mut Context<Self>) {
+        use super::super::actions::PreparePlan;
         match fix {
-            Fix::Prepare if !self.selected().is_some_and(|tag| backend::is_prepared(tag)) => {
-                self.servers.problem = None;
-                self.servers.create = None;
-                self.navigate(crate::frame::Page::Home);
-                self.play_game(crate::launcher_play::PlayDestination::Home);
-            }
+            Fix::Prepare => match self.prepare_fix_plan() {
+                PreparePlan::PrepareSelected => {
+                    self.servers.problem = None;
+                    self.servers.create = None;
+                    self.servers.invalidate_faces();
+                    self.navigate(crate::frame::Page::Home);
+                    self.play_game(crate::launcher_play::PlayDestination::Home);
+                }
+                PreparePlan::PrepareInstalled { tag } => {
+                    self.servers.problem = None;
+                    self.servers.create = None;
+                    self.servers.invalidate_faces();
+                    self.navigate(crate::frame::Page::Home);
+                    if self.selected() == Some(&tag) {
+                        self.play_game(crate::launcher_play::PlayDestination::Home);
+                    } else if !self.preparing {
+                        self.prepare_version(tag);
+                    }
+                }
+                PreparePlan::CopyFrom { .. } | PreparePlan::Unavailable(_) => {
+                    self.fix(Fix::Prepare, cx);
+                }
+            },
             fix => self.fix(fix, cx),
         }
     }
