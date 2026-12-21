@@ -372,7 +372,11 @@ fn copy_release(from: &Path, to: &Path) -> std::io::Result<()> {
     for entry in fs::read_dir(from)? {
         let entry = entry?;
         let name = entry.file_name();
-        if name == ".local" || name == ".installed" || name == "Sunrise.app" {
+        if name == ".local"
+            || name == ".installed"
+            || name == ".preparing.lock"
+            || name == "Sunrise.app"
+        {
             continue;
         }
         let target = to.join(&name);
