@@ -524,6 +524,7 @@ mod tests {
             asset: Some(("sunrise.tar.gz".into(), 1)),
             prerelease: false,
             nightly: nightly.then(|| "nightly".into()),
+            target_commitish: None,
         };
         let mut releases = vec![release("nightly-2026-11-20-aaaaaaa", true)];
         let marked = |releases: &[backend::Release]| {

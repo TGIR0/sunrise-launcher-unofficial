@@ -77,13 +77,57 @@ pub(super) fn classify(
     classify_bundles(folder, &scan_bundles(folder)?, base, lease, cancellation)
 }
 
+fn expected_game_line(target: &str) -> Option<String> {
+    crate::managed_play::FirstBuild::installed_game_line(target)
+        .map(|line| line.as_str().to_owned())
+        .or_else(|| sunrise_launcher_release_verify::tag_game_line(target).map(str::to_owned))
+}
+
+fn build_revision_with(
+    base: &str,
+    built_on: Option<&About>,
+    sdk_base: &sdk_cache::Base,
+    keys: &[sunrise_launcher_release_verify::PublicKey],
+) -> Result<String, Failed> {
+    if let Some(about) = built_on {
+        return Ok(about.sunrise.clone());
+    }
+    if crate::developer_install::is_developer(base) {
+        return Ok(crate::developer_install::revision(base)?);
+    }
+    Ok(sdk_cache::build_of(base, sdk_base, keys)?)
+}
+
+fn target_sdk(
+    target: &str,
+    revision: &str,
+    sdk_base: &sdk_cache::Base,
+    keys: &[sunrise_launcher_release_verify::PublicKey],
+) -> Result<sdk_cache::Sdk, sdk_cache::Refusal> {
+    let expected_line = expected_game_line(target);
+    sdk_cache::index_for_line(sdk_base, revision, expected_line.as_deref(), keys)
+}
+
 fn classify_bundles(
     folder: &Path,
     found: &[Bundle],
     base: Option<&str>,
-    // Held while the SDK's index, surface and build data are read and kept.
+    lease: &crate::native_cache::Cache,
+    cancellation: &Cancellation,
+) -> Result<Routes, Failed> {
+    let sdk_base = sdk_cache::Base::from_env();
+    let keys = sunrise_launcher_release_verify::sdk_keys_for(backend::GAME_REPO);
+    classify_bundles_with(folder, found, base, lease, cancellation, &sdk_base, &keys)
+}
+
+fn classify_bundles_with(
+    folder: &Path,
+    found: &[Bundle],
+    base: Option<&str>,
     _lease: &crate::native_cache::Cache,
     cancellation: &Cancellation,
+    sdk_base: &sdk_cache::Base,
+    keys: &[sunrise_launcher_release_verify::PublicKey],
 ) -> Result<Routes, Failed> {
     let mut result = Routes::default();
     for bundle in found {
@@ -110,7 +154,7 @@ fn classify_bundles(
     };
     let built_on = checked_about(base)?;
     let origin = built_on.as_ref().map_or(base, |about| about.base.as_str());
-    let revision = build_revision(base, built_on.as_ref())?;
+    let revision = build_revision_with(base, built_on.as_ref(), sdk_base, keys)?;
     // A developer install's checkout has no published surface: its mods are made for it exactly.
     if crate::developer_install::is_developer(origin) {
         if let Some(list) = mismatch(found, &revision) {
@@ -127,9 +171,7 @@ fn classify_bundles(
         }
         return Ok(result);
     }
-    let sdk_base = sdk_cache::Base::from_env();
-    let keys = sunrise_launcher_release_verify::sdk_keys_for(backend::GAME_REPO);
-    let sdk = match sdk_cache::index(&sdk_base, &revision, &keys) {
+    let sdk = match target_sdk(origin, &revision, sdk_base, keys) {
         Ok(sdk) => sdk,
         Err(refusal) => {
             unchecked(&mut result, &refusal.to_string());
@@ -148,7 +190,7 @@ fn classify_bundles(
             *slot = route;
         }
     };
-    match check_projects(folder, found, &sdk, &sdk_base, cancellation) {
+    match check_projects(folder, found, &sdk, sdk_base, cancellation) {
         Ok(checks) => {
             for (id, why) in checks.refusals {
                 let reason = refusal_text(&id, &why);
@@ -268,6 +310,17 @@ pub struct UpdateCheck {
 /// [`UpdateCheck`] for the native mods turned on in game folder `home`, on the installed release
 /// or Nightly `to`. Worker-only: it reads releases.
 pub fn update_check(home: &Path, to: &str) -> Result<UpdateCheck, Failed> {
+    let sdk_base = sdk_cache::Base::from_env();
+    let keys = sunrise_launcher_release_verify::sdk_keys_for(backend::GAME_REPO);
+    update_check_with(home, to, &sdk_base, &keys)
+}
+
+fn update_check_with(
+    home: &Path,
+    to: &str,
+    sdk_base: &sdk_cache::Base,
+    keys: &[sunrise_launcher_release_verify::PublicKey],
+) -> Result<UpdateCheck, Failed> {
     let _lease = crate::native_cache::Cache::acquire(&backend::build_dir()).map_err(cache_error)?;
     let staged = stage_routes_input(home)?;
     let folder = staged.as_ref().map(|(_, folder)| folder);
@@ -279,12 +332,10 @@ pub fn update_check(home: &Path, to: &str) -> Result<UpdateCheck, Failed> {
         .into_iter()
         .filter(|bundle| bundle.manifest.native.is_some())
         .collect();
-    let revision = build_revision(to, None)?;
-    let sdk_base = sdk_cache::Base::from_env();
-    let keys = sunrise_launcher_release_verify::sdk_keys_for(backend::GAME_REPO);
-    let sdk = sdk_cache::index(&sdk_base, &revision, &keys).map_err(|r| r.to_string())?;
+    let revision = build_revision_with(to, None, sdk_base, keys)?;
+    let sdk = target_sdk(to, &revision, sdk_base, keys).map_err(|r| r.to_string())?;
     let checks = match folder {
-        Some(folder) => check_projects(folder, &found, &sdk, &sdk_base, &Cancellation::default())
+        Some(folder) => check_projects(folder, &found, &sdk, sdk_base, &Cancellation::default())
             .map_err(|r| r.to_string())?,
         None => Checks::default(),
     };
@@ -328,4 +379,114 @@ pub fn update_check(home: &Path, to: &str) -> Result<UpdateCheck, Failed> {
         blocked: false,
         off,
     })
+}
+
+#[cfg(test)]
+mod line_tests {
+    use super::*;
+    use crate::native_mods::sdk_cache::tests::{index_of, publish};
+    use sunrise_launcher_release_verify::SigningKey;
+
+    #[test]
+    fn planning_and_update_check_refuse_sdk_with_mismatched_game_line() {
+        const CHILD: &str = "SUNRISE_TEST_PLANNING_SDK_LINE";
+        const TEST: &str = "native_mods::planning::line_tests::planning_and_update_check_refuse_sdk_with_mismatched_game_line";
+        if std::env::var_os(CHILD).is_none() {
+            let root = tempfile::tempdir().unwrap();
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", TEST, "--nocapture"])
+                .env(CHILD, "1")
+                .env("SUNRISE_LAUNCHER_HOME", root.path().join("launcher"))
+                .env("SUNRISE_HOME", root.path().join("game"))
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+        const COMMIT_263: &str = "1a2b3c4000000000000000000000000000000003";
+        const COMMIT_264: &str = "1a2b3c4000000000000000000000000000000004";
+        const TARGET: &str = "26.4-0.1.0";
+        let mirror = tempfile::tempdir().unwrap();
+        let sdk_base = sdk_cache::Base::Folder(mirror.path().to_owned());
+        let (key, _) = SigningKey::generate().unwrap();
+        let keys = [key.public()];
+
+        let mut wrong_sdk = index_of(&[], crate::rust_toolchain::VERSION);
+        wrong_sdk.build.commit = COMMIT_263.into();
+        wrong_sdk.build.game = "26.3".into();
+        let wrong_tag = format!("sdk-{COMMIT_263}");
+        publish(
+            mirror.path(),
+            &wrong_tag,
+            &wrong_tag,
+            &key,
+            wrong_sdk.to_json().as_bytes(),
+            &[],
+        );
+
+        let mut good_sdk = index_of(&[], crate::rust_toolchain::VERSION);
+        good_sdk.build.commit = COMMIT_264.into();
+        good_sdk.build.game = "26.4".into();
+        let good_tag = format!("sdk-{COMMIT_264}");
+        publish(
+            mirror.path(),
+            &good_tag,
+            &good_tag,
+            &key,
+            good_sdk.to_json().as_bytes(),
+            &[],
+        );
+
+        // Seed a native build pointing at TARGET with COMMIT_263 (wrong-line SDK).
+        let native_tag = "native-1a2b3c4-0123456789ab";
+        let native_dir = backend::version_dir(native_tag);
+        fs::create_dir_all(&native_dir).unwrap();
+        fs::write(
+            native_dir.join(super::super::RECORD),
+            serde_json::json!({
+                "base": TARGET,
+                "sunrise": COMMIT_263,
+                "target": "client",
+                "left_out": [],
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let home = tempfile::tempdir().unwrap();
+        let mod_dir = home.path().join("mods");
+        super::super::tests::write_bundle(&mod_dir.join("lantern"), "lantern", "fn hook() {}");
+        let found = scan_bundles(&mod_dir).unwrap();
+        let lease = crate::native_cache::Cache::acquire(&backend::build_dir()).unwrap();
+        let routes = classify_bundles_with(
+            &mod_dir,
+            &found,
+            Some(native_tag),
+            &lease,
+            &Cancellation::default(),
+            &sdk_base,
+            &keys,
+        )
+        .unwrap();
+        assert!(
+            matches!(routes.unavailable, Some(sdk_cache::Refusal::Refused { .. })),
+            "{routes:?}"
+        );
+        drop(lease);
+
+        // update_check refuses TARGET when its paired SDK claims 26.3 instead of 26.4.
+        let versions_cache = backend::build_dir().join("native/sdk/versions");
+        fs::create_dir_all(&versions_cache).unwrap();
+        fs::write(versions_cache.join(TARGET), COMMIT_263).unwrap();
+        assert!(update_check_with(home.path(), TARGET, &sdk_base, &keys).is_err());
+
+        // Matching 26.4 SDK succeeds through target_sdk.
+        let sdk = target_sdk(TARGET, COMMIT_264, &sdk_base, &keys).unwrap();
+        assert_eq!(sdk.index.build.game, "26.4");
+    }
 }

@@ -1667,3 +1667,273 @@ fn storage_profile_snapshot_stops_when_cancelled_mid_discovery() {
     );
     fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn active_build_fixture_round_trips_byte_for_byte_and_rejects_game_line_field() {
+    let raw = include_str!("../../tests/fixtures/active-build-v1.2.0.json");
+    let active = crate::managed_play::Active::parse(raw.as_bytes()).unwrap();
+    let encoded = serde_json::to_string(&active).unwrap();
+    assert_eq!(encoded, raw);
+
+    let mut with_top_line: serde_json::Value = serde_json::from_str(raw).unwrap();
+    with_top_line["game_line"] = serde_json::json!("26.4");
+    assert!(
+        crate::managed_play::Active::parse(&serde_json::to_vec(&with_top_line).unwrap()).is_err()
+    );
+
+    let mut with_choice_line: serde_json::Value = serde_json::from_str(raw).unwrap();
+    let choice_id = [1_u8; 16];
+    with_choice_line["build_choice"] = serde_json::json!({
+        "id": choice_id,
+        "channel": "stable",
+        "game_line": "26.4",
+    });
+    assert!(
+        crate::managed_play::Active::parse(&serde_json::to_vec(&with_choice_line).unwrap())
+            .is_err()
+    );
+}
+
+#[test]
+fn instances_json_game_line_backward_forward_round_trip_and_choice_recovery() {
+    let root = scratch("game-line-round-trip");
+    let (home, data) = (root.join("home"), root.join("data"));
+    for slug in [
+        "legacy-empty",
+        "legacy-nightly",
+        "legacy-dev",
+        "pinned-2641",
+        "active-264",
+        "explicit-264",
+        "explicit-2641",
+    ] {
+        fs::create_dir_all(home.join(OWN).join(slug)).unwrap();
+    }
+    let fixture = include_str!("../../tests/fixtures/active-build-v1.2.0.json");
+    let mut active_264: serde_json::Value = serde_json::from_str(fixture).unwrap();
+    active_264["base"]["tag"] = serde_json::json!("26.4-0.1.0");
+    active_264["executable"]["tag"] = serde_json::json!("26.4-0.1.0");
+    let choice_id = [9_u8; 16];
+    active_264["build_choice"] = serde_json::json!({
+        "id": choice_id,
+        "channel": "stable",
+    });
+    let active_bytes = serde_json::to_vec(&active_264).unwrap();
+    crate::managed_play::Active::parse(&active_bytes).unwrap();
+    put(
+        &home.join("instances/active-264/mod-browser/active-build.json"),
+        std::str::from_utf8(&active_bytes).unwrap(),
+    );
+
+    let initial = serde_json::json!({
+        "instances": {
+            "legacy-empty": { "channel": "nightly" },
+            "legacy-nightly": { "version": "nightly-2026-12-20-0c02067" },
+            "legacy-dev": { "channel": "dev", "version": "dev-2026-12-20-0c02067" },
+            "pinned-2641": { "version": "26.4.1-0.1.0", "future_note": "keep" },
+            "active-264": { "channel": "nightly", "version": "26.3-0.1.0" },
+            "explicit-264": { "channel": "stable", "game_line": "26.4" },
+            "explicit-2641": { "channel": "dev", "game_line": "26.4.1" },
+        },
+        "future_top_level": true,
+    });
+    put(&data.join(FILE), &initial.to_string());
+
+    let listed = list_in(&home, &data);
+    let line_of = |id: &str| find_in(&listed, id).unwrap().game_line.as_str().to_owned();
+    assert_eq!(line_of("legacy-empty"), "26.3");
+    assert_eq!(line_of("legacy-nightly"), "26.3");
+    assert_eq!(line_of("legacy-dev"), "26.3");
+    assert_eq!(line_of("pinned-2641"), "26.4.1");
+    assert_eq!(line_of("active-264"), "26.4");
+    assert_eq!(line_of("explicit-264"), "26.4");
+    assert_eq!(line_of("explicit-2641"), "26.4.1");
+
+    let recovered = find_in(&listed, "active-264").unwrap();
+    assert_eq!(recovered.channel, Channel::Stable);
+    assert_eq!(recovered.version, None);
+
+    edit_in(&home, &data, "pinned-2641", |meta| {
+        meta.group = Some("Saved".into());
+    })
+    .unwrap();
+    let saved: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(data.join(FILE)).unwrap()).unwrap();
+    assert_eq!(saved["future_top_level"], serde_json::json!(true));
+    assert_eq!(
+        saved["instances"]["pinned-2641"]["future_note"],
+        serde_json::json!("keep")
+    );
+    assert_eq!(
+        saved["instances"]["active-264"]["game_line"],
+        serde_json::json!("26.4")
+    );
+    assert_eq!(
+        saved["instances"]["explicit-264"]["game_line"],
+        serde_json::json!("26.4")
+    );
+    assert_eq!(
+        saved["instances"]["explicit-2641"]["game_line"],
+        serde_json::json!("26.4.1")
+    );
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn play_target_for_line_isolates_26_3_26_4_and_26_4_1_across_channels() {
+    let l263 = GameLine::parse("26.3").unwrap();
+    let l264 = GameLine::parse("26.4").unwrap();
+    let l2641 = GameLine::parse("26.4.1").unwrap();
+    let make = |tag: &str, prerelease: bool, nightly: Option<&str>| backend::Release {
+        tag: tag.into(),
+        name: String::new(),
+        body: String::new(),
+        date: String::new(),
+        time: String::new(),
+        published_at: String::new(),
+        asset: Some(("asset".into(), 1)),
+        prerelease,
+        nightly: nightly.map(str::to_owned),
+        target_commitish: None,
+    };
+    let only_264_and_2641_releases = vec![
+        make("26.4.1-0.1.0", false, None),
+        make("26.4-0.1.0", false, None),
+        make(
+            "nightly-26.4.1-2026-12-20-2b3c4d5",
+            false,
+            Some("nightly-26.4.1"),
+        ),
+        make(
+            "nightly-26.4-2026-12-20-1a2b3c4",
+            false,
+            Some("nightly-26.4"),
+        ),
+        make(
+            "dev-26.4.1-2026-12-20-2b3c4d5",
+            true,
+            Some("dev-26.4.1-2026-12-20-2b3c4d5"),
+        ),
+        make(
+            "dev-26.4-2026-12-20-1a2b3c4",
+            true,
+            Some("dev-26.4-2026-12-20-1a2b3c4"),
+        ),
+    ];
+    let only_264_and_2641_installed: Vec<String> = only_264_and_2641_releases
+        .iter()
+        .map(|r| r.tag.clone())
+        .collect();
+    let nightly_264 = "nightly-26.4-2026-12-20-1a2b3c4".to_owned();
+    let nightly_2641 = "nightly-26.4.1-2026-12-20-2b3c4d5".to_owned();
+
+    // A 26.3 profile on any channel must never resolve to a 26.4 or 26.4.1 build.
+    for channel in [Channel::Stable, Channel::Nightly, Channel::Dev] {
+        assert_eq!(
+            play_target_for_line(
+                &l263,
+                channel,
+                &only_264_and_2641_releases,
+                &only_264_and_2641_installed,
+                Some(&nightly_264),
+                Some(&only_264_and_2641_installed[0]),
+            ),
+            None,
+            "{channel:?}"
+        );
+    }
+
+    // 26.4 and 26.4.1 isolate strictly to their own lines.
+    assert_eq!(
+        play_target_for_line(
+            &l264,
+            Channel::Stable,
+            &only_264_and_2641_releases,
+            &only_264_and_2641_installed,
+            Some(&nightly_264),
+            None,
+        )
+        .map(String::as_str),
+        Some("26.4-0.1.0")
+    );
+    assert_eq!(
+        play_target_for_line(
+            &l264,
+            Channel::Nightly,
+            &only_264_and_2641_releases,
+            &only_264_and_2641_installed,
+            Some(&nightly_2641),
+            None,
+        )
+        .map(String::as_str),
+        Some("nightly-26.4-2026-12-20-1a2b3c4")
+    );
+    assert_eq!(
+        play_target_for_line(
+            &l264,
+            Channel::Dev,
+            &only_264_and_2641_releases,
+            &only_264_and_2641_installed,
+            None,
+            None,
+        )
+        .map(String::as_str),
+        Some("dev-26.4-2026-12-20-1a2b3c4")
+    );
+    assert_eq!(
+        play_target_for_line(
+            &l2641,
+            Channel::Stable,
+            &only_264_and_2641_releases,
+            &only_264_and_2641_installed,
+            None,
+            None,
+        )
+        .map(String::as_str),
+        Some("26.4.1-0.1.0")
+    );
+    assert_eq!(
+        play_target_for_line(
+            &l2641,
+            Channel::Dev,
+            &only_264_and_2641_releases,
+            &only_264_and_2641_installed,
+            None,
+            None,
+        )
+        .map(String::as_str),
+        Some("dev-26.4.1-2026-12-20-2b3c4d5")
+    );
+
+    // Offline 26.3 Stable keeps its installed 26.3 Stable instead of falling back to Nightly.
+    let s263 = "26.3-0.1.0".to_owned();
+    let n263 = "nightly-2026-12-20-0c02067".to_owned();
+    let installed_263 = vec![n263.clone(), s263.clone()];
+    assert_eq!(
+        play_target_for_line(
+            &l263,
+            Channel::Stable,
+            &[],
+            &installed_263,
+            Some(&n263),
+            None
+        ),
+        Some(&s263)
+    );
+
+    // 26.4 Stable without a 26.4 Stable build falls back to 26.4 Nightly, not 26.3 Stable.
+    let no_264_stable = vec![
+        make("26.3-0.1.0", false, None),
+        make("26.4.1-0.1.0", false, None),
+        make(
+            "nightly-26.4-2026-12-20-1a2b3c4",
+            false,
+            Some("nightly-26.4"),
+        ),
+    ];
+    assert_eq!(
+        play_target_for_line(&l264, Channel::Stable, &no_264_stable, &[], None, None)
+            .map(String::as_str),
+        Some("nightly-26.4-2026-12-20-1a2b3c4")
+    );
+}

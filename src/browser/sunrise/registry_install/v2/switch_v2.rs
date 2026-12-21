@@ -35,6 +35,7 @@ use std::{
     path::{Path, PathBuf},
     sync::Arc,
 };
+use sunrise_launcher_domain::GameLine;
 use sunrise_launcher_smod::index_v2::{FitVerdict, Index, Kind as V2Kind, Project, Release};
 
 /// Callbacks and pin directory override for v2 build switching.
@@ -196,7 +197,7 @@ pub fn switch_profile_build_v2(
         choice,
         hooks,
         || {
-            catalogue_v2::refreshed_index()
+            catalogue_v2::refreshed_change_index()
                 .map(|c| c.index)
                 .map_err(|e| e.to_string())
         },
@@ -243,6 +244,11 @@ pub(crate) fn switch_profile_build_v2_with(
         if let Some(choice) = choice {
             cancellation.begin_publication()?;
             target.save_build_choice(tag, choice)?;
+        } else if let Some(line) = GameLine::of_tag(tag).filter(|line| line != target.game_line()) {
+            cancellation.begin_publication()?;
+            crate::instances::edit(target.id(), |meta| {
+                meta.game_line = Some(line);
+            })?;
         }
         return Ok(Switched::AlreadySelected);
     };
@@ -258,9 +264,15 @@ pub(crate) fn switch_profile_build_v2_with(
         fetch_bytes,
         verify_release,
     )?;
-    if let (Some(_), Switched::Changed(active)) = (choice, &result) {
+    if let Switched::Changed(active) = &result {
         if let Some(committed) = active.build_choice() {
             target.sync_build_choice(committed);
+        } else if let Some(line) = GameLine::of_tag(active.base()) {
+            if let Err(error) = crate::instances::edit(target.id(), |meta| {
+                meta.game_line = Some(line);
+            }) {
+                crate::elog!("Sunrise: instances.json is not saved: {error}");
+            }
         }
     }
     Ok(result)
@@ -638,6 +650,11 @@ fn switch_build_v2_edit(
     }
 
     let resources = edit.switch_resources()?;
+    let current_line = edit
+        .current()
+        .and_then(|active| GameLine::of_tag(active.base()))
+        .or_else(|| Some(target.game_line().clone()));
+    let target_line = GameLine::of_tag(tag);
     let mut order = None;
     let mut compare = |commit: &str| {
         order
@@ -654,6 +671,8 @@ fn switch_build_v2_edit(
         },
         Some(TargetAge {
             data_version: backend::prepared_world_version(&resources),
+            current_line: current_line.clone(),
+            target_line: target_line.clone(),
             compare_saved: &mut compare,
         }),
     )?;
@@ -742,7 +761,17 @@ fn switch_build_v2_edit(
             (proof, holds, removed)
         };
 
-    let committed_choice = choice.map(|choice| choice.commit(tag)).transpose()?;
+    let needs_line_choice = target_line
+        .as_ref()
+        .is_some_and(|line| Some(line) != current_line.as_ref() || line != target.game_line());
+    let committed_choice = match choice {
+        Some(choice) => Some(choice.commit(tag)?),
+        None if needs_line_choice => Some(crate::managed_play::CommittedBuildChoice::new(
+            Some(target.channel()),
+            target.version().map(str::to_owned),
+        )?),
+        None => None,
+    };
 
     let retired = retired_holds(rechecked, previous_holds, &final_holds);
     let active = edit.publish_switch(

@@ -101,10 +101,12 @@ fn sample_index(projects: Vec<Project>, revoked: Vec<Revoked>) -> Index {
             Build {
                 id: "26.3-0.1.0".to_owned(),
                 commit: "a".repeat(40),
+                game: None,
             },
             Build {
                 id: "nightly-2026-11-20-abcdef0".to_owned(),
                 commit: format!("abcdef0{}", "0".repeat(33)),
+                game: None,
             },
         ],
         categories: vec![

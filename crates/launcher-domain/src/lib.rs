@@ -3,6 +3,7 @@
 //! choices saved for one. Nothing here touches the filesystem, the network, a process or a window,
 //! so the CLI, the MCP server, the UI and tests share it without the launcher's cost.
 mod channel;
+mod game_line;
 mod game_tags;
 mod icon;
 mod kind;
@@ -13,6 +14,7 @@ mod profile;
 mod release;
 
 pub use channel::Channel;
+pub use game_line::GameLine;
 pub use game_tags::{compare_game_versions, dev_date, is_game_tag, stable_version};
 pub use icon::{is_texture_name, Icon};
 pub use kind::Kind;

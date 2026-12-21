@@ -307,6 +307,7 @@ fn window_index(
         .map(|(tag, commit)| index_v2::Build {
             id: (*tag).to_owned(),
             commit: commit.to_string().repeat(40),
+            game: None,
         })
         .collect();
     let named = |list: &[(&str, &[&str])], id: &str| {
@@ -678,6 +679,304 @@ fn homes_switch_stops_when_a_held_off_wanted_mod_would_be_removed() {
             );
             assert_eq!(fixture.snapshot(&[]), before, "Wayfinder was not removed");
             assert_eq!(played_base(&fixture), NEXT);
+        },
+    );
+}
+
+fn installed_version(tag: &str, data_version: i32) {
+    let base = backend::version_dir(tag);
+    fs::create_dir_all(&base).unwrap();
+    let mc = sunrise_launcher_domain::GameLine::of_tag(tag)
+        .map(|line| line.as_str().to_owned())
+        .unwrap_or_else(|| backend::PINNED_GAME.to_owned());
+    fs::write(
+        base.join("research-lock.json"),
+        json!({"minecraft": {"version": mc, "client_sha1": "c", "server_sha1": "s"}}).to_string(),
+    )
+    .unwrap();
+    fs::write(base.join(".installed"), []).unwrap();
+    fs::write(base.join(backend::CLIENT), format!("fixture client {tag}")).unwrap();
+    let resources = backend::resources(tag);
+    assert!(resources.ends_with(&mc), "{resources:?} for {mc}");
+    fs::create_dir_all(&resources).unwrap();
+    fs::write(
+        resources.join("sunrise-resources.json"),
+        json!({"data_version": data_version}).to_string(),
+    )
+    .unwrap();
+}
+
+fn world_with_version(home: &Path, folder: &str, data_version: i32) -> PathBuf {
+    use std::io::Write as _;
+    let save = home.join("saves").join(folder);
+    fs::create_dir_all(&save).unwrap();
+    let root = Tag::compound([(
+        "Data",
+        Tag::compound([
+            ("LevelName", Tag::String(folder.into())),
+            ("DataVersion", Tag::Int(data_version)),
+        ]),
+    )]);
+    let raw = nbt::write_named(
+        &NamedTag {
+            name: "".into(),
+            tag: root,
+        },
+        Limits::saved(),
+    )
+    .unwrap();
+    let path = save.join("level.dat");
+    let mut gz = flate2::write::GzEncoder::new(
+        fs::File::create(&path).unwrap(),
+        flate2::Compression::fast(),
+    );
+    gz.write_all(&raw).unwrap();
+    gz.finish().unwrap();
+    path
+}
+
+fn saved_game_line(fixture: &Fixture) -> Option<String> {
+    let bytes = fs::read(backend::data_dir().join("instances.json")).ok()?;
+    let doc: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    doc.get("instances")?
+        .get(&fixture.instance.id)?
+        .get("game_line")?
+        .as_str()
+        .map(str::to_owned)
+}
+
+fn assert_active_pointer_has_no_game_line(fixture: &Fixture) {
+    let raw = fs::read(fixture.home().join(crate::profile_txn::POINTER)).unwrap();
+    Active::parse(&raw).unwrap();
+    let value: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+    assert!(value.get("game_line").is_none(), "{value}");
+    if let Some(choice) = value.get("build_choice") {
+        assert!(choice.get("game_line").is_none(), "{value}");
+    }
+}
+
+fn switch_with_approve(
+    fixture: &Fixture,
+    tag: &str,
+    choice: Option<BuildChoice>,
+    approve: &dyn Fn(&SwitchQuestion) -> Result<SwitchDecision, String>,
+) -> Result<Switched, String> {
+    let target = Target::of(&fixture.instance).unwrap();
+    let index = fixture.index_for(tag);
+    v2::switch_profile_build_v2_with(
+        &target,
+        target.identity(),
+        tag,
+        choice,
+        v2::V2SwitchHooks {
+            switch: SwitchHooks {
+                cancellation: &native_mods::Cancellation::default(),
+                progress: &|_| {},
+                approve,
+                at_cutoff: &|| Ok(()),
+            },
+            confirm_publisher_change: None,
+            pin_dir: None,
+            recover_held: false,
+        },
+        || Ok(index),
+        &fetch_fixture,
+        &verify_fixture,
+    )
+}
+
+#[test]
+fn cross_mc_upgrade_26_3_to_26_4_cancels_atomically_and_confirms_game_line() {
+    Fixture::run(
+        concat!(
+            module_path!(),
+            "::cross_mc_upgrade_26_3_to_26_4_cancels_atomically_and_confirms_game_line"
+        ),
+        |fixture| {
+            installed_version("26.3-0.1.0", 4700);
+            installed_version("26.4-0.1.0", 4800);
+            fs::create_dir_all(fixture.home()).unwrap();
+            fixture.play_on("26.3-0.1.0");
+            let level = world_with_version(fixture.home(), "Main World", 4700);
+            let level_before = fs::read(&level).unwrap();
+            assert_eq!(played_base(&fixture), "26.3-0.1.0");
+            assert_eq!(saved_game_line(&fixture), None);
+
+            let prompted = std::cell::Cell::new(0);
+            let choice = Some(BuildChoice::Follow(crate::instances::Channel::Stable));
+            let cancelled = switch_with_approve(&fixture, "26.4-0.1.0", choice, &|question| {
+                prompted.set(prompted.get() + 1);
+                assert_eq!(question.worlds.upgrade, ["Main World"]);
+                assert!(question
+                    .world_lines()
+                    .iter()
+                    .any(|line| line.contains("irreversibly upgraded")));
+                assert_eq!(SwitchPolicy::KeepEveryMod.answer(question), None);
+                Ok(SwitchDecision::Cancel)
+            })
+            .unwrap();
+            assert!(matches!(cancelled, Switched::Stayed));
+            assert_eq!(prompted.get(), 1);
+            assert_eq!(played_base(&fixture), "26.3-0.1.0");
+            assert_eq!(saved_game_line(&fixture), None);
+            assert_eq!(fs::read(&level).unwrap(), level_before);
+
+            let confirmed = switch_with_approve(&fixture, "26.4-0.1.0", choice, &|question| {
+                prompted.set(prompted.get() + 1);
+                assert_eq!(question.worlds.upgrade, ["Main World"]);
+                Ok(SwitchDecision::TurnOff)
+            })
+            .unwrap();
+            let Switched::Changed(active) = confirmed else {
+                panic!("expected confirmed switch to 26.4-0.1.0");
+            };
+            assert_eq!(prompted.get(), 2);
+            assert_eq!(active.base(), "26.4-0.1.0");
+            assert_eq!(played_base(&fixture), "26.4-0.1.0");
+            assert_eq!(saved_game_line(&fixture).as_deref(), Some("26.4"));
+            assert_active_pointer_has_no_game_line(&fixture);
+            assert_eq!(fs::read(&level).unwrap(), level_before);
+        },
+    );
+}
+
+#[test]
+fn cross_mc_patch_upgrade_26_4_to_26_4_1_cancels_atomically_and_confirms_game_line() {
+    Fixture::run(
+        concat!(
+            module_path!(),
+            "::cross_mc_patch_upgrade_26_4_to_26_4_1_cancels_atomically_and_confirms_game_line"
+        ),
+        |fixture| {
+            installed_version("26.4-0.1.0", 4800);
+            installed_version("26.4.1-0.1.0", 4800);
+            fs::create_dir_all(fixture.home()).unwrap();
+            fixture.play_on("26.4-0.1.0");
+            crate::instances::edit(&fixture.instance.id, |meta| {
+                meta.game_line = sunrise_launcher_domain::GameLine::parse("26.4");
+            })
+            .unwrap();
+            let level = world_with_version(fixture.home(), "Patch World", 4800);
+            let level_before = fs::read(&level).unwrap();
+            assert_eq!(saved_game_line(&fixture).as_deref(), Some("26.4"));
+
+            let prompted = std::cell::Cell::new(0);
+            let cancelled = switch_with_approve(&fixture, "26.4.1-0.1.0", None, &|question| {
+                prompted.set(prompted.get() + 1);
+                assert_eq!(question.worlds.upgrade, ["Patch World"]);
+                assert!(question
+                    .world_lines()
+                    .iter()
+                    .any(|line| line.contains("irreversibly upgraded")));
+                Ok(SwitchDecision::Cancel)
+            })
+            .unwrap();
+            assert!(matches!(cancelled, Switched::Stayed));
+            assert_eq!(prompted.get(), 1);
+            assert_eq!(played_base(&fixture), "26.4-0.1.0");
+            assert_eq!(saved_game_line(&fixture).as_deref(), Some("26.4"));
+            assert_eq!(fs::read(&level).unwrap(), level_before);
+
+            let confirmed = switch_with_approve(&fixture, "26.4.1-0.1.0", None, &|question| {
+                prompted.set(prompted.get() + 1);
+                assert_eq!(question.worlds.upgrade, ["Patch World"]);
+                Ok(SwitchDecision::TurnOff)
+            })
+            .unwrap();
+            let Switched::Changed(active) = confirmed else {
+                panic!("expected confirmed switch to 26.4.1-0.1.0");
+            };
+            assert_eq!(prompted.get(), 2);
+            assert_eq!(active.base(), "26.4.1-0.1.0");
+            assert_eq!(played_base(&fixture), "26.4.1-0.1.0");
+            assert_eq!(saved_game_line(&fixture).as_deref(), Some("26.4.1"));
+            assert_active_pointer_has_no_game_line(&fixture);
+            assert_eq!(fs::read(&level).unwrap(), level_before);
+        },
+    );
+}
+
+#[test]
+fn same_line_26_3_update_does_not_prompt_cross_version_world_upgrade() {
+    Fixture::run(
+        concat!(
+            module_path!(),
+            "::same_line_26_3_update_does_not_prompt_cross_version_world_upgrade"
+        ),
+        |fixture| {
+            installed_version("26.3-0.1.0", 4700);
+            installed_version("26.3-0.2.0", 4700);
+            fs::create_dir_all(fixture.home()).unwrap();
+            fixture.play_on("26.3-0.1.0");
+            world_with_version(fixture.home(), "Same Line World", 4700);
+
+            let outcome = switch_with_approve(&fixture, "26.3-0.2.0", None, &|question| {
+                assert!(question.worlds.upgrade.is_empty(), "{question:?}");
+                assert!(question.worlds.newer.is_empty(), "{question:?}");
+                assert!(question
+                    .world_lines()
+                    .iter()
+                    .all(|line| !line.contains("irreversibly upgraded")));
+                Ok(SwitchDecision::TurnOff)
+            })
+            .unwrap();
+            let Switched::Changed(active) = outcome else {
+                panic!("expected switch to 26.3-0.2.0");
+            };
+            assert_eq!(active.base(), "26.3-0.2.0");
+            assert_eq!(saved_game_line(&fixture).as_deref(), Some("26.3"));
+        },
+    );
+}
+
+#[test]
+fn cross_mc_patch_upgrade_recovers_game_line_after_interruption_without_choice() {
+    Fixture::run(
+        concat!(
+            module_path!(),
+            "::cross_mc_patch_upgrade_recovers_game_line_after_interruption_without_choice"
+        ),
+        |mut fixture| {
+            installed_version("26.4-0.1.0", 4800);
+            installed_version("26.4.1-0.1.0", 4800);
+            fs::create_dir_all(fixture.home()).unwrap();
+            fixture.play_on("26.4-0.1.0");
+            crate::instances::edit(&fixture.instance.id, |meta| {
+                meta.channel = Some(crate::instances::Channel::Stable);
+                meta.version = None;
+                meta.game_line = sunrise_launcher_domain::GameLine::parse("26.4");
+            })
+            .unwrap();
+            let meta_path = backend::data_dir().join("instances.json");
+            let pre_switch_meta = fs::read(&meta_path).unwrap();
+            fixture.instance = crate::instances::selection().unwrap();
+
+            let outcome = switch_with_approve(&fixture, "26.4.1-0.1.0", None, &|_| {
+                Ok(SwitchDecision::TurnOff)
+            })
+            .unwrap();
+            let Switched::Changed(active) = outcome else {
+                panic!("expected switch to 26.4.1-0.1.0");
+            };
+            assert_eq!(active.base(), "26.4.1-0.1.0");
+            let committed = active
+                .build_choice()
+                .expect("cross-line switch must commit a recoverable build_choice");
+            assert_ne!(committed.id, [0; 16]);
+            assert_active_pointer_has_no_game_line(&fixture);
+
+            // Simulate exit/crash right after active-build.json commit before instances.json saves.
+            fs::write(&meta_path, &pre_switch_meta).unwrap();
+            assert_eq!(saved_game_line(&fixture).as_deref(), Some("26.4"));
+
+            let recovered = crate::instances::list()
+                .into_iter()
+                .find(|inst| inst.id == fixture.instance.id)
+                .unwrap();
+            assert_eq!(recovered.game_line.as_str(), "26.4.1");
+            assert_eq!(recovered.channel, crate::instances::Channel::Stable);
+            assert_eq!(recovered.version, None);
+            assert_eq!(saved_game_line(&fixture).as_deref(), Some("26.4.1"));
         },
     );
 }

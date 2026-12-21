@@ -2,27 +2,40 @@
 //! each build installs under its own `nightly-<date>-<commit>` name after version-bound signature
 //! verification. Updating that channel is explicit; an exact profile pin remains exact.
 use crate::backend::{self, Release};
-use std::{fs, path::Path};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs,
+    path::Path,
+};
 pub use sunrise_launcher_domain::date_of;
 use sunrise_launcher_domain::nightly::is_date;
-use sunrise_launcher_release_verify::{is_nightly, NIGHTLY};
+use sunrise_launcher_domain::GameLine;
+use sunrise_launcher_release_verify::{
+    is_nightly, nightly_version, parse_build, parse_nightly_tag, Channel, NIGHTLY,
+};
 
-/// The version a nightly installs as: `nightly-2026-10-28-0c02067`, from its title
-/// ("Nightly 2026-10-28 · 0c02067"), else its publication date.
+/// The version a nightly installs as from its title, else its publication date.
 pub fn version_of(release: &Release) -> String {
-    let mut words = release
-        .name
-        .strip_prefix("Nightly ")
-        .unwrap_or_default()
-        .split(" · ");
-    let date = words.next().filter(|d| is_date(d)).unwrap_or(&release.date);
-    let commit = words
-        .next()
-        .filter(|c| !c.is_empty() && c.chars().all(|c| c.is_ascii_hexdigit()));
-    match commit {
-        Some(commit) => format!("{NIGHTLY}-{date}-{commit}"),
-        None => format!("{NIGHTLY}-{date}"),
+    let published = if release.published_at.is_empty() {
+        release.date.as_str()
+    } else {
+        release.published_at.as_str()
+    };
+    let version = nightly_version(&release.name, published);
+    if let Some(mc) = parse_nightly_tag(&release.tag)
+        .filter(|n| n.date.is_none())
+        .and_then(|n| n.game)
+    {
+        let fallback = published.get(..10).unwrap_or(published);
+        let legacy_dated_title = release.name.strip_prefix("Nightly ").is_some_and(|rest| {
+            let head = rest.split(" · ").next().unwrap_or_default();
+            is_date(head)
+        });
+        if !legacy_dated_title && version == format!("{NIGHTLY}-{fallback}") {
+            return format!("{NIGHTLY}-{mc}-{fallback}");
+        }
     }
+    version
 }
 
 /// The localized name of a dated Nightly, such as "Nightly · Nov 20".
@@ -71,40 +84,95 @@ static PUBLISHED: std::sync::RwLock<Vec<(String, String)>> = std::sync::RwLock::
 
 const CURRENT_INSTALL: &str = ".nightly-current";
 const FAILED_INSTALL_RECEIPT: &str = ".nightly-receipt-failed";
+const RECEIPT_LIMIT: u64 = 80;
+
+fn line_of(tag: &str) -> GameLine {
+    GameLine::of_tag(tag).unwrap_or_default()
+}
+
+fn is_legacy_line(line: &GameLine) -> bool {
+    line.as_str() == GameLine::LEGACY
+}
+
+fn current_receipt_name(line: &GameLine) -> String {
+    format!("{CURRENT_INSTALL}-{}", line.as_str())
+}
+
+fn failed_receipt_name(line: &GameLine) -> String {
+    format!("{FAILED_INSTALL_RECEIPT}-{}", line.as_str())
+}
 
 /// Record the verified rolling build, independently of the global or profile selection.
-/// A concurrent reader sees the previous choice or the complete new one, never a partial tag.
 pub(crate) fn record_current(versions: &Path, tag: &str) -> std::io::Result<()> {
-    write_receipt(versions, CURRENT_INSTALL, tag)?;
-    let _ = fs::remove_file(versions.join(FAILED_INSTALL_RECEIPT));
+    let line = line_of(tag);
+    if is_legacy_line(&line) {
+        write_receipt(versions, CURRENT_INSTALL, tag)?;
+        let _ = fs::remove_file(versions.join(current_receipt_name(&line)));
+        let _ = fs::remove_file(versions.join(FAILED_INSTALL_RECEIPT));
+        let _ = fs::remove_file(versions.join(failed_receipt_name(&line)));
+    } else {
+        write_receipt(versions, &current_receipt_name(&line), tag)?;
+        let _ = fs::remove_file(versions.join(failed_receipt_name(&line)));
+    }
     Ok(())
 }
 
 pub(crate) fn has_current_receipt(versions: &Path, tag: &str) -> bool {
-    receipt_matches(&versions.join(CURRENT_INSTALL), tag)
+    let line = line_of(tag);
+    if is_legacy_line(&line) {
+        receipt_matches(&versions.join(CURRENT_INSTALL), tag)
+    } else {
+        receipt_matches(&versions.join(current_receipt_name(&line)), tag)
+    }
 }
 
-/// The record a live retry saw. A later successful record must not be overwritten by a stale notice.
-pub(crate) fn current_receipt(versions: &Path) -> Option<String> {
+fn read_receipt(path: &Path, line: &GameLine) -> Option<String> {
     use std::io::Read as _;
-    use sunrise_launcher_release_verify::{is_build, Channel};
-    let path = versions.join(CURRENT_INSTALL);
-    let meta = fs::symlink_metadata(&path).ok()?;
+    let meta = fs::symlink_metadata(path).ok()?;
     if !meta.is_file() || crate::native_cache::linked(&meta) {
         return None;
     }
     let mut tag = String::new();
-    // A full bound tag (prefix, ISO date and up to 40 hex digits) is at most 59 bytes.
+    // Versioned Nightly tags with a full 40-char commit stay well within 80 bytes.
     fs::File::open(path)
         .ok()?
-        .take(60)
+        .take(RECEIPT_LIMIT)
         .read_to_string(&mut tag)
         .ok()?;
-    is_build(Channel::Nightly, &tag).then_some(tag)
+    parse_build(Channel::Nightly, &tag)
+        .is_some_and(|build| build.game_line() == line.as_str())
+        .then_some(tag)
+}
+
+/// Returns the current rolling Nightly receipt for `line`, using `.nightly-current` on 26.3
+/// (falling back to `.nightly-current-26.3` only when `.nightly-current` is absent).
+pub fn current_receipt_for_line(versions: &Path, line: &GameLine) -> Option<String> {
+    if is_legacy_line(line) {
+        let legacy = versions.join(CURRENT_INSTALL);
+        match fs::symlink_metadata(&legacy) {
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                read_receipt(&versions.join(current_receipt_name(line)), line)
+            }
+            _ => read_receipt(&legacy, line),
+        }
+    } else {
+        read_receipt(&versions.join(current_receipt_name(line)), line)
+    }
+}
+
+/// The record a live retry saw on the legacy 26.3 line.
+pub fn current_receipt(versions: &Path) -> Option<String> {
+    current_receipt_for_line(versions, &GameLine::legacy())
 }
 
 pub(crate) fn failed_install_receipt(versions: &Path, tag: &str) -> bool {
-    receipt_matches(&versions.join(FAILED_INSTALL_RECEIPT), tag)
+    let line = line_of(tag);
+    let name = if is_legacy_line(&line) {
+        FAILED_INSTALL_RECEIPT.to_owned()
+    } else {
+        failed_receipt_name(&line)
+    };
+    receipt_matches(&versions.join(name), tag)
 }
 
 fn receipt_matches(path: &Path, tag: &str) -> bool {
@@ -114,9 +182,13 @@ fn receipt_matches(path: &Path, tag: &str) -> bool {
 }
 
 pub(crate) fn remember_install_receipt_failure(versions: &Path, tag: &str) {
-    // The error may also prevent this independent write (e.g. a full volume). A
-    // missing note never blocks using the image or implies an interrupted install.
-    let _ = write_receipt(versions, FAILED_INSTALL_RECEIPT, tag);
+    let line = line_of(tag);
+    let name = if is_legacy_line(&line) {
+        FAILED_INSTALL_RECEIPT.to_owned()
+    } else {
+        failed_receipt_name(&line)
+    };
+    let _ = write_receipt(versions, &name, tag);
 }
 
 fn write_receipt(versions: &Path, name: &str, tag: &str) -> std::io::Result<()> {
@@ -127,17 +199,67 @@ fn write_receipt(versions: &Path, name: &str, tag: &str) -> std::io::Result<()> 
     Ok(())
 }
 
+/// Newest identifiable installed Nightly on `line` without ordering commit hashes.
+pub fn known_install_for_line<'a>(
+    versions: &Path,
+    line: &GameLine,
+    installed: &'a [String],
+    selected: Option<&'a String>,
+) -> Option<&'a String> {
+    known_install_on_line(versions, line, installed, selected.map(String::as_str))
+}
+
+/// Newest identifiable installed Nightly per game line without ordering commit hashes.
+pub fn known_installs_by_line(
+    versions: &Path,
+    installed: &[String],
+    selected: Option<&str>,
+) -> BTreeMap<GameLine, String> {
+    let mut lines = BTreeSet::new();
+    for tag in installed {
+        if date_of(tag).is_some() {
+            if let Some(line) = GameLine::of_tag(tag) {
+                lines.insert(line);
+            }
+        }
+    }
+    let mut by_line = BTreeMap::new();
+    for line in lines {
+        if let Some(tag) = known_install_on_line(versions, &line, installed, selected) {
+            by_line.insert(line, tag.clone());
+        }
+    }
+    by_line
+}
+
 /// The newest installed Nightly we can identify without assuming that commit hashes are ordered.
-/// The saved rolling install breaks a tie on the newest date. Older installs may instead prove the
-/// order with a full set of publication times and a unique latest time; otherwise keep a saved choice.
 pub(crate) fn known_install<'a>(
     versions: &Path,
     installed: &'a [String],
     selected: Option<&str>,
 ) -> Option<&'a String> {
-    let mut nightlies = installed
-        .iter()
-        .filter_map(|tag| Some((date_of(tag)?, tag)));
+    let line = selected
+        .filter(|tag| date_of(tag).is_some())
+        .and_then(GameLine::of_tag)
+        .or_else(|| {
+            installed
+                .iter()
+                .find(|tag| date_of(tag).is_some())
+                .and_then(|tag| GameLine::of_tag(tag))
+        })?;
+    known_install_on_line(versions, &line, installed, selected)
+}
+
+fn known_install_on_line<'a>(
+    versions: &Path,
+    line: &GameLine,
+    installed: &'a [String],
+    selected: Option<&str>,
+) -> Option<&'a String> {
+    let mut nightlies = installed.iter().filter_map(|tag| {
+        let date = date_of(tag)?;
+        (GameLine::of_tag(tag).as_ref() == Some(line)).then_some((date, tag))
+    });
     let (newest_date, first) = nightlies.next()?;
     let mut same_day = nightlies.take_while(|(date, _)| *date == newest_date);
     let Some((_, second)) = same_day.next() else {
@@ -147,7 +269,7 @@ pub(crate) fn known_install<'a>(
         .into_iter()
         .chain(same_day.map(|(_, tag)| tag))
         .collect();
-    if let Ok(current) = fs::read_to_string(versions.join(CURRENT_INSTALL)) {
+    if let Some(current) = current_receipt_for_line(versions, line) {
         if let Some(tag) = candidates.iter().copied().find(|tag| **tag == current) {
             return Some(tag);
         }
@@ -315,22 +437,34 @@ fn same_day_times(
     releases: &[Release],
     installed: &[(String, String)],
 ) -> Vec<(String, String)> {
-    let mut known: Vec<(&str, &str, &str)> = releases
+    let mut known: Vec<(&str, Option<GameLine>, &str, &str)> = releases
         .iter()
         .filter(|r| r.nightly.as_deref().is_some_and(is_nightly))
-        .map(|r| (r.tag.as_str(), r.date.as_str(), r.time.as_str()))
+        .map(|r| {
+            (
+                r.tag.as_str(),
+                GameLine::of_tag(&r.tag),
+                r.date.as_str(),
+                r.time.as_str(),
+            )
+        })
         .collect();
     for (tag, time) in kept.iter().chain(installed) {
         if let Some(date) = date_of(tag).filter(|_| known.iter().all(|(t, ..)| t != tag)) {
-            known.push((tag, date, time));
+            known.push((tag, GameLine::of_tag(tag), date, time));
         }
     }
     known
         .iter()
-        .filter(|(_, date, time)| {
-            !time.is_empty() && known.iter().filter(|(_, d, _)| d == date).count() > 1
+        .filter(|(_, line, date, time)| {
+            !time.is_empty()
+                && known
+                    .iter()
+                    .filter(|(_, other_line, d, _)| other_line == line && d == date)
+                    .count()
+                    > 1
         })
-        .map(|(tag, _, time)| (tag.to_string(), time.to_string()))
+        .map(|(tag, _, _, time)| (tag.to_string(), time.to_string()))
         .collect()
 }
 
@@ -361,7 +495,7 @@ pub fn update_name(version: &str) -> Option<String> {
 /// A full 40-character commit as a player reads it, `b1ff51d9e…`; anything else as it is.
 pub fn short_commit(version: &str) -> String {
     if version.len() == 40 && version.bytes().all(|b| b.is_ascii_hexdigit()) {
-        format!("{}…", &version[..9])
+        format!("{}…", version.get(..9).unwrap_or(version))
     } else {
         version.to_owned()
     }
@@ -382,6 +516,7 @@ mod tests {
             asset: Some(("https://example/sunrise.zip".into(), 1)),
             prerelease: true,
             nightly: None,
+            target_commitish: None,
         }
     }
 
@@ -600,5 +735,151 @@ mod tests {
             table.get("nightly-2035-08-09-bbbbbbb").as_deref(),
             Some("2035-08-09T12:30:45Z")
         );
+    }
+
+    #[test]
+    fn version_of_handles_versioned_nightlies_and_untitled_fallback() {
+        let mut r264 = release("Nightly 26.4 2026-12-20 · 1a2b3c4", "2026-12-20");
+        r264.tag = "nightly-26.4".into();
+        assert_eq!(version_of(&r264), "nightly-26.4-2026-12-20-1a2b3c4");
+        let mut r2641 = release("Nightly 26.4.1 2026-12-20 · 2b3c4d5", "");
+        r2641.tag = "nightly-26.4.1".into();
+        r2641.published_at = "2026-12-20T05:00:00Z".into();
+        assert_eq!(version_of(&r2641), "nightly-26.4.1-2026-12-20-2b3c4d5");
+        let mut untitled = release("Unrecognized", "2026-12-20");
+        untitled.tag = "nightly-26.4".into();
+        assert_eq!(version_of(&untitled), "nightly-26.4-2026-12-20");
+        let mut legacy_title = release("Nightly 2026-12-20 · 1a2b3c4", "2026-12-20");
+        legacy_title.tag = "nightly-26.4".into();
+        assert_eq!(version_of(&legacy_title), "nightly-2026-12-20-1a2b3c4");
+    }
+
+    #[test]
+    fn per_line_nightly_receipts_stay_isolated_and_migrate_legacy_26_3() {
+        let dir = tempfile::tempdir().unwrap();
+        let versions = dir.path();
+        let l263 = GameLine::parse("26.3").unwrap();
+        let l264 = GameLine::parse("26.4").unwrap();
+        let l2641 = GameLine::parse("26.4.1").unwrap();
+        let b263 = "nightly-2026-12-20-0c02067";
+        let b264 = "nightly-26.4-2026-12-20-1a2b3c4";
+        let b2641_full = format!("nightly-26.4.1-2026-12-20-{}", "2".repeat(40));
+
+        // Legacy `.nightly-current` is read on 26.3 without polluting 26.4 or 26.4.1.
+        fs::write(versions.join(CURRENT_INSTALL), b263).unwrap();
+        assert_eq!(
+            current_receipt_for_line(versions, &l263).as_deref(),
+            Some(b263)
+        );
+        assert_eq!(current_receipt(versions).as_deref(), Some(b263));
+        assert_eq!(current_receipt_for_line(versions, &l264), None);
+        assert_eq!(current_receipt_for_line(versions, &l2641), None);
+
+        // Recording 26.4 and 26.4.1 never touches legacy `.nightly-current` or 26.3.
+        record_current(versions, b264).unwrap();
+        record_current(versions, &b2641_full).unwrap();
+        assert_eq!(
+            fs::read_to_string(versions.join(CURRENT_INSTALL)).unwrap(),
+            b263
+        );
+        assert_eq!(
+            current_receipt_for_line(versions, &l263).as_deref(),
+            Some(b263)
+        );
+        assert_eq!(
+            current_receipt_for_line(versions, &l264).as_deref(),
+            Some(b264)
+        );
+        assert_eq!(
+            current_receipt_for_line(versions, &l2641).as_deref(),
+            Some(b2641_full.as_str())
+        );
+        assert!(has_current_receipt(versions, b264));
+        assert!(has_current_receipt(versions, &b2641_full));
+
+        // Recording 26.3 writes canonical `.nightly-current` and removes stale per-line/failure files.
+        fs::write(versions.join(".nightly-current-26.3"), b263).unwrap();
+        fs::write(versions.join(FAILED_INSTALL_RECEIPT), b263).unwrap();
+        fs::write(versions.join(".nightly-receipt-failed-26.3"), b263).unwrap();
+        let b263_next = "nightly-26.3-2026-12-20-1111111";
+        record_current(versions, b263_next).unwrap();
+        assert_eq!(
+            fs::read_to_string(versions.join(CURRENT_INSTALL)).unwrap(),
+            b263_next
+        );
+        assert!(!versions.join(".nightly-current-26.3").exists());
+        assert!(!versions.join(FAILED_INSTALL_RECEIPT).exists());
+        assert!(!versions.join(".nightly-receipt-failed-26.3").exists());
+        assert_eq!(
+            current_receipt_for_line(versions, &l263).as_deref(),
+            Some(b263_next)
+        );
+        assert_eq!(
+            current_receipt_for_line(versions, &l264).as_deref(),
+            Some(b264)
+        );
+
+        // When `.nightly-current` is absent on 26.3, read falls back to `.nightly-current-26.3`.
+        let fallback_dir = tempfile::tempdir().unwrap();
+        fs::write(fallback_dir.path().join(".nightly-current-26.3"), b263).unwrap();
+        assert_eq!(
+            current_receipt_for_line(fallback_dir.path(), &l263).as_deref(),
+            Some(b263)
+        );
+        // An unreadable `.nightly-current` does not fall back to `.nightly-current-26.3`.
+        fs::create_dir(fallback_dir.path().join(CURRENT_INSTALL)).unwrap();
+        assert_eq!(current_receipt_for_line(fallback_dir.path(), &l263), None);
+
+        // Failure receipts stay isolated to `.nightly-receipt-failed` on 26.3 and per-line otherwise.
+        remember_install_receipt_failure(versions, b263_next);
+        assert!(versions.join(FAILED_INSTALL_RECEIPT).is_file());
+        assert!(!versions.join(".nightly-receipt-failed-26.3").exists());
+        assert!(failed_install_receipt(versions, b263_next));
+        remember_install_receipt_failure(versions, b264);
+        assert!(versions.join(".nightly-receipt-failed-26.4").is_file());
+        assert!(failed_install_receipt(versions, b264));
+
+        // `known_install_for_line` resolves same-day ties per line without cross-talk.
+        let installed = vec![
+            b263.to_owned(),
+            b263_next.to_owned(),
+            "nightly-26.4-2026-12-20-aaaaaaa".to_owned(),
+            b264.to_owned(),
+        ];
+        assert_eq!(
+            known_install_for_line(versions, &l263, &installed, None).map(String::as_str),
+            Some(b263_next)
+        );
+        assert_eq!(
+            known_install_for_line(versions, &l264, &installed, None).map(String::as_str),
+            Some(b264)
+        );
+        assert_eq!(
+            known_install_for_line(versions, &l2641, &installed, None),
+            None
+        );
+    }
+
+    #[test]
+    fn known_installs_by_line_keeps_every_lines_nightly_when_another_line_is_selected() {
+        let dir = tempfile::tempdir().unwrap();
+        let versions = dir.path();
+        let l263 = GameLine::parse("26.3").unwrap();
+        let l264 = GameLine::parse("26.4").unwrap();
+        let b263 = "nightly-2026-12-19-aaaaaaa".to_owned();
+        let b264 = "nightly-26.4-2026-12-20-bbbbbbb".to_owned();
+        let installed = vec![b264.clone(), b263.clone(), "26.4-0.1.0".to_owned()];
+
+        let by_line = known_installs_by_line(versions, &installed, Some(&b264));
+        assert_eq!(by_line.get(&l263), Some(&b263));
+        assert_eq!(by_line.get(&l264), Some(&b264));
+        assert_eq!(by_line.len(), 2);
+
+        let b263_same_day = "nightly-2026-12-19-ccccccc".to_owned();
+        record_current(versions, &b263_same_day).unwrap();
+        let tied = vec![b264.clone(), b263.clone(), b263_same_day.clone()];
+        let resolved = known_installs_by_line(versions, &tied, Some(&b264));
+        assert_eq!(resolved.get(&l263), Some(&b263_same_day));
+        assert_eq!(resolved.get(&l264), Some(&b264));
     }
 }

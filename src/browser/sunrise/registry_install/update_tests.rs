@@ -118,6 +118,7 @@ impl Fixture {
                 builds: vec![index_v2::Build {
                     id: BUILD.into(),
                     commit: "a".repeat(40),
+                    game: None,
                 }],
                 categories: Vec::new(),
                 projects: Vec::new(),
@@ -139,6 +140,7 @@ impl Fixture {
             index.builds.push(index_v2::Build {
                 id: base.into(),
                 commit: "a".repeat(40),
+                game: None,
             });
             for project in &mut index.projects {
                 for release in &mut project.releases {

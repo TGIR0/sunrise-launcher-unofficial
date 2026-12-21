@@ -4,6 +4,7 @@ use super::*;
 pub(super) fn apply_committed_choice(
     meta: &mut Meta,
     choice: &crate::managed_play::CommittedBuildChoice,
+    base_tag: Option<&str>,
 ) -> bool {
     if meta.reflects_build_choice(choice.id) {
         return false;
@@ -12,18 +13,28 @@ pub(super) fn apply_committed_choice(
     if let Some(channel) = choice.channel {
         meta.channel = Some(channel);
     }
+    if let Some(line) = base_tag
+        .and_then(GameLine::of_tag)
+        .or_else(|| choice.version.as_deref().and_then(GameLine::of_tag))
+    {
+        meta.game_line = Some(line);
+    }
     meta.note_build_choice(choice.id);
     true
+}
+
+pub(super) fn active_at(data: &Path, home: &Path) -> Option<crate::managed_play::Active> {
+    crate::managed_play::try_display_active_at(data, home)
+        .ok()
+        .flatten()
 }
 
 pub(super) fn pending_build_choice(
     data: &Path,
     home: &Path,
-) -> Option<crate::managed_play::CommittedBuildChoice> {
-    crate::managed_play::try_display_active_at(data, home)
-        .ok()
-        .flatten()
-        .and_then(|active| active.build_choice().cloned())
+) -> Option<(crate::managed_play::CommittedBuildChoice, String)> {
+    let active = active_at(data, home)?;
+    Some((active.build_choice()?.clone(), active.base().to_owned()))
 }
 
 /// Persists a switch's already-committed channel or pin choice into `instances.json`.
@@ -32,12 +43,16 @@ pub(crate) fn sync_build_choice(
     home: &Path,
     choice: &crate::managed_play::CommittedBuildChoice,
 ) -> Result<(), String> {
-    Store::mutate(&backend::data_dir(), |store| {
+    let data = backend::data_dir();
+    let base_tag = active_at(&data, home)
+        .filter(|active| active.build_choice().is_some_and(|c| c.id == choice.id))
+        .map(|active| active.base().to_owned());
+    Store::mutate(&data, |store| {
         let meta = store
             .instances
             .entry(id.to_owned())
             .or_insert_with(|| initial_choices(home).unwrap_or_default());
-        apply_committed_choice(meta, choice);
+        apply_committed_choice(meta, choice, base_tag.as_deref());
         Ok(())
     })
 }
@@ -75,8 +90,8 @@ pub(super) fn edit_in(
             .entry(instance.id.clone())
             .or_insert_with(|| initial_choices(&instance.home).unwrap_or_default());
         if instance.kind != Kind::Pack {
-            if let Some(choice) = pending_build_choice(data, &instance.home) {
-                apply_committed_choice(meta, &choice);
+            if let Some((choice, base_tag)) = pending_build_choice(data, &instance.home) {
+                apply_committed_choice(meta, &choice, Some(&base_tag));
             }
         }
         change(meta);

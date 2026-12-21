@@ -216,9 +216,13 @@ pub(super) fn nightly_of(commit: &str) -> Option<String> {
         .and_then(|bytes| Index::build_of(&bytes).ok())
         .and_then(|build| build.nightly)
         .or_else(|| {
-            crate::backend::installed()
-                .into_iter()
-                .find(|tag| tag.starts_with("nightly-") && tag.ends_with(&commit[..7]))
+            crate::backend::installed().into_iter().find(|tag| {
+                sunrise_launcher_release_verify::parse_build(
+                    sunrise_launcher_release_verify::Channel::Nightly,
+                    tag,
+                )
+                .is_some_and(|build| commit.starts_with(build.commit))
+            })
         })
 }
 
@@ -369,6 +373,20 @@ impl Base {
             Self::Url(_) => None,
         }
     }
+
+    fn is_live_github(&self) -> bool {
+        matches!(self, Self::Url(url) if url == DEFAULT_BASE.trim_end_matches('/'))
+    }
+
+    fn cache_key(&self) -> String {
+        if self.is_live_github() {
+            return "github".to_owned();
+        }
+        match self {
+            Self::Url(url) => format!("url:{url}"),
+            Self::Folder(folder) => format!("folder:{}", folder.display()),
+        }
+    }
 }
 
 /// The SDK release's tag for `commit`: what its checksums are signed for.
@@ -398,6 +416,11 @@ pub(super) fn kept(commit: &str) -> Option<Sdk> {
     checked(&bytes, commit, dir).ok()
 }
 
+pub(super) fn kept_for_line(commit: &str, expected_line: Option<&str>) -> Option<Sdk> {
+    let sdk = kept(commit)?;
+    check_sdk_line(sdk, commit, expected_line).ok()
+}
+
 /// Write `bytes` to `path` whole or not at all: beside it first, then renamed into place.
 pub(super) fn write_whole(path: &Path, bytes: &[u8]) -> Result<(), Refusal> {
     let cache = |error: std::io::Error| Refusal::Cache(format!("{}: {error}", path.display()));
@@ -420,7 +443,7 @@ fn sha256(bytes: &[u8]) -> String {
 
 /// One build's verified index.
 #[derive(Clone, Debug)]
-pub(super) struct Sdk {
+pub(crate) struct Sdk {
     pub(super) index: Index,
     /// The SHA-256 of `sdk.json` as signed: what a stamp names.
     sha256: String,
@@ -446,11 +469,57 @@ impl Sdk {
 
 /// The verified index of build `commit`: the one kept when there is one, else fetched from
 /// `base` and checked against the release's signed checksums with `keys`, then kept.
-pub(super) fn index(base: &Base, commit: &str, keys: &[PublicKey]) -> Result<Sdk, Refusal> {
-    index_in(&root(), base, commit, keys)
+pub(crate) fn index(base: &Base, commit: &str, keys: &[PublicKey]) -> Result<Sdk, Refusal> {
+    index_for_line(base, commit, None, keys)
 }
 
+/// Like [`index`], enforcing that the SDK's `build.game` matches `expected_line` when given.
+pub(crate) fn index_for_line(
+    base: &Base,
+    commit: &str,
+    expected_line: Option<&str>,
+    keys: &[PublicKey],
+) -> Result<Sdk, Refusal> {
+    index_in_for_line(&root(), base, commit, expected_line, keys)
+}
+
+#[cfg(test)]
 fn index_in(root: &Path, base: &Base, commit: &str, keys: &[PublicKey]) -> Result<Sdk, Refusal> {
+    index_in_for_line(root, base, commit, None, keys)
+}
+
+fn check_sdk_line(sdk: Sdk, commit: &str, expected_line: Option<&str>) -> Result<Sdk, Refusal> {
+    if let Some(expected) = expected_line {
+        sunrise_launcher_release_verify::check_game_version(
+            commit,
+            expected,
+            &sdk.index.build.game,
+        )
+        .map_err(|why| Refusal::Refused {
+            build: sdk.shown(),
+            why,
+        })?;
+    }
+    Ok(sdk)
+}
+
+fn index_in_for_line(
+    root: &Path,
+    base: &Base,
+    commit: &str,
+    expected_line: Option<&str>,
+    keys: &[PublicKey],
+) -> Result<Sdk, Refusal> {
+    let sdk = index_in_unchecked_line(root, base, commit, keys)?;
+    check_sdk_line(sdk, commit, expected_line)
+}
+
+fn index_in_unchecked_line(
+    root: &Path,
+    base: &Base,
+    commit: &str,
+    keys: &[PublicKey],
+) -> Result<Sdk, Refusal> {
     let build = shown(commit, None);
     if !super::is_revision(commit) {
         return Err(Refusal::Refused {
@@ -525,6 +594,15 @@ fn checked(bytes: &[u8], commit: &str, dir: PathBuf) -> Result<Sdk, Refusal> {
         },
     })?;
     let build = shown(commit, index.build.nightly.as_deref());
+    if !sunrise_launcher_release_verify::is_game_version(&index.build.game) {
+        return Err(Refusal::Refused {
+            build,
+            why: format!(
+                "its index names invalid Minecraft version {:?}",
+                index.build.game
+            ),
+        });
+    }
     let rust = &index.toolchain.rust;
     match compare_versions(rust, rust_toolchain::VERSION) {
         Some(std::cmp::Ordering::Equal) => {}
@@ -1066,11 +1144,100 @@ pub(super) fn build_of(version: &str, base: &Base, keys: &[PublicKey]) -> Result
     build_of_in(&root().join("versions"), version, base, keys)
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CachedVersion {
+    commit: String,
+    version_id: String,
+    source: String,
+    base: String,
+    commit_verified: bool,
+}
+
+fn version_tags(
+    version: &str,
+) -> (
+    Option<sunrise_launcher_release_verify::Channel>,
+    Vec<String>,
+    bool,
+) {
+    use sunrise_launcher_release_verify::{
+        channel_tag_for, is_build, parse_build, requires_release_file, Channel,
+    };
+    let channel = Channel::of(version).filter(|channel| is_build(*channel, version));
+    let tags = match channel.and_then(|c| {
+        (c == Channel::Nightly)
+            .then(|| parse_build(c, version))
+            .flatten()
+    }) {
+        Some(build) => {
+            let rolling = channel_tag_for(Channel::Nightly, build.game);
+            let dated = format!("{rolling}-{}", build.date);
+            vec![rolling, dated]
+        }
+        None => vec![version.to_owned()],
+    };
+    let required = tags.iter().any(|tag| requires_release_file(tag, version));
+    (channel, tags, required)
+}
+
+fn commit_matches_version(version: &str, commit: &str) -> bool {
+    use sunrise_launcher_release_verify::{is_build, parse_build, Channel};
+    if !super::is_revision(commit) {
+        return false;
+    }
+    let channel = Channel::of(version).filter(|ch| is_build(*ch, version));
+    channel.is_none_or(|ch| {
+        parse_build(ch, version).is_some_and(|parsed| commit.starts_with(parsed.commit))
+    })
+}
+
+fn parse_cached_version(
+    version: &str,
+    tags: &[String],
+    text: &str,
+    required: bool,
+    base: &Base,
+) -> Option<(String, Option<String>)> {
+    use sunrise_launcher_release_verify::{check_game_version, is_game_version, tag_game_line};
+    if let Ok(entry) = serde_json::from_str::<CachedVersion>(text) {
+        if !entry.commit_verified
+            || entry.base != base.cache_key()
+            || !tags.iter().any(|tag| tag == &entry.source)
+            || !commit_matches_version(version, &entry.commit)
+            || !is_game_version(&entry.version_id)
+        {
+            return None;
+        }
+        if let Some(expected_line) = tag_game_line(version) {
+            check_game_version(version, expected_line, &entry.version_id).ok()?;
+        }
+        return Some((entry.commit, Some(entry.version_id)));
+    }
+    if required {
+        return None;
+    }
+    let commit = text.trim();
+    commit_matches_version(version, commit).then(|| (commit.to_owned(), None))
+}
+
 /// The build id [`build_of`] kept for game version `version`, without reaching the network.
 pub(super) fn kept_build_of(version: &str) -> Option<String> {
-    let text = plain_version(version)
-        .then(|| fs::read_to_string(root().join("versions").join(version)).ok())??;
-    super::is_revision(text.trim()).then(|| text.trim().to_owned())
+    kept_build_of_in(&root().join("versions"), version, &Base::from_env())
+}
+
+fn kept_build_of_in(kept_dir: &Path, version: &str, base: &Base) -> Option<String> {
+    let text =
+        plain_version(version).then(|| fs::read_to_string(kept_dir.join(version)).ok())??;
+    let (_, tags, required) = version_tags(version);
+    let (commit, version_id) = parse_cached_version(version, &tags, &text, required, base)?;
+    let expected = version_id
+        .as_deref()
+        .or_else(|| sunrise_launcher_release_verify::tag_game_line(version));
+    if let Some(sdk) = kept(&commit) {
+        check_sdk_line(sdk, &commit, expected).ok()?;
+    }
+    Some(commit)
 }
 
 /// Every game version [`build_of`] kept a build id for, with that id.
@@ -1102,6 +1269,78 @@ fn build_of_in(
     base: &Base,
     keys: &[PublicKey],
 ) -> Result<String, Refusal> {
+    build_of_in_with_commit(kept, version, None, base, keys)
+}
+
+fn cached_build_of(
+    kept: &Path,
+    version: &str,
+    expected_commit: Option<&str>,
+    base: &Base,
+    keys: &[PublicKey],
+) -> Result<Option<String>, Refusal> {
+    let (_, tags, required) = version_tags(version);
+    if required && expected_commit.is_some_and(|commit| !super::is_revision(commit)) {
+        return Err(Refusal::Refused {
+            build: version.to_owned(),
+            why: format!("{version} is missing its full release commit, so it can't be verified."),
+        });
+    }
+    let file = kept.join(version);
+    let text = match fs::read_to_string(&file) {
+        Ok(text) => text,
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::InvalidData
+            ) =>
+        {
+            return Ok(None);
+        }
+        Err(error) => return Err(Refusal::Cache(format!("{}: {error}", file.display()))),
+    };
+    let Some((commit, version_id)) = parse_cached_version(version, &tags, &text, required, base)
+    else {
+        return Ok(None);
+    };
+    let expected = expected_commit.map(str::to_owned).or_else(|| {
+        (required && base.is_live_github())
+            .then(|| {
+                tags.iter()
+                    .find_map(|tag| crate::backend::exact_commit_for(tag, version))
+                    .filter(|commit| super::is_revision(commit))
+            })
+            .flatten()
+    });
+    if let Some(expected) = expected {
+        if commit != expected {
+            return Err(Refusal::Refused {
+                build: version.to_owned(),
+                why: format!("cached commit {commit} does not match expected commit {expected}"),
+            });
+        }
+    }
+    let expected_line = version_id
+        .as_deref()
+        .or_else(|| sunrise_launcher_release_verify::tag_game_line(version));
+    if let (Some(expected_line), Some(sdk_root)) = (expected_line, kept.parent()) {
+        match index_in_for_line(sdk_root, base, &commit, Some(expected_line), keys) {
+            Ok(_) => {}
+            Err(Refusal::NoSdk { .. } | Refusal::Offline { .. })
+                if !sdk_root.join(&commit).join(INDEX).exists() => {}
+            Err(refusal) => return Err(refusal),
+        }
+    }
+    Ok(Some(commit))
+}
+
+fn build_of_in_with_commit(
+    kept: &Path,
+    version: &str,
+    expected_commit: Option<&str>,
+    base: &Base,
+    keys: &[PublicKey],
+) -> Result<String, Refusal> {
     let refused = |why: String| Refusal::Refused {
         build: version.to_owned(),
         why,
@@ -1112,56 +1351,80 @@ fn build_of_in(
             &[("version", version)],
         )));
     }
-    let file = kept.join(version);
-    match fs::read_to_string(&file) {
-        Ok(text) if super::is_revision(text.trim()) => return Ok(text.trim().to_owned()),
-        Err(error)
-            if !matches!(
-                error.kind(),
-                std::io::ErrorKind::NotFound | std::io::ErrorKind::InvalidData
-            ) =>
-        {
-            return Err(Refusal::Cache(format!("{}: {error}", file.display())));
-        }
-        _ => {}
+    if let Some(commit) = cached_build_of(kept, version, expected_commit, base, keys)? {
+        return Ok(commit);
     }
-    // Only the full build version, never the release title, identifies a Nightly or Dev index.
-    let channel = sunrise_launcher_release_verify::Channel::of(version)
-        .filter(|channel| sunrise_launcher_release_verify::is_build(*channel, version));
-    // The Nightly being served is published as `nightly` and renamed `nightly-<date>` when the
-    // next one goes out: the current tag is tried first. Its v2 signature binds the exact
-    // version, so whichever tag serves it, only that version's index is accepted. A Dev build is
-    // served under its version alone.
-    let tags: Vec<String> = match (
-        channel,
-        sunrise_launcher_release_verify::nightly_date(version),
-    ) {
-        (Some(sunrise_launcher_release_verify::Channel::Nightly), Some(date)) => vec![
-            sunrise_launcher_release_verify::NIGHTLY.to_owned(),
-            format!("nightly-{date}"),
-        ],
-        _ => vec![version.to_owned()],
-    };
-    let mut bytes = None;
+    let (channel, tags, required) = version_tags(version);
+    let mut found = None;
     let mut last = Refusal::NoSdk {
         build: version.to_owned(),
     };
     for tag in &tags {
-        match signed_game_index(base, tag, version, channel, keys) {
-            Ok(found) => {
-                bytes = Some(found);
+        match signed_game_index_with_commit(base, tag, version, channel, expected_commit, keys) {
+            Ok((bytes, facts, commit_verified)) => {
+                found = Some((tag.clone(), bytes, facts, commit_verified));
                 break;
             }
-            // Neither being offline nor local I/O failure can be resolved by another tag.
             Err(refusal @ (Refusal::Offline { .. } | Refusal::Cache(_))) => return Err(refusal),
             Err(refusal) => last = refusal,
         }
     }
-    let Some(bytes) = bytes else {
+    let Some((matched_tag, bytes, facts, commit_verified)) = found else {
         return Err(last);
     };
-    let commit = game_commit(version, channel, &bytes)?;
-    write_whole(&file, commit.as_bytes())?;
+    let commit = game_commit_verified(version, channel, &bytes, facts.as_ref(), expected_commit)?;
+    if !required {
+        write_whole(&kept.join(version), commit.as_bytes())?;
+    } else if commit_verified {
+        if let Some(facts) = facts.as_ref() {
+            let entry = CachedVersion {
+                commit: commit.clone(),
+                version_id: facts.version_id.clone(),
+                source: matched_tag,
+                base: base.cache_key(),
+                commit_verified: true,
+            };
+            let encoded = serde_json::to_vec(&entry).expect("cached version serializes");
+            write_whole(&kept.join(version), &encoded)?;
+        }
+    }
+    Ok(commit)
+}
+
+fn game_commit_verified(
+    version: &str,
+    channel: Option<sunrise_launcher_release_verify::Channel>,
+    bytes: &[u8],
+    facts: Option<&crate::backend::VerifiedReleaseFacts>,
+    expected_commit: Option<&str>,
+) -> Result<String, Refusal> {
+    let commit = game_commit(version, channel, bytes)?;
+    let refused = |why| Refusal::Refused {
+        build: version.to_owned(),
+        why,
+    };
+    if let Some(expected) = expected_commit {
+        if commit != expected {
+            return Err(refused(format!(
+                "{INDEX} commit {commit} does not match expected commit {expected}"
+            )));
+        }
+    }
+    if let Some(facts) = facts {
+        let build = Index::build_of(bytes).map_err(|e| refused(e.to_string()))?;
+        sunrise_launcher_release_verify::check_game_version(
+            version,
+            &facts.version_id,
+            &build.game,
+        )
+        .map_err(refused)?;
+        if commit != facts.commit {
+            return Err(refused(format!(
+                "{INDEX} commit {commit} does not match release commit {}",
+                facts.commit
+            )));
+        }
+    }
     Ok(commit)
 }
 
@@ -1181,9 +1444,23 @@ fn game_commit(
         },
         other => refused(other.to_string()),
     })?;
+    if !sunrise_launcher_release_verify::is_game_version(&build.game) {
+        return Err(refused(format!(
+            "its index names invalid Minecraft version {:?}",
+            build.game
+        )));
+    }
+    if let Some(expected_mc) = sunrise_launcher_release_verify::tag_game_line(version) {
+        sunrise_launcher_release_verify::check_game_version(version, expected_mc, &build.game)
+            .map_err(refused)?;
+    }
     let commit = build.commit;
-    let named = version.rsplit('-').next().unwrap_or_default();
-    if !super::is_revision(&commit) || (channel.is_some() && !commit.starts_with(named)) {
+    let commit_ok = match channel {
+        Some(ch) => sunrise_launcher_release_verify::parse_build(ch, version)
+            .is_some_and(|parsed| commit.starts_with(parsed.commit)),
+        None => true,
+    };
+    if !super::is_revision(&commit) || !commit_ok {
         return Err(refused(trf(
             "its index names build {commit}, not {version}'s",
             &[("commit", &commit), ("version", version)],
@@ -1192,16 +1469,16 @@ fn game_commit(
     Ok(commit)
 }
 
-/// The game release `tag`'s copy of its SDK index, checked against the release's signed sums:
-/// for a build of `channel` (a Nightly or a Dev build), signed for exactly `version` on that
-/// channel (`SHA256SUMS.v2.sig`); for a release, for `tag`.
-fn signed_game_index(
+/// The game release `tag`'s copy of its SDK index, checked against the release's signed sums
+/// and authenticated `sunrise-release.json` when required by S3 or listed in `SHA256SUMS`.
+fn signed_game_index_with_commit(
     base: &Base,
     tag: &str,
     version: &str,
     channel: Option<sunrise_launcher_release_verify::Channel>,
+    expected_commit: Option<&str>,
     keys: &[PublicKey],
-) -> Result<Vec<u8>, Refusal> {
+) -> Result<(Vec<u8>, Option<crate::backend::VerifiedReleaseFacts>, bool), Refusal> {
     let read = |name: &str| base.release_file(tag, version, name);
     let bytes = read(INDEX)?.ok_or_else(|| Refusal::NoSdk {
         build: version.to_owned(),
@@ -1211,8 +1488,9 @@ fn signed_game_index(
         build: version.to_owned(),
         why,
     };
+    let signature;
     let signed = if let Some(channel) = channel {
-        let signature = read(SIGNATURE_V2)?.map(|b| String::from_utf8_lossy(&b).into_owned());
+        signature = read(SIGNATURE_V2)?.map(|b| String::from_utf8_lossy(&b).into_owned());
         let digest = |version: &str| {
             sunrise_launcher_release_verify::build_digest(
                 channel,
@@ -1223,35 +1501,17 @@ fn signed_game_index(
                 keys,
             )
         };
-        // A dated tag republished with another build of the same day holds that build's index,
-        // validly signed for it: the build asked for is gone, which is no safety failure. The
-        // index names that build only as a guess to check; the signature decides.
         digest(version).map_err(|why| {
-            let named = version.rsplit('-').next().unwrap_or_default();
-            let same_day = Index::build_of(&bytes)
-                .ok()
-                .map(|build| build.commit)
-                .filter(|commit| super::is_revision(commit) && !commit.starts_with(named))
-                .map(|commit| {
-                    let day = &version[..version.len() - named.len()];
-                    format!("{day}{}", &commit[..named.len()])
-                });
-            match same_day {
-                Some(same_day)
-                    if digest(&same_day).is_ok_and(|signed| {
-                        sunrise_launcher_release_verify::check(INDEX, &signed, &sha256(&bytes))
-                            .is_ok()
-                    }) =>
-                {
-                    Refusal::Superseded {
-                        build: version.to_owned(),
-                    }
+            if superseded_same_day(channel, version, &bytes, |v| digest(v).ok()) {
+                Refusal::Superseded {
+                    build: version.to_owned(),
                 }
-                _ => unsigned(why),
+            } else {
+                unsigned(why)
             }
         })
     } else {
-        let signature = read(SIGNATURE)?.map(|b| String::from_utf8_lossy(&b).into_owned());
+        signature = read(SIGNATURE)?.map(|b| String::from_utf8_lossy(&b).into_owned());
         sunrise_launcher_release_verify::signed_digest(
             tag,
             INDEX,
@@ -1262,7 +1522,120 @@ fn signed_game_index(
         .map_err(unsigned)
     }?;
     sunrise_launcher_release_verify::check(INDEX, &signed, &sha256(&bytes)).map_err(unsigned)?;
-    Ok(bytes)
+    let (facts, commit_verified) = verify_game_release_facts(
+        base,
+        (tag, version, channel),
+        (sums.as_deref(), signature.as_deref()),
+        expected_commit,
+        keys,
+    )?;
+    Ok((bytes, facts, commit_verified))
+}
+
+fn superseded_same_day(
+    channel: sunrise_launcher_release_verify::Channel,
+    version: &str,
+    bytes: &[u8],
+    digest: impl Fn(&str) -> Option<String>,
+) -> bool {
+    let Some(same_day) =
+        sunrise_launcher_release_verify::parse_build(channel, version).and_then(|parsed| {
+            let prefix = version.strip_suffix(parsed.commit)?;
+            let build = Index::build_of(bytes).ok()?;
+            let valid = super::is_revision(&build.commit)
+                && !build.commit.starts_with(parsed.commit)
+                && sunrise_launcher_release_verify::is_game_version(&build.game)
+                && build.game == parsed.game_line();
+            valid
+                .then(|| build.commit.get(..parsed.commit.len()))
+                .flatten()
+                .map(|short| format!("{prefix}{short}"))
+        })
+    else {
+        return false;
+    };
+    digest(&same_day).is_some_and(|signed| {
+        sunrise_launcher_release_verify::check(INDEX, &signed, &sha256(bytes)).is_ok()
+    })
+}
+
+fn resolve_expected_commit(
+    base: &Base,
+    tag: &str,
+    version: &str,
+    required: bool,
+    expected_commit: Option<&str>,
+) -> Result<Option<String>, Refusal> {
+    let missing = || Refusal::Refused {
+        build: version.to_owned(),
+        why: format!("{version} is missing its full release commit, so it can't be verified."),
+    };
+    match expected_commit {
+        Some(commit) if required && !super::is_revision(commit) => Err(missing()),
+        Some(commit) => Ok(Some(commit.to_owned())),
+        None if required && base.is_live_github() => crate::backend::exact_commit_for(tag, version)
+            .filter(|commit| super::is_revision(commit))
+            .map(Some)
+            .ok_or_else(missing),
+        None => Ok(None),
+    }
+}
+
+fn verify_game_release_facts(
+    base: &Base,
+    (tag, version, channel): (&str, &str, Option<sunrise_launcher_release_verify::Channel>),
+    (sums, signature): (Option<&[u8]>, Option<&str>),
+    expected_commit: Option<&str>,
+    keys: &[PublicKey],
+) -> Result<(Option<crate::backend::VerifiedReleaseFacts>, bool), Refusal> {
+    use sunrise_launcher_release_verify as verify;
+    let unsigned = |why: String| Refusal::Unsigned {
+        build: version.to_owned(),
+        why,
+    };
+    let refused = |why: String| Refusal::Refused {
+        build: version.to_owned(),
+        why,
+    };
+    let required = verify::requires_release_file(tag, version);
+    let resolved_commit = resolve_expected_commit(base, tag, version, required, expected_commit)?;
+    let commit_verified = resolved_commit.is_some();
+    let facts_digest = match channel {
+        Some(channel) => verify::build_digest(
+            channel,
+            version,
+            verify::RELEASE_FILE,
+            sums,
+            signature,
+            keys,
+        ),
+        None => verify::signed_digest(tag, verify::RELEASE_FILE, sums, signature, keys),
+    };
+    let expected_sha = if required {
+        Some(facts_digest.map_err(unsigned)?)
+    } else {
+        facts_digest.ok()
+    };
+    let Some(expected_sha) = expected_sha else {
+        return Ok((None, commit_verified));
+    };
+    let facts_bytes = base
+        .release_file(tag, version, verify::RELEASE_FILE)?
+        .ok_or_else(|| {
+            refused(format!(
+                "{}: signed build facts are missing",
+                verify::RELEASE_FILE
+            ))
+        })?;
+    verify::check(verify::RELEASE_FILE, &expected_sha, &sha256(&facts_bytes)).map_err(unsigned)?;
+    let verified = crate::backend::verify_release_facts(
+        tag,
+        version,
+        &facts_bytes,
+        resolved_commit.as_deref(),
+    )
+    .map_err(|e| refused(e.to_string()))?;
+    Ok((Some(verified), commit_verified))
 }
 
 #[cfg(test)]

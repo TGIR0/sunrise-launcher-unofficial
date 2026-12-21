@@ -1454,6 +1454,7 @@ fn architecture_reinstall_repairs_only_a_still_offered_exact_game() {
         asset: Some((format!("https://example.invalid/{file}"), 1)),
         prerelease: false,
         nightly: None,
+        target_commitish: None,
     };
     let have = |requested, binary| Some(InstalledGameArchitecture { requested, binary });
     let exact = [
@@ -1509,6 +1510,7 @@ fn architecture_launch_guidance_never_offers_an_unavailable_repair() {
         )),
         prerelease: false,
         nightly,
+        target_commitish: None,
     };
     let catalogue = [
         release(stable, None),
@@ -2011,6 +2013,7 @@ fn the_version_is_the_one_the_release_workflow_injects() {
         asset: Some(("u".into(), 1)),
         prerelease: false,
         nightly: None,
+        target_commitish: None,
     };
     assert!(launcher_update(&[r(own_tag())]).is_none());
     assert_eq!(launcher_version(&own_tag()), Some(VERSION));
@@ -2044,6 +2047,7 @@ fn a_launcher_from_the_game_repository_updates_to_this_repositorys_releases() {
         asset: Some(("u".into(), 1)),
         prerelease: false,
         nightly: None,
+        target_commitish: None,
     };
     let mut list = vec![r("v1.1.0"), r("v1.0.1"), r("v1.2.0")];
     list.sort_by(|a, b| compare_versions(&b.tag, &a.tag));
@@ -2365,6 +2369,7 @@ fn launcher_updates_from_earlier_launcher_tags() {
         asset: Some(("u".into(), 1)),
         prerelease: false,
         nightly: None,
+        target_commitish: None,
     };
     assert!(launcher_update(&[r("launcher-v0.0.1")]).is_none());
     assert!(launcher_update(&[r("launcher@99.0.0")]).is_some());

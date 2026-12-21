@@ -188,6 +188,7 @@ fn release(tag: &str, date: &str, nightly: bool) -> Release {
         asset: Some((String::new(), 1)),
         prerelease: false,
         nightly: nightly.then(|| "nightly".to_owned()),
+        target_commitish: None,
     }
 }
 

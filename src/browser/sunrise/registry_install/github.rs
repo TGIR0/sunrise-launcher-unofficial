@@ -198,7 +198,7 @@ pub(super) fn edit_github(
         }
         predecessors(target.home(), packages)?
     };
-    let edit = profile.begin_edit(choose, |f| {
+    let mut edit = profile.begin_edit(choose, |f| {
         (hooks.progress)(InstallProgress::Downloading(f))
     })?;
     // The game build is in: say the checks that follow, not its last percentage.
@@ -381,6 +381,9 @@ pub(super) fn edit_github(
     unchanged_candidate()?;
     let proof = prove()?;
     cancellation.check()?;
+    edit.authorize_initial_worlds(target.game_line())
+        .map_err(|error| InstallError::Refused(error.into()))?;
+    let initial_fence_held = edit.holds_world_locks_on_publish();
     edit.publish_install_at(
         proof,
         cancellation,
@@ -394,7 +397,8 @@ pub(super) fn edit_github(
                 .into());
             }
             if let Some((suspect, evidence)) = &review {
-                mutations::bind_worlds(target.home(), suspect, evidence).map(Some)
+                mutations::authorize_worlds(target.home(), initial_fence_held, suspect, evidence)
+                    .map_err(String::from)
             } else {
                 Ok(None)
             }

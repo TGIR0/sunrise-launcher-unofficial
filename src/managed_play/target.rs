@@ -9,7 +9,7 @@
 use super::CommittedBuildChoice;
 use crate::{
     i18n::trf,
-    instances::{self, Channel, Instance},
+    instances::{self, Channel, GameLine, Instance},
     native_mods,
     profile_txn::Identity,
 };
@@ -48,6 +48,8 @@ pub struct Target {
     native_profile: native_mods::Profile,
     is_pack: bool,
     channel: Channel,
+    version: Option<String>,
+    game_line: GameLine,
 }
 
 impl Target {
@@ -65,6 +67,8 @@ impl Target {
             native_profile: instance.native_profile,
             is_pack: instance.kind == instances::Kind::Pack,
             channel: instance.channel,
+            version: instance.version.clone(),
+            game_line: instance.game_line.clone(),
         }
     }
 
@@ -104,26 +108,55 @@ impl Target {
         self.channel == Channel::Stable
     }
 
-    /// Persist the picker's channel/pin choice to `instances.json` when the active build itself
-    /// does not need to change.
-    pub fn save_build_choice(&self, tag: &str, choice: BuildChoice) -> Result<(), TargetError> {
-        instances::edit(&self.id, |meta| match choice {
-            BuildChoice::Follow(channel) => {
-                meta.version = None;
-                meta.channel = Some(channel);
-            }
-            BuildChoice::Keep => {
-                meta.version = Some(tag.into());
-                if let Some(channel) = Channel::of_build(tag) {
+    /// The channel this profile follows when not pinned to an exact build.
+    pub fn channel(&self) -> Channel {
+        self.channel
+    }
+
+    /// The exact build pin saved for this profile, if any.
+    pub fn version(&self) -> Option<&str> {
+        self.version.as_deref()
+    }
+
+    /// The admitted Minecraft game line for this profile.
+    pub fn game_line(&self) -> &GameLine {
+        &self.game_line
+    }
+
+    /// Shared choice writer for `instances.json`: saves channel/pin and refreshes `game_line`.
+    pub(crate) fn save_build_choice_for(
+        instance_id: &str,
+        tag: &str,
+        choice: BuildChoice,
+    ) -> Result<(), TargetError> {
+        instances::edit(instance_id, |meta| {
+            match choice {
+                BuildChoice::Follow(channel) => {
+                    meta.version = None;
                     meta.channel = Some(channel);
                 }
+                BuildChoice::Keep => {
+                    meta.version = Some(tag.into());
+                    if let Some(channel) = Channel::of_build(tag) {
+                        meta.channel = Some(channel);
+                    }
+                }
+            }
+            if let Some(line) = GameLine::of_tag(tag) {
+                meta.game_line = Some(line);
             }
         })
         .map(|_| ())
-        .map_err(|error| {
+        .map_err(TargetError::from)
+    }
+
+    /// Persist the picker's channel/pin choice to `instances.json` when the active build itself
+    /// does not need to change.
+    pub fn save_build_choice(&self, tag: &str, choice: BuildChoice) -> Result<(), TargetError> {
+        Self::save_build_choice_for(&self.id, tag, choice).map_err(|error| {
             TargetError(trf(
                 "The build is ready, but the profile choice could not be saved: {error}",
-                &[("error", &error)],
+                &[("error", &error.0)],
             ))
         })
     }

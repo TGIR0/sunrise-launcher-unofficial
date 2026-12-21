@@ -98,8 +98,12 @@ impl Launcher {
                 Ok(None) => (),
             }
         }
-        self.target_version(instance.version.as_ref(), instance.channel)
-            .cloned()
+        self.target_version_for_line(
+            &instance.game_line,
+            instance.version.as_ref(),
+            instance.channel,
+        )
+        .cloned()
     }
 
     /// The installed executable Play starts; Home's picker separately shows its base.
@@ -112,10 +116,18 @@ impl Launcher {
                         .iter()
                         .find(|tag| tag.as_str() == active.executable())
                 }
-                None => self.target_version(instance.version.as_ref(), instance.channel)?,
+                None => self.target_version_for_line(
+                    &instance.game_line,
+                    instance.version.as_ref(),
+                    instance.channel,
+                )?,
             }
         } else {
-            self.target_version(instance.version.as_ref(), instance.channel)?
+            self.target_version_for_line(
+                &instance.game_line,
+                instance.version.as_ref(),
+                instance.channel,
+            )?
         };
         self.installed.iter().find(|tag| *tag == target)
     }

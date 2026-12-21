@@ -719,6 +719,7 @@ mod tests {
                 asset: None,
                 prerelease: false,
                 nightly: None,
+                target_commitish: None,
             });
             launcher.restart_for_launcher_update = true;
             launcher.ui.sheets.profile_action = Some(Action::Deleting(profile.name.clone()));

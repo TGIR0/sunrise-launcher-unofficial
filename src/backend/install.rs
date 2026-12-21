@@ -50,28 +50,40 @@ pub(crate) fn play_installations_until(
     Some((installed, nightly))
 }
 
-/// Accept the current rolling Nightly as offline evidence when it is already installed on
-/// the newest date. Do this on the release worker before the window can use that catalogue.
+/// Accept each line's current rolling Nightly as offline evidence when installed on its newest date.
 pub fn note_play_catalogue(releases: &[Release]) -> Result<(), String> {
     crate::nightly::note_published(releases);
-    let Some(current) = crate::instances::Channel::Nightly.builds(releases).next() else {
-        return Ok(());
-    };
     let versions = versions_dir();
-    if !versions.join(&current.tag).join(COMPLETE).is_file() {
+    let mut current_by_line: Vec<(sunrise_launcher_domain::GameLine, &Release)> = Vec::new();
+    for release in crate::instances::Channel::Nightly.builds(releases) {
+        let Some(line) = release.game_line() else {
+            continue;
+        };
+        if !current_by_line.iter().any(|(seen, _)| seen == &line) {
+            current_by_line.push((line, release));
+        }
+    }
+    let candidates: Vec<_> = current_by_line
+        .into_iter()
+        .filter(|(_, current)| versions.join(&current.tag).join(COMPLETE).is_file())
+        .collect();
+    if candidates.is_empty() {
         return Ok(());
     }
     let _publication =
         crate::run_leases::installation().map_err(crate::native_mods::cache_error)?;
     let installed = installed_in(&versions);
-    let newest_date = installed
-        .iter()
-        .find_map(|tag| crate::nightly::date_of(tag));
-    if newest_date.is_some()
-        && newest_date == crate::nightly::date_of(&current.tag)
-        && installed.contains(&current.tag)
-    {
-        crate::nightly::record_current(&versions, &current.tag).map_err(|e| e.to_string())?;
+    for (line, current) in candidates {
+        let newest_date = installed
+            .iter()
+            .filter(|tag| sunrise_launcher_domain::GameLine::of_tag(tag).as_ref() == Some(&line))
+            .find_map(|tag| crate::nightly::date_of(tag));
+        if newest_date.is_some()
+            && newest_date == crate::nightly::date_of(&current.tag)
+            && installed.contains(&current.tag)
+        {
+            crate::nightly::record_current(&versions, &current.tag).map_err(|e| e.to_string())?;
+        }
     }
     Ok(())
 }
@@ -429,7 +441,7 @@ pub fn install_cancellable(
     let tag = &release.tag;
     installation::recover_replacement(tag)?;
     let download = installation::GameDownload::select(release)?;
-    let proof = download.prove_cancellable(tag, stop)?;
+    let proof = download.prove_cancellable(tag, release.target_commitish.as_deref(), stop)?;
     let outcome = download.repair_cancellable(tag, &proof, stop, &progress)?;
     if matches!(outcome, InstallOutcome::Installed(_)) {
         progress(super::InstallPhase::Preparing);

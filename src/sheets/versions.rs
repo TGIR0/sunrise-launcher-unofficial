@@ -115,22 +115,13 @@ impl Launcher {
             Load::Ready(rows) => rows,
             _ => &[],
         };
-        let mut tags: Vec<String> = lines(releases, &self.installed, plays, instance.channel, "")
-            .into_iter()
-            // The build the profile plays isn't known here without reading its pointer: the
-            // caller drops it (`plays` only places the list as the picker does).
-            .filter_map(|line| match line {
-                Line::Build(b) => Some(b.tag),
-                _ => None,
-            })
-            .collect();
-        let elsewhere = |tag: &str| channel_build(tag).map(|(c, _)| c) != Some(instance.channel);
-        tags.sort_by(|a, b| {
-            elsewhere(a)
-                .cmp(&elsewhere(b))
-                .then_with(|| sunrise_launcher::backend::compare_game_versions(b, a))
-        });
-        tags
+        line_switch_candidates(
+            releases,
+            &self.installed,
+            plays,
+            instance.channel,
+            &instance.game_line,
+        )
     }
 
     /// How tall the list of `lines` is drawn: as tall as what it lists, up to the room the
@@ -503,5 +494,90 @@ impl Launcher {
                     .children(keep),
             );
         body
+    }
+}
+
+fn line_switch_candidates(
+    releases: &[Release],
+    installed: &[String],
+    plays: Option<&str>,
+    channel: Channel,
+    profile_line: &instances::GameLine,
+) -> Vec<String> {
+    let mut tags: Vec<String> = lines(releases, installed, plays, channel, "")
+        .into_iter()
+        .filter_map(|line| match line {
+            Line::Build(b)
+                if instances::GameLine::of_tag(&b.tag).as_ref() == Some(profile_line) =>
+            {
+                Some(b.tag)
+            }
+            _ => None,
+        })
+        .collect();
+    let elsewhere = |tag: &str| channel_build(tag).map(|(c, _)| c) != Some(channel);
+    tags.sort_by(|a, b| {
+        elsewhere(a)
+            .cmp(&elsewhere(b))
+            .then_with(|| sunrise_launcher::backend::compare_game_versions(b, a))
+    });
+    tags
+}
+
+#[cfg(test)]
+mod candidate_tests {
+    use super::*;
+
+    fn rel(tag: &str, date: &str, nightly: Option<&str>) -> Release {
+        Release {
+            tag: tag.into(),
+            name: tag.into(),
+            body: String::new(),
+            date: date.into(),
+            time: String::new(),
+            published_at: String::new(),
+            asset: Some((String::new(), 1)),
+            prerelease: false,
+            nightly: nightly.map(str::to_owned),
+            target_commitish: None,
+        }
+    }
+
+    #[test]
+    fn switch_candidates_never_suggest_other_game_lines() {
+        let l263 = instances::GameLine::parse("26.3").unwrap();
+        let l264 = instances::GameLine::parse("26.4").unwrap();
+        let releases = [
+            rel("26.4.1-0.1.0", "2026-12-21", None),
+            rel("26.4-0.1.0", "2026-12-20", None),
+            rel(
+                "nightly-26.4-2026-12-20-1a2b3c4",
+                "2026-12-20",
+                Some("nightly-26.4"),
+            ),
+            rel("26.3-0.1.0", "2026-12-19", None),
+            rel("nightly-2026-12-19-0c02067", "2026-12-19", Some("nightly")),
+        ];
+        let installed = vec![
+            "nightly-26.4-2026-12-18-aaaaaaa".to_owned(),
+            "nightly-2026-12-18-bbbbbbb".to_owned(),
+        ];
+
+        assert_eq!(
+            line_switch_candidates(&releases, &installed, None, Channel::Nightly, &l263),
+            [
+                "nightly-2026-12-19-0c02067",
+                "nightly-2026-12-18-bbbbbbb",
+                "26.3-0.1.0",
+            ]
+        );
+        assert_eq!(
+            line_switch_candidates(&releases, &installed, None, Channel::Stable, &l264),
+            [
+                "26.4-0.1.0",
+                "nightly-26.4-2026-12-20-1a2b3c4",
+                "nightly-26.4-2026-12-18-aaaaaaa",
+            ]
+        );
     }
 }
