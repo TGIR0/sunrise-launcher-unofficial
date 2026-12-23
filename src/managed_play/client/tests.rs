@@ -684,6 +684,7 @@ fn a_failed_first_download_can_be_followed_by_a_mod_change_and_play() {
         prerelease: false,
         nightly: None,
         target_commitish: None,
+        indexed: None,
     })
     .unwrap();
     // Resume an already-verified choice and fail the actual archive request before staging.

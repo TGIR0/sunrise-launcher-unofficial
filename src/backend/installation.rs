@@ -15,10 +15,15 @@ use sunrise_launcher_smod::{
 };
 
 mod bound;
-pub(crate) use super::release_selection::VerifiedReleaseFacts;
-pub(super) use bound::sdk_target;
+pub(crate) use super::release_selection::{
+    exact_pins_for, exact_release, needs_release_commit, release_commit, signed_facts_name_commit,
+    VerifiedReleaseFacts,
+};
 pub use bound::NightlyReceiptWarning;
-pub(crate) use bound::{prove_release_files_verified, BoundVariant, GameDownload, GameProof};
+pub(super) use bound::{check_sums, sdk_target};
+pub(crate) use bound::{
+    prove_release_files_verified, BoundVariant, GameDownload, GameProof, ReleasePins,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum InstallPhase {

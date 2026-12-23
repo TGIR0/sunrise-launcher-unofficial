@@ -22,4 +22,4 @@ pub use launch::Launch;
 pub use meta::Meta;
 pub use nightly::date_of;
 pub use profile::Profile;
-pub use release::Release;
+pub use release::{IndexedBuild, IndexedSdk, Release};

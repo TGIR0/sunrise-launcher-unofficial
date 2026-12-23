@@ -1,5 +1,5 @@
 //! Resolve a published release's channel or exact installed version.
-use super::{Release, RELEASE_FILE};
+use super::{installation::ReleasePins, Release, RELEASE_FILE};
 use chrono::NaiveDate;
 use std::{cmp::Ordering, collections::BTreeMap};
 use sunrise_launcher_domain::GameLine;
@@ -188,7 +188,58 @@ fn check_facts_branch(
     Ok(())
 }
 
-/// Look up an explicit Dev build by its exact tag, independently of the catalog, or return None
+/// Why a release can't be read by its exact tag, as shown to the player.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct LookupError(String);
+
+impl std::fmt::Display for LookupError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl From<LookupError> for String {
+    fn from(error: LookupError) -> Self {
+        error.0
+    }
+}
+
+/// The published build `tag` with this platform's file, listed or not; None when no release has that tag.
+pub(crate) fn exact_release(tag: &str) -> Result<Option<Release>, LookupError> {
+    let rows = super::release_rows_for_build(tag).map_err(|e| LookupError(e.into()))?;
+    exact_release_in(
+        &rows,
+        tag,
+        &super::Settings::load(),
+        &crate::native_mods::sdk_cache::Base::from_env(),
+        &sunrise_launcher_release_verify::trusted_keys_for(super::GAME_REPO),
+    )
+}
+
+fn exact_release_in(
+    rows: &[serde_json::Value],
+    tag: &str,
+    settings: &super::Settings,
+    base: &crate::native_mods::sdk_cache::Base,
+    keys: &[sunrise_launcher_release_verify::PublicKey],
+) -> Result<Option<Release>, LookupError> {
+    let Some(mut release) = super::explicit_candidate(rows, tag, settings) else {
+        return Ok(None);
+    };
+    let architecture = super::selected_game_architecture(settings);
+    if let Some(target) = super::installation::sdk_target(architecture) {
+        super::check_sdk_offer_strict(&mut release, target, base, keys).map_err(LookupError)?;
+    }
+    if release.asset.is_none() {
+        return Err(LookupError(crate::i18n::trf(
+            "{tag} has no build for this platform.",
+            &[("tag", tag)],
+        )));
+    }
+    Ok(Some(release))
+}
+
+/// Look up an explicit Dev build by its exact tag, listed or not, or return None
 /// for a different channel. Its title and SHA256SUMS.v2.sig must both name that exact build.
 pub(super) fn dev(tag: &str) -> Result<Option<Release>, String> {
     if Channel::of(tag) != Some(Channel::Dev) {
@@ -201,15 +252,7 @@ pub(super) fn dev(tag: &str) -> Result<Option<Release>, String> {
         ));
     }
     let missing = || crate::i18n::trf("No Sunrise Dev build is tagged {tag}.", &[("tag", tag)]);
-    let release = match crate::draft_releases::release(tag)? {
-        Some(draft) => draft,
-        None => crate::github::json_optional(&format!(
-            "{}/repos/{}/releases/tags/{tag}",
-            crate::github::API,
-            super::GAME_REPO
-        ))?
-        .ok_or_else(missing)?,
-    };
+    let rows = dev_rows(tag, crate::draft_releases::release, super::release_rows_for)?;
     let settings = super::Settings::load();
     let assets = super::game_assets_for(
         std::env::consts::OS,
@@ -223,7 +266,7 @@ pub(super) fn dev(tag: &str) -> Result<Option<Release>, String> {
         });
     let target = super::installation::sdk_target(super::selected_game_architecture(&settings));
     let mut dev = dev_in(
-        &[release],
+        &rows,
         tag,
         &[asset, fallback, target.map(|_| sunrise_launcher_sdk::INDEX)],
     )
@@ -239,7 +282,19 @@ pub(super) fn dev(tag: &str) -> Result<Option<Release>, String> {
     Ok(Some(dev))
 }
 
-/// The Dev build tagged `tag` in `list` (GitHub's answer for it).
+/// The rows to find Dev build `tag` in: its draft alone while drafts are in use, else the published ones.
+fn dev_rows<D: Into<String>, P: Into<String>>(
+    tag: &str,
+    draft: impl FnOnce(&str) -> Result<Option<serde_json::Value>, D>,
+    published: impl FnOnce(&str) -> Result<Vec<serde_json::Value>, P>,
+) -> Result<Vec<serde_json::Value>, LookupError> {
+    match draft(tag).map_err(|e| LookupError(e.into()))? {
+        Some(draft) => Ok(vec![draft]),
+        None => published(tag).map_err(|e| LookupError(e.into())),
+    }
+}
+
+/// The Dev build tagged `tag` in `list`.
 fn dev_in(list: &[serde_json::Value], tag: &str, assets: &[Option<&str>]) -> Option<Release> {
     let keep = |tag: &str| Channel::of(tag) == Some(Channel::Dev);
     let mut dev = super::parse_releases(list, assets, keep)
@@ -272,7 +327,7 @@ fn dated_source_for_rolling(source: &str, tag: &str) -> Option<String> {
     ))
 }
 
-fn exact_commit_in(list: &[serde_json::Value], source: &str, tag: &str) -> Option<String> {
+fn exact_pins_in(list: &[serde_json::Value], source: &str, tag: &str) -> Option<ReleasePins> {
     let releases = super::exact_game_releases_with(list, &[]);
     let dated = dated_source_for_rolling(source, tag);
     let pick = |wanted_source: &str| {
@@ -281,25 +336,66 @@ fn exact_commit_in(list: &[serde_json::Value], source: &str, tag: &str) -> Optio
             .find(|r| {
                 r.tag == tag && r.nightly.as_deref().unwrap_or(r.tag.as_str()) == wanted_source
             })
-            .and_then(|r| r.target_commitish.as_deref())
-            .filter(|tc| {
-                full_commit(tc)
-                    && Channel::of(tag).is_none_or(|ch| {
-                        parse_build(ch, tag).is_some_and(|b| tc.starts_with(b.commit))
+            .map(ReleasePins::of)
+            .filter(|pins| {
+                Channel::of(tag).is_none_or(|ch| {
+                    pins.commit.as_deref().is_some_and(|commit| {
+                        full_commit(commit)
+                            && parse_build(ch, tag).is_some_and(|b| commit.starts_with(b.commit))
                     })
+                })
             })
-            .map(str::to_owned)
     };
     pick(source).or_else(|| dated.as_deref().and_then(pick))
 }
 
-/// Looks up a release's published full commit (`target_commitish`) for an exact source and tag.
+/// Looks up a release's published full commit for an exact source and tag.
 pub(crate) fn exact_commit_for(source: &str, tag: &str) -> Option<String> {
+    exact_pins_for(source, tag)?.commit
+}
+
+/// Looks up what the release list says an exact source and tag must hold.
+pub(crate) fn exact_pins_for(source: &str, tag: &str) -> Option<ReleasePins> {
+    exact_pins_with(
+        source,
+        tag,
+        dev,
+        super::release_list,
+        super::release_rows_for,
+    )
+}
+
+fn exact_pins_with<D: std::fmt::Display, E: std::fmt::Display>(
+    source: &str,
+    tag: &str,
+    dev: impl FnOnce(&str) -> Result<Option<Release>, D>,
+    list: impl FnOnce() -> Result<Vec<serde_json::Value>, E>,
+    exact: impl FnOnce(&str) -> Result<Vec<serde_json::Value>, E>,
+) -> Option<ReleasePins> {
     if Channel::of(tag) == Some(Channel::Dev) {
-        return dev(tag).ok().flatten().and_then(|r| r.target_commitish);
+        return logged(tag, dev(tag))?.as_ref().map(ReleasePins::of);
     }
-    let list = super::release_list().ok()?;
-    exact_commit_in(&list, source, tag)
+    let listed = logged(tag, list()).and_then(|rows| exact_pins_in(&rows, source, tag));
+    if listed.is_some() {
+        return listed;
+    }
+    // A release missing from the list can still exist, under its dated tag if the rolling one moved on.
+    let dated = dated_source_for_rolling(source, tag);
+    let rows = logged(tag, exact(dated.as_deref().unwrap_or(source)))?;
+    let pins = exact_pins_in(&rows, source, tag);
+    if pins.is_none() {
+        crate::elog!("{tag}: no release published under {source} gives its commit and checksums");
+    }
+    pins
+}
+
+fn logged<T, E: std::fmt::Display>(tag: &str, found: Result<T, E>) -> Option<T> {
+    found
+        .inspect_err(|error| {
+            let detail = crate::launcher_log::safe_error(&error.to_string());
+            crate::elog!("{tag}: couldn't look up its published release: {detail}");
+        })
+        .ok()
 }
 
 /// Resolves the authenticated dated Nightly copy carrying `file` for a rotated rolling source.
@@ -310,7 +406,7 @@ pub(crate) fn exact_dated_nightly(
     requested: Option<super::GameArchitecture>,
 ) -> Option<Release> {
     let dated = dated_source_for_rolling(source, tag)?;
-    let list = super::release_list().ok()?;
+    let list = logged(tag, super::release_rows_for(&dated))?;
     let mut release = super::exact_game_releases_with(&list, &[Some(file)])
         .into_iter()
         .find(|r| {
@@ -318,16 +414,34 @@ pub(crate) fn exact_dated_nightly(
         })?;
     if file == sunrise_launcher_sdk::INDEX {
         let target = super::installation::sdk_target(requested)?;
-        super::check_sdk_offer_strict(
+        let offer = super::check_sdk_offer_strict(
             &mut release,
             target,
             &crate::native_mods::sdk_cache::Base::from_env(),
             &sunrise_launcher_release_verify::trusted_keys_for(super::GAME_REPO),
-        )
-        .ok()?;
+        );
+        logged(tag, offer)?;
         release.asset.as_ref()?;
     }
     Some(release)
+}
+
+/// The commit `target_commitish` binds `source` to: GitHub can keep a branch name there for a Stable, which binds nothing.
+pub(crate) fn release_commit<'a>(
+    source: &str,
+    target_commitish: Option<&'a str>,
+) -> Option<&'a str> {
+    target_commitish.filter(|commit| Channel::of(source).is_some() || full_commit(commit))
+}
+
+/// Whether `tag`'s signed [`RELEASE_FILE`] alone names its commit: a Stable's is signed for exactly its own tag.
+pub(crate) fn signed_facts_name_commit(source: &str, tag: &str) -> bool {
+    source == tag && Channel::of(source).is_none()
+}
+
+/// Whether `tag` can't be verified without the full commit its release was published for.
+pub(crate) fn needs_release_commit(source: &str, tag: &str) -> bool {
+    requires_release_file(source, tag) && !signed_facts_name_commit(source, tag)
 }
 
 /// Best local commit identity for a Nightly or Dev build. Without installed facts, the
@@ -1099,21 +1213,185 @@ mod tests {
             }),
         ];
         assert_eq!(
-            exact_commit_in(&list, "nightly-26.4", "nightly-26.4-2026-12-20-1a2b3c4").as_deref(),
+            exact_pins_in(&list, "nightly-26.4", "nightly-26.4-2026-12-20-1a2b3c4")
+                .and_then(|pins| pins.commit)
+                .as_deref(),
             Some(COMMIT_OLD)
         );
         assert_eq!(
-            exact_commit_in(&list, "nightly-26.3", "nightly-26.4-2026-12-20-1a2b3c4"),
+            exact_pins_in(&list, "nightly-26.3", "nightly-26.4-2026-12-20-1a2b3c4"),
             None
         );
         assert_eq!(
-            exact_commit_in(
+            exact_pins_in(
                 &list,
                 "nightly-26.4-2026-12-19",
                 "nightly-26.4-2026-12-20-1a2b3c4"
             ),
             None
         );
+    }
+
+    #[test]
+    fn a_stable_branch_target_names_no_commit_and_other_channels_keep_theirs() {
+        const FULL: &str = "1a2b3c4000000000000000000000000000000002";
+        for (source, target, bound) in [
+            ("26.4-0.1.0", Some("main"), None),
+            ("26.4-0.1.0", Some("1a2b3c4"), None),
+            ("26.4-0.1.0", None, None),
+            ("26.4-0.1.0", Some(FULL), Some(FULL)),
+            ("nightly-26.4", Some("main"), Some("main")),
+            ("dev-26.4-2026-12-20-1a2b3c4", Some("main"), Some("main")),
+            ("nightly-26.4", None, None),
+        ] {
+            assert_eq!(release_commit(source, target), bound, "{source} {target:?}");
+        }
+        let nightly = "nightly-26.4-2026-12-20-1a2b3c4";
+        for (source, tag, needed) in [
+            ("26.4-0.1.0", "26.4-0.1.0", false),
+            ("26.4-0.1.1", "26.4-0.1.0", true),
+            ("26.4-0.1.0", nightly, true),
+            ("nightly-26.4", nightly, true),
+            ("nightly-26.4", "26.4-0.1.0", true),
+        ] {
+            assert_eq!(needs_release_commit(source, tag), needed, "{source} {tag}");
+        }
+    }
+
+    #[test]
+    fn exact_pins_carry_a_stables_checksums_without_its_branch_target() {
+        let sums = "a".repeat(64);
+        let row = |tag: &str, name: &str, target: &str, prerelease: bool| {
+            let release = serde_json::json!({
+                "tag_name": tag, "name": name, "target_commitish": target,
+                "prerelease": prerelease, "assets": [],
+                "indexed": {"sums": sums, "sdk": "absent"}
+            });
+            [release]
+        };
+        let stable = "26.4-0.1.0";
+        let pins = |target| exact_pins_in(&row(stable, "Sunrise", target, false), stable, stable);
+        let full = "1a2b3c4000000000000000000000000000000002";
+        for (target, commit) in [("main", None), (full, Some(full.to_owned()))] {
+            let sums = Some(sums.clone());
+            assert_eq!(pins(target), Some(ReleasePins { commit, sums }));
+        }
+        // A Nightly whose target isn't its full commit gives no pins, checksums included.
+        let nightly = |target| {
+            let list = row(
+                "nightly-26.4",
+                "Nightly 26.4 2026-12-20 · 1a2b3c4",
+                target,
+                true,
+            );
+            exact_pins_in(&list, "nightly-26.4", "nightly-26.4-2026-12-20-1a2b3c4")
+        };
+        assert_eq!(nightly("main"), None);
+        assert_eq!(
+            nightly(full).and_then(|pins| pins.commit).as_deref(),
+            Some(full)
+        );
+    }
+
+    #[test]
+    fn a_dev_build_comes_from_its_draft_or_else_from_the_published_rows_with_their_pins() {
+        const DEV: &str = "dev-26.4-2026-12-20-1a2b3c4";
+        const FULL: &str = "1a2b3c4000000000000000000000000000000002";
+        let sums = "a".repeat(64);
+        let row = |indexed: serde_json::Value| {
+            serde_json::json!({
+                "tag_name": DEV, "name": "Dev 26.4 2026-12-20 · 1a2b3c4", "prerelease": true,
+                "target_commitish": FULL, "assets": [], "indexed": indexed
+            })
+        };
+        let listed = row(serde_json::json!({"sums": sums, "sdk": "absent"}));
+        let published = |tag: &str| {
+            assert_eq!(tag, DEV);
+            Ok::<_, String>(vec![listed.clone()])
+        };
+        let rows = dev_rows(DEV, |_| Ok::<_, String>(None), published).unwrap();
+        let dev = dev_in(&rows, DEV, &[]).unwrap();
+        let pins = ReleasePins::of(&dev);
+        assert_eq!(pins.commit.as_deref(), Some(FULL));
+        assert_eq!(pins.sums, Some(sums));
+
+        let unasked =
+            |_: &str| -> Result<Vec<serde_json::Value>, String> { panic!("a draft needs no list") };
+        let draft = row(serde_json::Value::Null);
+        let rows = dev_rows(DEV, |_| Ok::<_, String>(Some(draft)), unasked).unwrap();
+        let dev = dev_in(&rows, DEV, &[]).unwrap();
+        assert_eq!(ReleasePins::of(&dev).sums, None);
+        let refused = dev_rows(DEV, |_| Err("no such draft".to_owned()), unasked);
+        assert_eq!(refused, Err(LookupError("no such draft".into())));
+    }
+
+    #[test]
+    fn a_failed_or_empty_pin_lookup_is_logged() {
+        let rows = |_: &str| Ok::<_, String>(Vec::new());
+        let offline = || Err::<Vec<serde_json::Value>, _>("no route to the list".to_owned());
+        let logged = |source: &str, tag: &str, dev: Result<Option<Release>, String>| {
+            let before = crate::launcher_log::since(0).0;
+            assert_eq!(exact_pins_with(source, tag, |_| dev, offline, rows), None);
+            let (_, lines) = crate::launcher_log::since(before);
+            let mine = lines.into_iter().filter(|line| line.contains(tag));
+            mine.collect::<Vec<_>>().join("\n")
+        };
+        let stable = logged("26.4-0.77.1", "26.4-0.77.1", Ok(None));
+        assert!(
+            stable.contains("couldn't look up its published release"),
+            "{stable}"
+        );
+        assert!(stable.contains("no release published under"), "{stable}");
+        let dev = "dev-26.4-2026-12-20-77aa77a";
+        let dev = logged(dev, dev, Err("no such Dev build".into()));
+        assert!(
+            dev.contains("couldn't look up its published release"),
+            "{dev}"
+        );
+    }
+
+    #[test]
+    fn a_build_is_found_by_its_exact_tag_with_this_platforms_file() {
+        let Some(asset) = super::super::ASSET else {
+            return;
+        };
+        const OLD: &str = "nightly-26.4-2026-12-02-1a2b3c4";
+        let row = |tag: &str, name: &str, prerelease: bool, asset: &str| {
+            serde_json::json!({
+                "tag_name": tag, "name": name, "prerelease": prerelease,
+                "target_commitish": "1a2b3c4000000000000000000000000000000002",
+                "assets": [{"name": asset, "size": 7}]
+            })
+        };
+        let rows = [
+            row("26.4-0.1.0", "Sunrise 26.4-0.1.0", false, asset),
+            row(
+                "26.4-0.1.1",
+                "Sunrise 26.4-0.1.1",
+                false,
+                "another-platform.zip",
+            ),
+            row(
+                "nightly-26.4-2026-12-02",
+                "Nightly 26.4 2026-12-02 · 1a2b3c4",
+                true,
+                asset,
+            ),
+        ];
+        let find = |tag| {
+            let base = crate::native_mods::sdk_cache::Base::Folder("/nowhere".into());
+            exact_release_in(&rows, tag, &super::super::Settings::default(), &base, &[])
+        };
+        let stable = find("26.4-0.1.0").unwrap().unwrap();
+        assert_eq!(
+            (stable.tag.as_str(), stable.asset.unwrap().1),
+            ("26.4-0.1.0", 7)
+        );
+        let nightly = find(OLD).unwrap().unwrap();
+        assert_eq!(nightly.tag, OLD);
+        assert_eq!(nightly.nightly.as_deref(), Some("nightly-26.4-2026-12-02"));
+        assert!(find("26.4-0.1.1").is_err());
+        assert_eq!(find("26.4-0.1.2").unwrap().map(|release| release.tag), None);
     }
 
     #[test]

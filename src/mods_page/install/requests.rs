@@ -293,17 +293,13 @@ impl Launcher {
         std::thread::spawn(move || {
             let post = |event| tx.send(Event::Registry(event)).is_ok();
             let choose = || {
-                if let Some(tag) = request
-                    .target
-                    .as_deref()
-                    .filter(|tag| backend::installed().iter().any(|local| local == tag))
-                {
-                    FirstBuild::installed(tag)
-                } else if let Some(release) = &request.release {
-                    FirstBuild::download(release)
-                } else {
-                    Err(backend::no_version_installed())
-                }
+                FirstBuild::choose(
+                    &request.profile,
+                    request.target.as_deref(),
+                    request.release.as_ref(),
+                    backend::no_version_installed(),
+                )
+                .map_err(String::from)
             };
             let hooks = InstallHooks {
                 progress: &|step| {

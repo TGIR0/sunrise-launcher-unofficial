@@ -35,16 +35,13 @@ impl Launcher {
         let tx = self.tx.clone();
         std::thread::spawn(move || {
             let choose = || {
-                if let Some(tag) = target
-                    .as_deref()
-                    .filter(|tag| backend::installed().iter().any(|local| local == tag))
-                {
-                    FirstBuild::installed(tag)
-                } else if let Some(release) = &release {
-                    FirstBuild::download(release)
-                } else {
-                    Err(backend::no_version_installed())
-                }
+                FirstBuild::choose(
+                    &instance,
+                    target.as_deref(),
+                    release.as_ref(),
+                    backend::no_version_installed(),
+                )
+                .map_err(String::from)
             };
             // Each question is a fresh round trip to the window; a stopped switch asks nothing.
             let ask = |send: &dyn Fn(Sender<bool>) -> Msg| {
