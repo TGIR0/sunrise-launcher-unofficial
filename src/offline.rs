@@ -13,8 +13,8 @@ pub use profile::{
 };
 pub use source::{
     auto_detect_sources, build_local_preparer_command, classify_local_source,
-    collect_local_java_homes, detect_prism_root, find_local_java, java_major_for, LocalSource,
-    LocalSourceKind,
+    collect_local_java_homes, detect_prism_root, find_local_java, has_minecraft_version,
+    java_major_for, minecraft_version_for, LocalSource, LocalSourceKind,
 };
 
 /// Disables official Sunrise telemetry and heartbeats by default for this unofficial fork unless

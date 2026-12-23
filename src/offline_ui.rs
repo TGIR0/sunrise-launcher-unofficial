@@ -16,6 +16,8 @@ pub(crate) struct OfflineDialog {
     pub(crate) cached_source: Option<LocalSource>,
     pub(crate) cached_java_ok: Option<bool>,
     cached_java_major: i64,
+    cached_mc_version: Option<String>,
+    cached_version_ok: Option<bool>,
     needs_probe: bool,
     probe_gen: u64,
 }
@@ -30,6 +32,8 @@ impl OfflineDialog {
             cached_source: None,
             cached_java_ok: None,
             cached_java_major: 25,
+            cached_mc_version: None,
+            cached_version_ok: None,
             needs_probe: false,
             probe_gen: 0,
         }
@@ -53,10 +57,17 @@ impl Launcher {
             .unwrap_or(25)
     }
 
+    fn selected_mc_version(&self) -> Option<String> {
+        self.selected()
+            .and_then(|tag| offline::minecraft_version_for(&backend::version_dir(tag)))
+    }
+
     pub(crate) fn open_offline_dialog(&mut self) {
         self.offline_dialog.error = None;
         self.offline_dialog.cached_java_major = self.selected_java_major();
+        self.offline_dialog.cached_mc_version = self.selected_mc_version();
         self.offline_dialog.cached_java_ok = None;
+        self.offline_dialog.cached_version_ok = None;
         self.offline_dialog.needs_probe = true;
         self.sign_in_screen.open = true;
     }
@@ -64,14 +75,18 @@ impl Launcher {
     pub(crate) fn on_local_folder_updated(&mut self, cx: &mut Context<Self>) {
         self.offline_dialog.cached_source_key = None;
         self.offline_dialog.cached_source = None;
+        self.offline_dialog.cached_version_ok = None;
         self.start_local_probe(cx);
     }
 
     fn start_local_probe(&mut self, cx: &mut Context<Self>) {
         let configured = self.settings.minecraft_dir.clone();
         let major = self.selected_java_major();
+        let mc_version = self.selected_mc_version();
         self.offline_dialog.cached_java_major = major;
+        self.offline_dialog.cached_mc_version = mc_version.clone();
         self.offline_dialog.cached_java_ok = None;
+        self.offline_dialog.cached_version_ok = None;
         self.offline_dialog.needs_probe = false;
         self.offline_dialog.probe_gen = self.offline_dialog.probe_gen.wrapping_add(1);
         let gen = self.offline_dialog.probe_gen;
@@ -81,6 +96,10 @@ impl Launcher {
             let source = offline::auto_detect_sources(configured.as_deref())
                 .into_iter()
                 .next();
+            let version_ok = match (&source, &mc_version) {
+                (Some(src), Some(ver)) => Some(offline::has_minecraft_version(src, ver)),
+                _ => None,
+            };
             let mut search = Vec::new();
             if let Some(src) = &source {
                 search.push(src.path.clone());
@@ -91,13 +110,14 @@ impl Launcher {
             let has_java = offline::collect_local_java_homes(&search)
                 .into_iter()
                 .any(|home| {
-                    sunrise_launcher::java::release_version(&home).is_some_and(|(_, m)| m == major)
+                    sunrise_launcher::java::release_version(&home)
+                        .is_some_and(|(_, m)| i64::from(m) == major)
                 });
-            (source, has_java)
+            (source, has_java, version_ok)
         });
 
         cx.spawn(async move |this, cx| {
-            let (source, has_java) = task.await;
+            let (source, has_java, version_ok) = task.await;
             let _ = this.update(cx, |this, cx| {
                 if this.offline_dialog.probe_gen != gen {
                     return;
@@ -105,6 +125,7 @@ impl Launcher {
                 this.offline_dialog.cached_source_key = configured_for_key;
                 this.offline_dialog.cached_source = source;
                 this.offline_dialog.cached_java_ok = Some(has_java);
+                this.offline_dialog.cached_version_ok = version_ok;
                 cx.notify();
             });
         })
@@ -254,8 +275,23 @@ impl Launcher {
                 rgb(palette().warning).into(),
             )
         };
-        let source_summary = match &self.offline_dialog.cached_source {
-            Some(src) => (
+        let source_summary = match (
+            &self.offline_dialog.cached_source,
+            self.offline_dialog.cached_version_ok,
+            &self.offline_dialog.cached_mc_version,
+        ) {
+            (Some(src), Some(false), Some(ver)) => (
+                trf(
+                    "{kind} found, but Minecraft {version} is missing there: {path}",
+                    &[
+                        ("kind", tr(src.kind_label())),
+                        ("version", ver),
+                        ("path", &src.path.display().to_string()),
+                    ],
+                ),
+                warn_color,
+            ),
+            (Some(src), _, _) => (
                 trf(
                     "{kind}: {path}",
                     &[
@@ -265,7 +301,7 @@ impl Launcher {
                 ),
                 text_color,
             ),
-            None => (
+            (None, _, _) => (
                 tr("No Prism Launcher or .minecraft folder detected yet. Choose your local folder before playing.")
                     .to_string(),
                 warn_color,

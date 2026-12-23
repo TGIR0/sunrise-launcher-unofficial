@@ -42,6 +42,63 @@ pub fn java_major_for(dir: &Path) -> i64 {
         .unwrap_or(25)
 }
 
+/// Reads `minecraft.version` from a build's `research-lock.json`.
+pub fn minecraft_version_for(dir: &Path) -> Option<String> {
+    fs::read_to_string(dir.join("research-lock.json"))
+        .ok()
+        .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+        .and_then(|lock| lock["minecraft"]["version"].as_str().map(str::to_owned))
+        .filter(|v| !v.is_empty())
+}
+
+/// Checks whether `source` holds the manifest for Minecraft `version` (mirrors `prism_manifest`).
+pub fn has_minecraft_version(source: &LocalSource, version: &str) -> bool {
+    match source.kind {
+        LocalSourceKind::StandardMinecraft => source
+            .path
+            .join("versions")
+            .join(version)
+            .join(format!("{version}.json"))
+            .is_file(),
+        LocalSourceKind::Prism => {
+            let Some(root) = detect_prism_root(&source.path) else {
+                return false;
+            };
+            let inst_json = source.path.join("mmc-pack.json");
+            let mut candidates = vec![
+                root.join("versions")
+                    .join(version)
+                    .join(format!("{version}.json")),
+                root.join("meta/net.minecraft")
+                    .join(version)
+                    .join(format!("{version}.json")),
+                root.join("meta/net.minecraft")
+                    .join(format!("{version}.json")),
+            ];
+            if inst_json.is_file() {
+                candidates.extend([
+                    source
+                        .path
+                        .join("minecraft/versions")
+                        .join(version)
+                        .join(format!("{version}.json")),
+                    source
+                        .path
+                        .join(".minecraft/versions")
+                        .join(version)
+                        .join(format!("{version}.json")),
+                    source
+                        .path
+                        .join("versions")
+                        .join(version)
+                        .join(format!("{version}.json")),
+                ]);
+            }
+            candidates.iter().any(|p| p.is_file())
+        }
+    }
+}
+
 /// Detects a Prism Launcher or MultiMC root from a root folder, `instances/<name>`, or its `.minecraft`.
 /// Mirrors `sunrise-prepare`'s `prism_game_files` logic so both agree on valid trees.
 pub fn detect_prism_root(path: &Path) -> Option<PathBuf> {
@@ -366,6 +423,29 @@ mod tests {
         let classified = classify_local_source(&mc).unwrap();
         assert_eq!(classified.kind, LocalSourceKind::StandardMinecraft);
         assert_eq!(classified.path, mc);
+    }
+
+    #[test]
+    fn checks_matching_minecraft_version_in_prism_and_standard_folders() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("PrismLauncher");
+        fs::create_dir_all(root.join("libraries")).unwrap();
+        fs::create_dir_all(root.join("assets")).unwrap();
+        fs::create_dir_all(root.join("meta/net.minecraft")).unwrap();
+        fs::write(root.join("prismlauncher.cfg"), "").unwrap();
+        let prism = classify_local_source(&root).unwrap();
+        assert!(!has_minecraft_version(&prism, "26.3"));
+        fs::write(root.join("meta/net.minecraft/26.3.json"), "{}").unwrap();
+        assert!(has_minecraft_version(&prism, "26.3"));
+        assert!(!has_minecraft_version(&prism, "1.21.4"));
+
+        let mc = dir.path().join(".minecraft");
+        fs::create_dir_all(mc.join("versions/26.3")).unwrap();
+        fs::create_dir_all(mc.join("assets")).unwrap();
+        let std_mc = classify_local_source(&mc).unwrap();
+        assert!(!has_minecraft_version(&std_mc, "26.3"));
+        fs::write(mc.join("versions/26.3/26.3.json"), "{}").unwrap();
+        assert!(has_minecraft_version(&std_mc, "26.3"));
     }
 
     #[test]

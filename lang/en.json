@@ -2824,6 +2824,7 @@
   "3 to 16 characters: English letters, numbers, or underscores.": "3 to 16 characters: English letters, numbers, or underscores.",
   "Offline UUID: {uuid}": "Offline UUID: {uuid}",
   "{kind}: {path}": "{kind}: {path}",
+  "{kind} found, but Minecraft {version} is missing there: {path}": "{kind} found, but Minecraft {version} is missing there: {path}",
   "No Prism Launcher or .minecraft folder detected yet. Choose your local folder before playing.": "No Prism Launcher or .minecraft folder detected yet. Choose your local folder before playing.",
   "Local Java {major} detected for resource preparation.": "Local Java {major} detected for resource preparation.",
   "Local Java {major} not detected yet (checked Prism java/ and system paths).": "Local Java {major} not detected yet (checked Prism java/ and system paths).",
