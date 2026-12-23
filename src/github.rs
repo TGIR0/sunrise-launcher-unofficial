@@ -170,12 +170,12 @@ impl MissingTags {
     }
 
     /// `ask`, unless it said less than [`FRESH_SECS`] ago that the tag at this address doesn't exist.
-    fn remember(
+    fn remember<E>(
         &self,
         request: Request<'_>,
         now: u64,
-        ask: impl FnOnce() -> Result<Option<Page>, String>,
-    ) -> Result<Option<Page>, String> {
+        ask: impl FnOnce() -> Result<Option<Page>, E>,
+    ) -> Result<Option<Page>, E> {
         let by_tag = request.url.contains("/releases/tags/");
         if !by_tag || request.policy == CachePolicy::Revalidate {
             return ask();

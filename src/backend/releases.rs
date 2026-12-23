@@ -616,11 +616,11 @@ pub(super) fn signed_launcher_offer(
 /// The signed SHA-256 of `asset` in the launcher release `release`. One the release index offered
 /// must hold the `SHA256SUMS` the index names, now or once asked again; until it does, it is only
 /// unavailable: a release can be replaced while it is read.
-pub(super) fn launcher_offer_digest(
+pub(super) fn launcher_offer_digest<E: Into<String>>(
     release: &Release,
     asset: &str,
     keys: &[sunrise_launcher_release_verify::PublicKey],
-    fetch: impl Fn(&str) -> Result<Option<Vec<u8>>, String>,
+    fetch: impl Fn(&str) -> Result<Option<Vec<u8>>, E>,
     current_sums: impl FnOnce(&str) -> Option<String>,
 ) -> Result<String, LauncherCheckError> {
     let signed = crate::signed::launcher_digest(&release.tag, asset, keys, fetch)?;

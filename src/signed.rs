@@ -106,16 +106,16 @@ pub struct LauncherDigest {
 }
 
 /// The signed SHA-256 of `asset` in this launcher's own release `tag` ([`LAUNCHER_REPO`]), signed for the launcher's releases only ([`sunrise_launcher_release_verify::launcher_message`]), or why the update must be refused.
-pub fn launcher_digest(
+pub fn launcher_digest<E: Into<String>>(
     tag: &str,
     asset: &str,
     keys: &[PublicKey],
-    fetch: impl Fn(&str) -> Result<Option<Vec<u8>>, String>,
+    fetch: impl Fn(&str) -> Result<Option<Vec<u8>>, E>,
 ) -> Result<LauncherDigest, LauncherCheckError> {
-    let sums =
-        fetch(&asset_url_in(LAUNCHER_REPO, tag, SUMS)).map_err(LauncherCheckError::Unavailable)?;
+    let sums = fetch(&asset_url_in(LAUNCHER_REPO, tag, SUMS))
+        .map_err(|error| LauncherCheckError::Unavailable(error.into()))?;
     let signature = fetch(&asset_url_in(LAUNCHER_REPO, tag, SIGNATURE))
-        .map_err(LauncherCheckError::Unavailable)?
+        .map_err(|error| LauncherCheckError::Unavailable(error.into()))?
         .map(|bytes| String::from_utf8_lossy(&bytes).into_owned());
     sunrise_launcher_release_verify::launcher_digest(
         tag,

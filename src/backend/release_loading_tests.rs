@@ -210,7 +210,7 @@ fn staging_refuses_checksums_the_index_does_not_name_as_a_passing_state() {
             } else {
                 &sums
             };
-            Ok(Some(file.clone().into_bytes()))
+            Ok::<_, String>(Some(file.clone().into_bytes()))
         };
         let answer = launcher_offer_digest(release, asset, &[key.public()], fetch, |tag| {
             assert_eq!(tag, release.tag);
