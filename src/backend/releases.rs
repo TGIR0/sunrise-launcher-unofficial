@@ -8,7 +8,6 @@ use super::{
 use sunrise_launcher_domain::{IndexedBuild, IndexedSdk};
 
 mod feeds;
-use feeds::launcher_feed;
 pub(crate) use feeds::release_rows_for;
 pub(super) use feeds::{find_build, release_list, release_row, release_rows_for_build, with_notes};
 
@@ -262,14 +261,28 @@ pub(super) fn game_releases_candidates(
     list: &[serde_json::Value],
     settings: &Settings,
 ) -> (Vec<Release>, Option<&'static str>) {
-    game_releases_candidates_with(list, settings, game_releases_with)
+    let (mut releases, target) = game_releases_candidates_with(list, settings, game_releases_with);
+    for release in &mut releases {
+        if needs_newer_launcher(release) {
+            release.asset = None;
+        }
+    }
+    (releases, target)
 }
 
-pub(super) fn exact_game_releases_candidates(
+/// The build `tag` names in `list` for an explicit install, a dated Nightly included. An SDK-only
+/// one that needs a newer launcher keeps its asset here, so [`check_sdk_offer_strict`] can say so.
+pub(super) fn explicit_candidate(
     list: &[serde_json::Value],
+    tag: &str,
     settings: &Settings,
-) -> (Vec<Release>, Option<&'static str>) {
-    game_releases_candidates_with(list, settings, exact_game_releases_with)
+) -> Option<Release> {
+    [game_releases_with, exact_game_releases_with]
+        .into_iter()
+        .find_map(|parse| {
+            let (releases, _) = game_releases_candidates_with(list, settings, parse);
+            super::release_selection::by_tag(&releases, tag).cloned()
+        })
 }
 
 fn game_releases_candidates_with(
@@ -312,12 +325,21 @@ pub(super) fn is_sdk_candidate(release: &Release) -> bool {
             .is_none_or(|indexed| indexed.sdk == IndexedSdk::Unresolved)
 }
 
+/// Whether the signed index says this launcher is too old to install the release from its SDK.
+fn needs_newer_launcher(release: &Release) -> bool {
+    is_sdk_only(release)
+        && release
+            .indexed
+            .as_ref()
+            .is_some_and(|indexed| indexed.sdk == IndexedSdk::NeedsNewerLauncher)
+}
+
 /// Withdraws an SDK-only offer the signed index says has nothing for `target`, without a request.
 fn apply_indexed_offer(release: &mut Release, target: &str) {
     let offered = match release.indexed.as_ref().map(|indexed| &indexed.sdk) {
         Some(IndexedSdk::Absent) => false,
         Some(IndexedSdk::Targets(targets)) => targets.iter().any(|t| t == target),
-        Some(IndexedSdk::Unresolved) | None => true,
+        Some(IndexedSdk::NeedsNewerLauncher | IndexedSdk::Unresolved) | None => true,
     };
     if !offered && is_sdk_only(release) {
         release.asset = None;
@@ -418,7 +440,8 @@ fn sdk_check_order(releases: &[Release]) -> Vec<usize> {
 }
 
 /// Like [`check_sdk_offers`] for one release, but preserves lookup/verification errors for explicit installs instead
-/// of turning them into a missing-build message.
+/// of turning them into a missing-build message. A release that needs a newer launcher is asked too: its own files
+/// say which.
 pub(super) fn check_sdk_offer_strict(
     release: &mut Release,
     target: &str,
@@ -426,7 +449,7 @@ pub(super) fn check_sdk_offer_strict(
     keys: &[sunrise_launcher_release_verify::PublicKey],
 ) -> Result<(), String> {
     apply_indexed_offer(release, target);
-    if is_sdk_candidate(release) {
+    if is_sdk_candidate(release) || needs_newer_launcher(release) {
         match crate::native_mods::sdk_cache::check_game_offer(
             &release.tag,
             release.nightly.as_deref().unwrap_or(&release.tag),
@@ -570,31 +593,43 @@ pub fn refresh_launcher_update() -> Result<Option<Release>, LauncherCheckError> 
 pub(super) fn checked_launcher_update(
     policy: crate::github::CachePolicy,
 ) -> Result<Option<Release>, LauncherCheckError> {
-    let feed =
-        launcher_feed(policy).map_err(|error| LauncherCheckError::Unavailable(error.into()))?;
-    let Some(asset) = launcher_asset() else {
-        return Ok(None);
-    };
-    let offer = signed_launcher_offer(
-        &feed.rows,
-        asset,
-        &sunrise_launcher_release_verify::trusted_launcher_keys(),
-        fetch_small,
-    )?;
-    Ok(offer.map(|release| feed.with_notes(release)))
+    let keys = sunrise_launcher_release_verify::trusted_launcher_keys();
+    feeds::online(|feeds| feeds.launcher_offer(policy, launcher_asset(), &keys, fetch_small))
 }
 
+/// The newest launcher release in `list`, if newer than this one and its manifest is signed.
+/// `current_sums` asks the release index again for a release's `SHA256SUMS`.
 pub(super) fn signed_launcher_offer(
     list: &[serde_json::Value],
     asset: &str,
     keys: &[sunrise_launcher_release_verify::PublicKey],
     fetch: impl Fn(&str) -> Result<Option<Vec<u8>>, String>,
+    current_sums: impl FnOnce(&str) -> Option<String>,
 ) -> Result<Option<Release>, LauncherCheckError> {
     let Some(release) = launcher_update(&parse_launcher_releases(list, Some(asset))) else {
         return Ok(None);
     };
-    crate::signed::launcher_digest(&release.tag, asset, keys, fetch)?;
+    launcher_offer_digest(&release, asset, keys, fetch, current_sums)?;
     Ok(Some(release))
+}
+
+/// The signed SHA-256 of `asset` in the launcher release `release`. One the release index offered
+/// must hold the `SHA256SUMS` the index names, now or once asked again; until it does, it is only
+/// unavailable: a release can be replaced while it is read.
+pub(super) fn launcher_offer_digest(
+    release: &Release,
+    asset: &str,
+    keys: &[sunrise_launcher_release_verify::PublicKey],
+    fetch: impl Fn(&str) -> Result<Option<Vec<u8>>, String>,
+    current_sums: impl FnOnce(&str) -> Option<String>,
+) -> Result<String, LauncherCheckError> {
+    let signed = crate::signed::launcher_digest(&release.tag, asset, keys, fetch)?;
+    let pinned = release.indexed.as_ref().map(|build| build.sums.as_str());
+    installation::check_sums(&release.tag, pinned, &signed.sums, || {
+        current_sums(&release.tag)
+    })
+    .map_err(|error| LauncherCheckError::Unavailable(error.into()))?;
+    Ok(signed.asset)
 }
 
 /// The newest Sunrise release that has a build for this platform.

@@ -17,6 +17,7 @@ use crate::backend;
 use sha2::Digest;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 pub(crate) const API: &str = sunrise_launcher_addresses::GITHUB_API;
 /// The built-in read-only mirror of Sunrise's release reads: none. `SUNRISE_GITHUB_MIRROR` names one.
@@ -48,8 +49,24 @@ pub fn json(url: &str) -> Result<serde_json::Value, String> {
 /// Whether the saved answer can stand in for a new request.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum CachePolicy {
+    /// A copy younger than [`FRESH_SECS`], else GitHub, else any copy.
     PreferCache,
+    /// As `PreferCache`, but once GitHub can't answer only a copy saved at this time (Unix
+    /// seconds) or later: the caller has something of that age itself.
+    NotOlderThan(u64),
+    /// Always GitHub, never a copy.
     Revalidate,
+}
+
+impl CachePolicy {
+    /// Whether a copy from `saved` can stand in for GitHub's answer.
+    fn accepts(self, saved: u64) -> bool {
+        match self {
+            Self::PreferCache => true,
+            Self::NotOlderThan(time) => saved >= time,
+            Self::Revalidate => false,
+        }
+    }
 }
 
 /// GitHub's JSON when the resource may not exist, such as a repository's latest release.
@@ -131,10 +148,55 @@ fn release_list_with(
 }
 
 fn page(request: Request<'_>) -> Result<Option<Page>, String> {
+    static MISSING: MissingTags = MissingTags::new();
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
-    page_with(request, &cache_dir(), now, &mirror_base(), github, mirror)
+    MISSING.remember(request, now, || {
+        page_with(request, &cache_dir(), now, &mirror_base(), github, mirror)
+    })
+}
+
+/// The release tags GitHub said it doesn't have, and when: one lookup is repeated by several
+/// checks of the same build, and each would spend a call on the same 404.
+struct MissingTags(Mutex<Vec<(String, u64)>>);
+
+impl MissingTags {
+    /// The oldest is forgotten past this many.
+    const MOST: usize = 64;
+
+    const fn new() -> Self {
+        Self(Mutex::new(Vec::new()))
+    }
+
+    /// `ask`, unless it said less than [`FRESH_SECS`] ago that the tag at this address doesn't exist.
+    fn remember(
+        &self,
+        request: Request<'_>,
+        now: u64,
+        ask: impl FnOnce() -> Result<Option<Page>, String>,
+    ) -> Result<Option<Page>, String> {
+        let by_tag = request.url.contains("/releases/tags/");
+        if !by_tag || request.policy == CachePolicy::Revalidate {
+            return ask();
+        }
+        {
+            let mut missing = backend::lock::recover(&self.0);
+            missing.retain(|(_, at)| now.checked_sub(*at).is_some_and(|ago| ago < FRESH_SECS));
+            if missing.iter().any(|(url, _)| url == request.url) {
+                return Ok(None);
+            }
+        }
+        let answer = ask()?;
+        if answer.is_none() {
+            let mut missing = backend::lock::recover(&self.0);
+            if missing.len() == Self::MOST {
+                missing.remove(0);
+            }
+            missing.push((request.url.to_owned(), now));
+        }
+        Ok(answer)
+    }
 }
 
 fn page_with(
@@ -162,7 +224,7 @@ fn page_with(
                     .as_array()
                     .is_some_and(|items| items.len() >= RELEASES_PER_PAGE))
     });
-    if policy == CachePolicy::PreferCache {
+    if policy != CachePolicy::Revalidate {
         if let Some(k) = kept.as_ref() {
             // A copy saved "later" than now (the clock was set back) is not trusted as fresh.
             if now >= k.saved && now - k.saved < FRESH_SECS {
@@ -219,10 +281,12 @@ fn page_with(
         },
         None => None,
     };
-    if policy == CachePolicy::PreferCache {
-        if let Some(k) = kept {
-            return Ok(Some(k.page));
-        }
+    if let Some(k) = kept.filter(|k| policy.accepts(k.saved)) {
+        crate::elog!(
+            "github: fallback=saved-answer age={}s",
+            now.saturating_sub(k.saved)
+        );
+        return Ok(Some(k.page));
     }
     Err(match from_mirror {
         Some(m) => crate::i18n::trf(

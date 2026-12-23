@@ -86,6 +86,11 @@ fn newer_launcher() -> Option<Release> {
     ))
 }
 
+/// For a release GitHub listed: there is nothing to ask the index about.
+fn no_pin(tag: &str) -> Option<String> {
+    panic!("asked the index about {tag}")
+}
+
 #[test]
 fn an_update_offer_requires_a_signed_manifest_for_its_platform() {
     use sunrise_launcher_release_verify::{launcher_message, sha256_hex, sums_file, SigningKey};
@@ -107,35 +112,43 @@ fn an_update_offer_requires_a_signed_manifest_for_its_platform() {
         ))
     };
     assert_eq!(
-        signed_launcher_offer(&list, asset, &keys, signed)
+        signed_launcher_offer(&list, asset, &keys, signed, no_pin)
             .unwrap()
             .unwrap()
             .tag,
         tag
     );
     for invalid in [None, Some(sums.as_bytes().to_vec())] {
-        let error = signed_launcher_offer(&list, asset, &keys, |url| {
-            Ok(if url.ends_with(".sig") {
-                invalid.clone()
-            } else {
-                Some(sums.as_bytes().to_vec())
-            })
-        })
+        let error = signed_launcher_offer(
+            &list,
+            asset,
+            &keys,
+            |url| {
+                Ok(if url.ends_with(".sig") {
+                    invalid.clone()
+                } else {
+                    Some(sums.as_bytes().to_vec())
+                })
+            },
+            no_pin,
+        )
         .unwrap_err();
         assert!(matches!(error, LauncherCheckError::Rejected { tag: ref seen, .. } if seen == tag));
         assert_eq!(serde_json::to_value(&error).unwrap(), error.message());
     }
     assert_eq!(
-        signed_launcher_offer(&list, asset, &keys, |_| Err("offline".into())).unwrap_err(),
+        signed_launcher_offer(&list, asset, &keys, |_| Err("offline".into()), no_pin).unwrap_err(),
         LauncherCheckError::Unavailable("offline".into()),
     );
-    assert!(
-        signed_launcher_offer(&list, "different-platform.tar.gz", &keys, |_| panic!(
-            "no manifest needed"
-        ))
-        .unwrap()
-        .is_none()
-    );
+    assert!(signed_launcher_offer(
+        &list,
+        "different-platform.tar.gz",
+        &keys,
+        |_| panic!("no manifest needed"),
+        no_pin
+    )
+    .unwrap()
+    .is_none());
 }
 
 #[test]
@@ -155,16 +168,88 @@ fn staging_distinguishes_a_missing_manifest_from_an_unavailable_feed() {
         indexed: None,
     };
     let no_progress = |_| panic!("an unverified release must not begin downloading");
-    let rejected = stage_update_with(&release, no_progress, |_| Ok(None)).unwrap_err();
+    let rejected = stage_update_with(&release, no_progress, &[], |_| Ok(None), no_pin).unwrap_err();
     assert!(
         matches!(rejected, StageUpdateError::Check(LauncherCheckError::Rejected { tag: rejected, .. }) if rejected == tag)
     );
-    let offline = stage_update_with(&release, no_progress, |_| Err("offline".into())).unwrap_err();
+    let offline = stage_update_with(
+        &release,
+        no_progress,
+        &[],
+        |_| Err("offline".into()),
+        no_pin,
+    )
+    .unwrap_err();
     assert!(matches!(
         &offline,
         StageUpdateError::Check(LauncherCheckError::Unavailable(_))
     ));
     assert_eq!(String::from(offline), "offline");
+}
+
+#[test]
+fn staging_refuses_checksums_the_index_does_not_name_as_a_passing_state() {
+    use sunrise_launcher_release_verify::{launcher_message, sha256_hex, sums_file, SigningKey};
+    let Some(asset) = launcher_asset() else {
+        return;
+    };
+    let mut release = newer_launcher().unwrap();
+    let (key, _) = SigningKey::generate().unwrap();
+    let sums = sums_file(&[(asset.into(), sha256_hex(b"launcher"))]);
+    let signature = key.sign_bytes(&launcher_message(&release.tag, sums.as_bytes()));
+    let digest = sha256_hex(sums.as_bytes());
+    release.indexed = Some(sunrise_launcher_domain::IndexedBuild {
+        sums: "0".repeat(64),
+        sdk: sunrise_launcher_domain::IndexedSdk::Absent,
+    });
+    let check = |release: &Release, current: Option<&str>| {
+        let asked = std::cell::Cell::new(0);
+        let fetch = |url: &str| {
+            let file = if url.ends_with(".sig") {
+                &signature
+            } else {
+                &sums
+            };
+            Ok(Some(file.clone().into_bytes()))
+        };
+        let answer = launcher_offer_digest(release, asset, &[key.public()], fetch, |tag| {
+            assert_eq!(tag, release.tag);
+            asked.set(asked.get() + 1);
+            current.map(str::to_owned)
+        });
+        (answer, asked.get())
+    };
+    assert_eq!(
+        check(&release, Some(&digest)),
+        (Ok(sha256_hex(b"launcher")), 1)
+    );
+    for current in [None, Some("1")] {
+        let (answer, asked) = check(&release, current);
+        assert!(matches!(answer, Err(LauncherCheckError::Unavailable(_))));
+        assert_eq!(asked, 1);
+    }
+    let staged = stage_update_with(
+        &release,
+        |_| panic!("nothing may be downloaded"),
+        &[key.public()],
+        |url| {
+            let file = if url.ends_with(".sig") {
+                &signature
+            } else {
+                &sums
+            };
+            Ok(Some(file.clone().into_bytes()))
+        },
+        |_| None,
+    );
+    let error = staged.unwrap_err();
+    assert!(matches!(
+        error,
+        StageUpdateError::Check(LauncherCheckError::Unavailable(_))
+    ));
+    assert!(String::from(error).contains("Try again in a few minutes"));
+    release.indexed.as_mut().unwrap().sums = digest;
+    assert_eq!(check(&release, None), (Ok(sha256_hex(b"launcher")), 0));
 }
 
 #[test]

@@ -1,157 +1,13 @@
+use super::testing::{with, Origin, Served, World, NOW, SAMPLE};
 use super::*;
 use serde_json::{json, Value};
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 use std::collections::VecDeque;
 use sunrise_launcher_domain::{IndexedBuild, IndexedSdk};
 use sunrise_launcher_release_verify::SigningKey;
 
-const SAMPLE: &str =
-    include_str!("../../../crates/release-verify/tests/release-index/release-index.json");
-const NOW: u64 = 1_800_000_000;
 const PREFER: CachePolicy = CachePolicy::PreferCache;
 const REVALIDATE: CachePolicy = CachePolicy::Revalidate;
-
-/// Where a loaded index came from, as the log tells it.
-#[derive(Debug, PartialEq, Eq)]
-enum Origin {
-    Fresh,
-    Saved,
-}
-
-/// What the server holds during one attempt.
-enum Served {
-    Files(Vec<u8>, Vec<u8>),
-    NoIndex,
-    NoSignature(Vec<u8>),
-    Offline,
-}
-
-/// A scripted server and a scratch store; any request past the script fails the test.
-struct World {
-    key: SigningKey,
-    dir: tempfile::TempDir,
-    script: RefCell<VecDeque<Served>>,
-    serving: RefCell<Option<Served>>,
-    slept: RefCell<Vec<Duration>>,
-    lines: RefCell<Vec<String>>,
-    now: Cell<u64>,
-}
-
-impl World {
-    fn new() -> Self {
-        Self {
-            key: SigningKey::generate().unwrap().0,
-            dir: tempfile::tempdir().unwrap(),
-            script: RefCell::default(),
-            serving: RefCell::default(),
-            slept: RefCell::default(),
-            lines: RefCell::default(),
-            now: Cell::new(NOW),
-        }
-    }
-
-    fn signed(&self, json: &str) -> Served {
-        let signature = self.key.sign_index(json.as_bytes());
-        Served::Files(json.into(), signature.into())
-    }
-
-    fn index(&self, serial: u64) -> Served {
-        self.signed(&with(|index| index["serial"] = serial.into()))
-    }
-
-    fn badly_signed(&self, serial: u64) -> Served {
-        match (self.index(serial), self.index(serial + 1)) {
-            (Served::Files(json, _), Served::Files(_, signature)) => Served::Files(json, signature),
-            _ => unreachable!(),
-        }
-    }
-
-    fn serve(&self, script: impl IntoIterator<Item = Served>) -> &Self {
-        self.script.borrow_mut().extend(script);
-        self
-    }
-
-    fn run<T>(&self, keys: &[PublicKey], run: impl FnOnce(&Client<'_>) -> T) -> T {
-        let fetch = |file: &'static str, limit: usize| {
-            if file == index::FILE {
-                let next = self.script.borrow_mut().pop_front();
-                self.serving
-                    .replace(Some(next.expect("an unexpected request")));
-            }
-            let mut body = match self.serving.borrow().as_ref().unwrap() {
-                Served::Files(json, _) | Served::NoSignature(json) if file == index::FILE => {
-                    json.clone()
-                }
-                Served::Files(_, signature) => signature.clone(),
-                Served::NoIndex | Served::NoSignature(_) => return Err(Failure::NotFound(file)),
-                Served::Offline => return Err(Failure::Network("answered 502".into())),
-            };
-            body.truncate(limit + 1);
-            Ok(body)
-        };
-        run(&Client {
-            store: self.store(),
-            keys,
-            now: self.now.get(),
-            fetch: &fetch,
-            sleep: &|wait| self.slept.borrow_mut().push(wait),
-            log: &|line| self.lines.borrow_mut().push(line.to_owned()),
-        })
-    }
-
-    fn load(&self, policy: CachePolicy) -> Result<ReleaseIndex, LoadError> {
-        let answer = self.run(&[self.key.public()], |client| client.load(policy));
-        assert!(self.script.borrow().is_empty(), "a request was not made");
-        answer
-    }
-
-    /// The serial loaded and where it came from.
-    fn loaded(&self, policy: CachePolicy) -> (u64, Origin) {
-        let before = self.lines.borrow().len();
-        let index = self.load(policy).unwrap();
-        let lines = self.lines.borrow();
-        let mut lines = lines[before..].iter();
-        let origin = if lines.any(|line| line.contains("fallback=last-good")) {
-            Origin::Saved
-        } else {
-            Origin::Fresh
-        };
-        (index.serial, origin)
-    }
-
-    fn store(&self) -> Store {
-        Store::new(self.dir.path().join(FOLDER))
-    }
-
-    fn file(&self) -> std::path::PathBuf {
-        self.dir.path().join(FOLDER).join("last-good.json")
-    }
-
-    fn kept(&self) -> Value {
-        serde_json::from_slice(&std::fs::read(self.file()).unwrap()).unwrap()
-    }
-
-    fn tamper(&self, change: impl FnOnce(&mut Value)) {
-        let mut kept = self.kept();
-        change(&mut kept);
-        std::fs::write(self.file(), kept.to_string()).unwrap();
-    }
-
-    fn lines(&self) -> Vec<String> {
-        self.lines.take()
-    }
-
-    fn later(&self, seconds: u64) {
-        self.now.set(self.now.get() + seconds);
-    }
-}
-
-/// The sample index, changed.
-fn with(change: impl FnOnce(&mut Value)) -> String {
-    let mut index: Value = serde_json::from_str(SAMPLE).unwrap();
-    change(&mut index);
-    index.to_string()
-}
 
 fn parsed(json: &str) -> ReleaseIndex {
     let key = SigningKey::generate().unwrap().0;
@@ -215,7 +71,7 @@ fn a_missing_file_or_bad_signature_is_asked_for_once_more_after_two_seconds() {
 }
 
 #[test]
-fn every_failure_uses_the_last_good_copy_and_says_why() {
+fn every_failure_gives_its_reason_and_the_last_good_copy() {
     type Bad = fn(&World) -> Vec<Served>;
     let cases: [(&str, &str, Bad); 9] = [
         ("not-found", "release-index.json.sig answered 404", |_| {
@@ -249,27 +105,25 @@ fn every_failure_uses_the_last_good_copy_and_says_why() {
         world.loaded(PREFER);
         world.later(FRESH_SECS);
         world.serve(bad(&world));
-        assert_eq!(world.loaded(PREFER), (7, Origin::Saved), "{reason}");
-        let lines = world.lines();
-        assert_eq!(lines.len(), 1, "{lines:?}");
-        let start = format!("release-index: fallback=last-good reason={reason} serial=7 detail=\"");
-        assert!(lines[0].starts_with(&start), "{lines:?}");
-        assert!(lines[0].contains(detail), "{lines:?}");
+        let unusable = world.load(PREFER).unwrap_err();
+        assert_eq!(unusable.reason.as_str(), reason);
+        assert_eq!(unusable.serial, Some(7), "{reason}");
+        assert!(unusable.detail.contains(detail), "{unusable:?}");
+        let saved = unusable.saved.unwrap();
+        assert_eq!((saved.index.serial, saved.checked), (7, NOW));
+        // Whoever uses it logs it: here nothing did yet.
+        assert!(world.lines().is_empty());
         let kept = world.kept();
         assert_eq!(kept["serial"], 7, "{reason}");
         assert_eq!(kept["failure"], reason);
 
-        // Nothing saved: GitHub's API. A lower serial is no failure without a floor.
+        // Nothing saved. A lower serial is no failure without a floor.
         if reason != "rollback" {
             let world = World::new();
             world.serve(bad(&world));
-            let error = world.load(PREFER).unwrap_err();
-            assert_eq!(error.0.as_str(), reason);
-            let lines = world.lines();
-            assert_eq!(lines.len(), 1, "{lines:?}");
-            let start =
-                format!("release-index: fallback=github-api reason={reason} serial=- detail=\"");
-            assert!(lines[0].starts_with(&start), "{lines:?}");
+            let unusable = world.load(PREFER).unwrap_err();
+            assert_eq!(unusable.reason.as_str(), reason);
+            assert!(unusable.saved.is_none() && unusable.serial.is_none());
         }
     }
 }
@@ -306,7 +160,7 @@ fn the_highest_serial_outlives_the_copy_and_never_goes_down() {
     assert_eq!(world.loaded(REVALIDATE), (9, Origin::Fresh));
     world.tamper(|kept| kept["json"] = "".into());
     world.serve([world.index(8)]);
-    assert_eq!(world.load(REVALIDATE).unwrap_err().0, Reason::Rollback);
+    assert_eq!(world.load(REVALIDATE).unwrap_err().reason, Reason::Rollback);
     assert_eq!(world.kept()["serial"], 9);
 }
 
@@ -320,22 +174,18 @@ fn a_changed_copy_is_dropped_but_its_serial_is_kept() {
         kept["json"] = json.into();
     });
     world.serve([Served::Offline]);
-    assert_eq!(world.load(PREFER).unwrap_err().0, Reason::Network);
+    assert_eq!(world.load(PREFER).unwrap_err().reason, Reason::Network);
     let lines = world.lines();
-    assert_eq!(lines.len(), 2, "{lines:?}");
+    assert_eq!(lines.len(), 1, "{lines:?}");
     assert!(
         lines[0].starts_with("release-index: fallback=none reason=bad-signature serial=7"),
         "{lines:?}"
     );
     assert!(lines[0].contains("dropped the saved copy"), "{lines:?}");
-    assert!(
-        lines[1].starts_with("release-index: fallback=github-api reason=network serial=7"),
-        "{lines:?}"
-    );
     let kept = world.kept();
     assert_eq!((&kept["json"], &kept["serial"]), (&json!(""), &json!(7)));
     world.serve([world.index(6)]);
-    assert_eq!(world.load(REVALIDATE).unwrap_err().0, Reason::Rollback);
+    assert_eq!(world.load(REVALIDATE).unwrap_err().reason, Reason::Rollback);
 }
 
 #[test]
@@ -346,7 +196,7 @@ fn the_saved_copy_is_checked_with_the_current_keys() {
     let other = SigningKey::generate().unwrap().0;
     world.serve([Served::Offline]);
     let answer = world.run(&[other.public()], |client| client.load(PREFER));
-    assert_eq!(answer.unwrap_err().0, Reason::Network);
+    assert_eq!(answer.unwrap_err().reason, Reason::Network);
 }
 
 #[test]
@@ -366,7 +216,7 @@ fn a_damaged_store_is_said_and_replaced() {
     world.loaded(PREFER);
     world.tamper(|kept| kept["checked"] = "soon".into());
     world.serve([world.index(6)]);
-    assert_eq!(world.load(PREFER).unwrap_err().0, Reason::Rollback);
+    assert_eq!(world.load(PREFER).unwrap_err().reason, Reason::Rollback);
     let lines = world.lines();
     assert!(
         lines[0].starts_with("release-index: fallback=none reason=store serial=7"),
@@ -385,13 +235,8 @@ fn an_unreadable_store_accepts_no_index() {
     let world = World::new();
     std::fs::create_dir_all(world.file()).unwrap();
     // No request is scripted: without the floor, no answer could be accepted.
-    assert_eq!(world.load(PREFER).unwrap_err().0, Reason::Store);
-    let lines = world.lines();
-    assert_eq!(lines.len(), 1);
-    assert!(
-        lines[0].starts_with("release-index: fallback=github-api reason=store serial=-"),
-        "{lines:?}"
-    );
+    let unusable = world.load(PREFER).unwrap_err();
+    assert_eq!((unusable.reason, unusable.serial), (Reason::Store, None));
 }
 
 #[test]
@@ -414,18 +259,14 @@ fn a_failed_attempt_is_not_repeated_until_it_is_old() {
     let world = World::new();
     world.serve([Served::Offline]);
     assert!(world.load(PREFER).is_err());
-    world.lines();
     world.later(FRESH_SECS - 1);
-    assert_eq!(world.load(PREFER).unwrap_err().0, Reason::Network);
-    let lines = world.lines();
-    assert_eq!(lines.len(), 1);
+    let unusable = world.load(PREFER).unwrap_err();
+    assert_eq!(unusable.reason, Reason::Network);
     assert!(
-        lines[0].starts_with("release-index: fallback=github-api reason=network"),
-        "{lines:?}"
-    );
-    assert!(
-        lines[0].contains("the last attempt failed 299 s ago"),
-        "{lines:?}"
+        unusable
+            .detail
+            .contains("the last attempt failed 299 s ago"),
+        "{unusable:?}"
     );
     // A manual check asks anyway, and its success ends the wait.
     world.serve([world.index(7)]);
@@ -471,9 +312,9 @@ fn a_newer_index_accepted_meanwhile_is_not_replaced() {
         log: &|line| world.lines.borrow_mut().push(line.to_owned()),
     }
     .load(REVALIDATE)
-    .unwrap();
-    assert_eq!(loaded.serial, 9);
-    assert!(world.lines()[0].contains("fallback=last-good reason=rollback serial=9"));
+    .unwrap_err();
+    assert_eq!(loaded.reason, Reason::Rollback);
+    assert_eq!(loaded.saved.unwrap().index.serial, 9);
     assert_eq!(world.kept()["serial"], 9);
 }
 
@@ -492,23 +333,91 @@ fn a_store_shared_by_many_threads_keeps_the_highest_serial() {
 }
 
 #[test]
-fn a_fresh_only_read_never_gives_the_saved_copy() {
+fn current_sums_come_only_from_an_index_read_now() {
     let world = World::new();
-    world.serve([world.index(7)]);
-    world.loaded(PREFER);
-    let keys = [world.key.public()];
-    world.serve([Served::Offline]);
-    let answer = world.run(&keys, |client| client.load_fresh(Fallback::Nothing));
-    assert_eq!(answer.unwrap_err().0, Reason::Network);
-    let lines = world.lines();
-    assert_eq!(lines.len(), 1);
-    assert!(
-        lines[0].starts_with("release-index: fallback=none reason=network serial=7"),
-        "{lines:?}"
+    let (nightly, launcher) = ("c".repeat(64), "d".repeat(64));
+    let first = parsed(SAMPLE);
+    let build = first.lines[0].nightly.builds[0].build.clone();
+    let changed = with(|index| {
+        index["lines"][0]["nightly"]["builds"][0]["sums"] = nightly.clone().into();
+        index["launcher"]["releases"][0]["sums"] = launcher.clone().into();
+    });
+    let game = || world.online(|client| client.current_sums("nightly", &build));
+    let own = || world.online(|client| client.current_launcher_sums("v1.5.0"));
+    world.serve([world.signed(SAMPLE)]);
+    assert_eq!(game(), Some(first.lines[0].nightly.builds[0].sums.clone()));
+    // The copy is seconds old, and still not what is asked.
+    world.serve([world.signed(&changed)]);
+    assert_eq!(game(), Some(nightly));
+    world.serve([world.signed(&changed)]);
+    assert_eq!(own(), Some(launcher));
+    assert!(world.lines().is_empty());
+    for ask in [&game as &dyn Fn() -> Option<String>, &own] {
+        world.serve([Served::Offline]);
+        assert_eq!(ask(), None);
+        let lines = world.lines();
+        assert_eq!(lines.len(), 1);
+        assert!(
+            lines[0].starts_with("release-index: fallback=none reason=network"),
+            "{lines:?}"
+        );
+    }
+}
+
+#[test]
+fn a_copy_stands_in_for_a_day_and_only_for_an_index_out_of_reach() {
+    let unusable = |reason, checked| Unusable {
+        reason,
+        serial: None,
+        detail: String::new(),
+        saved: Some(Box::new(SavedIndex {
+            index: parsed(SAMPLE),
+            checked,
+        })),
+    };
+    let world = World::new();
+    let stands_in =
+        |reason, checked| world.online(|client| client.stands_in(&unusable(reason, checked)));
+    for reason in [Reason::Network, Reason::NotFound, Reason::Store] {
+        assert!(stands_in(reason, NOW - BRIEF_SECS + 1));
+        assert!(!stands_in(reason, NOW - BRIEF_SECS));
+        assert!(!stands_in(reason, NOW + 1), "saved in the future");
+    }
+    for reason in [
+        Reason::BadSignature,
+        Reason::TooLarge,
+        Reason::Malformed,
+        Reason::WrongKind,
+        Reason::WrongRepository,
+        Reason::UnsupportedSchema,
+        Reason::Rollback,
+    ] {
+        assert!(!stands_in(reason, NOW), "{reason:?}");
+    }
+}
+
+#[test]
+fn withheld_game_releases_are_logged_on_one_line() {
+    let log = |withheld: Value, more: u64| {
+        let index = parsed(&with(|index| {
+            index["withheld"] = withheld;
+            index["withheld_more"] = more.into();
+        }));
+        let world = World::new();
+        world.online(|client| client.game_rows(&index));
+        world.lines()
+    };
+    let held = json!([
+        {"tag": "nightly-26.4", "reason": "asset-mismatch"},
+        {"tag": "launcher@1.6.0", "reason": "mirror-mismatch"},
+        {"tag": "sdk-1", "reason": "bad-metadata"},
+    ]);
+    assert_eq!(
+        log(held.clone(), 2),
+        ["release-index: withheld=\"nightly-26.4:asset-mismatch,sdk-1:bad-metadata\" more=2"]
     );
-    world.serve([world.index(8)]);
-    let answer = world.run(&keys, |client| client.load_fresh(Fallback::Nothing));
-    assert_eq!(answer.unwrap().serial, 8);
+    assert!(log(json!([held[1]]), 0).is_empty());
+    assert!(log(json!([]), 0).is_empty());
 }
 
 #[test]
@@ -622,7 +531,7 @@ fn sdk_targets_need_the_runtime_and_the_programs_of_the_same_sdk() {
     ];
     for change in refused {
         let (offered, too_new) = sdk(change);
-        assert_eq!(targets(&offered), [""; 0]);
+        assert_eq!(offered, IndexedSdk::NeedsNewerLauncher);
         assert_eq!(too_new, ["nightly"]);
     }
     let (legacy, too_new) = sdk(|build, _| build["release"] = Value::Null);
@@ -636,6 +545,7 @@ fn launcher_rows_are_the_mirrored_releases_under_their_own_tags() {
         index["launcher"]["releases"][1]["mirror"]["repository"] = "someone/else".into();
     }));
     let rows = launcher_rows(&index);
+    assert_eq!(indexed(&rows[0]).sums, index.launcher.releases[0].sums);
     let mirrored = index
         .launcher
         .releases
@@ -661,7 +571,7 @@ fn sums_need_both_the_published_tag_and_the_build() {
 }
 
 #[test]
-fn a_download_stops_just_past_the_limit_and_tells_a_missing_file_apart() {
+fn a_download_is_tried_once_and_stops_just_past_the_limit() {
     use std::io::{Read, Write};
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let origin = format!("http://{}", listener.local_addr().unwrap());
@@ -669,7 +579,7 @@ fn a_download_stops_just_past_the_limit_and_tells_a_missing_file_apart() {
         let answers = [
             "HTTP/1.1 200 OK\r\nContent-Length: 9\r\nConnection: close\r\n\r\n123456789",
             "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-            "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
         ];
         answers.map(|answer| {
             let (mut stream, _) = listener.accept().unwrap();
@@ -689,7 +599,8 @@ fn a_download_stops_just_past_the_limit_and_tells_a_missing_file_apart() {
     assert_eq!(missing.unwrap_err().reason(), Reason::NotFound);
     let refused = refused.unwrap_err();
     assert_eq!(refused.reason(), Reason::Network);
-    assert_eq!(refused.detail(), "HTTP 403");
+    // A second attempt would find the server gone, not its 503.
+    assert_eq!(refused.detail(), "HTTP 503");
     let requests = server.join().unwrap();
     assert_eq!(
         requests[0],

@@ -46,6 +46,8 @@ pub enum IndexedSdk {
     Absent,
     /// The client targets this build can be installed for from its SDK.
     Targets(Vec<String>),
+    /// Its SDK installs only with a newer launcher; the release itself says which.
+    NeedsNewerLauncher,
     /// The index's SDK is not the one this build names (macOS is attaching): ask the release.
     Unresolved,
 }

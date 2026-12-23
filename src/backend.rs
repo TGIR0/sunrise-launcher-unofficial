@@ -607,12 +607,7 @@ fn install_explicit_tag_from(
     install: impl FnOnce(&Release) -> Result<InstallOutcome, String>,
 ) -> Result<String, String> {
     let (candidates, target) = game_releases_candidates(list, settings);
-    let mut release = release_selection::by_tag(&candidates, tag)
-        .cloned()
-        .or_else(|| {
-            let (exact, _) = exact_game_releases_candidates(list, settings);
-            release_selection::by_tag(&exact, tag).cloned()
-        })
+    let mut release = explicit_candidate(list, tag, settings)
         .ok_or_else(|| crate::i18n::trf("No Sunrise release is tagged {tag}.", &[("tag", tag)]))?;
     if let Some(target) = target {
         check_sdk_offer_strict(&mut release, target, base, keys)?;

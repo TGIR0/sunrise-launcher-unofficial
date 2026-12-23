@@ -89,7 +89,7 @@ impl Launcher {
         )
     }
 
-    /// The release to download for the Sunrise version `tag`, when it isn't installed.
+    /// The listed release to download for `tag`, when it isn't installed. An unlisted one can still exist: `FirstBuild::choose`.
     pub(super) fn release_to_install(&self, tag: &str) -> Option<Release> {
         let Load::Ready(releases) = &self.releases else {
             return None;

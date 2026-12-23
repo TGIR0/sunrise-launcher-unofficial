@@ -96,13 +96,22 @@ impl serde::Serialize for LauncherCheckError {
     }
 }
 
+/// What a launcher release's verified `SHA256SUMS` says.
+#[derive(Debug, PartialEq, Eq)]
+pub struct LauncherDigest {
+    /// The asset's SHA-256.
+    pub asset: String,
+    /// The SHA-256 of `SHA256SUMS` itself.
+    pub sums: String,
+}
+
 /// The signed SHA-256 of `asset` in this launcher's own release `tag` ([`LAUNCHER_REPO`]), signed for the launcher's releases only ([`sunrise_launcher_release_verify::launcher_message`]), or why the update must be refused.
 pub fn launcher_digest(
     tag: &str,
     asset: &str,
     keys: &[PublicKey],
     fetch: impl Fn(&str) -> Result<Option<Vec<u8>>, String>,
-) -> Result<String, LauncherCheckError> {
+) -> Result<LauncherDigest, LauncherCheckError> {
     let sums =
         fetch(&asset_url_in(LAUNCHER_REPO, tag, SUMS)).map_err(LauncherCheckError::Unavailable)?;
     let signature = fetch(&asset_url_in(LAUNCHER_REPO, tag, SIGNATURE))
@@ -115,6 +124,10 @@ pub fn launcher_digest(
         signature.as_deref(),
         keys,
     )
+    .map(|asset| LauncherDigest {
+        asset,
+        sums: sunrise_launcher_release_verify::sha256_hex(sums.as_deref().unwrap_or_default()),
+    })
     .map_err(|reason| LauncherCheckError::Rejected {
         tag: tag.to_owned(),
         reason,

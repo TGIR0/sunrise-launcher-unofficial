@@ -6,7 +6,7 @@ use super::{
 use crate::{
     backend::{
         self,
-        installation::{exact_pins_for, BoundVariant, GameDownload, GameProof, ReleasePins},
+        installation::{BoundVariant, GameDownload, GameProof, ReleasePins},
     },
     native_mods,
     process::leases::ProfileHandoff,
@@ -690,66 +690,6 @@ impl Profile {
         };
         Ok(FirstAttempt { home, bound, stage })
     }
-
-    fn prove_and_install_download(
-        &mut self,
-        home: &Path,
-        bound: &mut Bound,
-        pins: Option<ReleasePins>,
-        progress: impl Fn(f32),
-    ) -> Result<(), super::StartError> {
-        let Selection::Download { archive } = &bound.selection else {
-            return Ok(());
-        };
-        let mut recovered = None;
-        if bound.proof.is_none() {
-            // A restarted Play kept its selection, not what the release list said about it.
-            let pins = pins
-                .or_else(|| exact_pins_for(archive.source(), &bound.base))
-                .unwrap_or_default();
-            let proof = match archive.prove_cancellable(&bound.base, &pins, None) {
-                Ok(proof) => proof,
-                Err(error) => {
-                    let Some((dated, mut dated_pins)) =
-                        dated_nightly_recovery(archive, &bound.base)
-                    else {
-                        return Err(error.into());
-                    };
-                    dated_pins.commit = pins.commit.or(dated_pins.commit);
-                    let proof = dated.prove_cancellable(&bound.base, &dated_pins, None)?;
-                    recovered = Some(dated);
-                    proof
-                }
-            };
-            let _references = ReferencePublication::begin(home)?;
-            self.0
-                .prove_bootstrap(|_| serde_json::to_value(&proof).map_err(|e| e.to_string()))?;
-            bound.proof = Some(proof);
-        }
-        let proof = bound.proof.as_ref().expect("saved download proof");
-        let installer = recovered.as_ref().unwrap_or(archive);
-        if let Err(error) = installer.install(&bound.base, proof, &progress) {
-            if recovered.is_none() {
-                if let Some((dated, _)) = dated_nightly_recovery(archive, &bound.base) {
-                    dated.install(&bound.base, proof, &progress)?;
-                    return Ok(());
-                }
-            }
-            return Err(error.into());
-        }
-        Ok(())
-    }
-}
-
-fn dated_nightly_recovery(
-    archive: &GameDownload,
-    tag: &str,
-) -> Option<(GameDownload, ReleasePins)> {
-    let release =
-        backend::exact_dated_nightly(archive.source(), tag, archive.file(), archive.requested())?;
-    let dated_source = release.nightly.as_deref()?;
-    let download = archive.with_dated_source(dated_source, tag).ok()?;
-    Some((download, ReleasePins::of(&release)))
 }
 
 fn profile_identity() -> Result<[u8; 16], String> {
@@ -982,6 +922,8 @@ pub(super) fn game_lock(home: &Path) -> Result<HomeLockGuard, String> {
     lock_home(home).map_err(|e| at(home, e))
 }
 
+mod choose;
+mod download;
 mod edits;
 pub(crate) use edits::{
     changed_files, copy_install_inputs, CandidateImage, Edit, SwitchPublication,

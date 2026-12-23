@@ -20,7 +20,7 @@ impl ReleasePins {
 }
 
 /// Requires `actual`, a verified `SHA256SUMS`, to be the `pinned` one or the one `refresh` reports now.
-pub(super) fn check_sums(
+pub(in crate::backend) fn check_sums(
     tag: &str,
     pinned: Option<&str>,
     actual: &str,

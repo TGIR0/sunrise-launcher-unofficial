@@ -527,16 +527,8 @@ impl Launcher {
             .start_with_recovery(
                 recovery,
                 || {
-                    if let Some(tag) = target
-                        .as_deref()
-                        .filter(|tag| backend::installed().iter().any(|found| found == tag))
-                    {
-                        FirstBuild::installed(tag)
-                    } else if let Some(release) = release {
-                        FirstBuild::download(&release)
-                    } else {
-                        Err(absent)
-                    }
+                    FirstBuild::choose(&instance, target.as_deref(), release.as_ref(), absent)
+                        .map_err(Into::into)
                 },
                 |cmd| {
                     intent.destination.apply(cmd)?;

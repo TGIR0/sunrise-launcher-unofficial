@@ -13,26 +13,55 @@ use sunrise_launcher_release_verify::{
     trusted_keys_for, PublicKey,
 };
 
+pub(crate) use rows::launcher as launcher_rows;
+
 mod rows;
 mod store;
+#[cfg(test)]
+pub(crate) mod testing;
 
 /// Its folder in the launcher's data folder.
 const FOLDER: &str = "release-index";
+/// How long the last good copy stands in for an index that is only out of reach.
+const BRIEF_SECS: u64 = 24 * 60 * 60;
 /// Each asset is briefly absent while the publisher renames it into place, and its signature can
 /// be from a moment before.
 const RETRY_WAIT: Duration = Duration::from_secs(2);
 
-/// No index can be used. The log already says why, and what is used instead.
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) struct LoadError(Reason);
-
-impl std::fmt::Display for LoadError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "the release index can't be used: {}", self.0.as_str())
-    }
+/// The current index can't be used. Whoever chooses what to use instead says so with [`Client::say`].
+#[derive(Debug)]
+pub(crate) struct Unusable {
+    reason: Reason,
+    /// The highest serial accepted.
+    serial: Option<u64>,
+    detail: String,
+    /// The last good index, which may be long out of date.
+    pub(crate) saved: Option<Box<SavedIndex>>,
 }
 
-impl std::error::Error for LoadError {}
+#[derive(Debug)]
+pub(crate) struct SavedIndex {
+    pub(crate) index: ReleaseIndex,
+    /// When it was last the current index (Unix seconds).
+    pub(crate) checked: u64,
+}
+
+impl Unusable {
+    fn new(failure: &Failure, serial: Option<u64>) -> Self {
+        Self {
+            reason: failure.reason(),
+            serial,
+            detail: failure.detail(),
+            saved: None,
+        }
+    }
+
+    /// Adds why GitHub's API couldn't answer either.
+    pub(crate) fn api_failed(&mut self, error: &str) {
+        let error = crate::launcher_log::safe_error(error);
+        self.detail.push_str(&format!("; GitHub's API: {error}"));
+    }
+}
 
 /// What is used when the current index can't be.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -53,42 +82,15 @@ impl Fallback {
     }
 }
 
-/// The index, from the network, or the saved copy while it is less than [`FRESH_SECS`] old.
-/// [`CachePolicy::Revalidate`] always asks the network; with either policy an unusable answer
-/// falls back to the last good copy, logged. On an error the caller reads GitHub's API, which is
-/// what the log says.
-pub(crate) fn load(policy: CachePolicy) -> Result<ReleaseIndex, LoadError> {
-    online(|client| client.load(policy))
-}
-
-/// The index as the network gives it now, never a saved copy. `otherwise` is what the caller
-/// turns to on an error, for the log.
-pub(crate) fn load_fresh(otherwise: Fallback) -> Result<ReleaseIndex, LoadError> {
-    online(|client| client.load_fresh(otherwise))
-}
-
-/// The game's builds in `index`, shaped as GitHub's release list, plus `indexed`.
-pub(crate) fn game_rows(index: &ReleaseIndex) -> Vec<serde_json::Value> {
-    let (rows, too_new) = rows::game(index, rows::this_launcher().as_ref());
-    if !too_new.is_empty() {
-        crate::elog!(
-            "release-index: sdk-offers=withheld reason=launcher-too-old builds={}",
-            too_new.join(",")
-        );
-    }
-    rows
-}
-
-/// This launcher's releases in `index`, shaped as the launcher repository's release list.
-pub(crate) fn launcher_rows(index: &ReleaseIndex) -> Vec<serde_json::Value> {
-    rows::launcher(index)
-}
-
 /// The SHA-256 the current index gives for the `SHA256SUMS` of build `tag` published under `source`,
 /// after asking for the index again: a saved one can be older than a release that just changed.
 pub(crate) fn current_sums(source: &str, tag: &str) -> Option<String> {
-    let index = load_fresh(Fallback::Nothing).ok()?;
-    rows::sums(&index, source, tag)
+    online(|client| client.current_sums(source, tag))
+}
+
+/// [`current_sums`] for the launcher's own release `tag`.
+pub(crate) fn current_launcher_sums(tag: &str) -> Option<String> {
+    online(|client| client.current_launcher_sums(tag))
 }
 
 /// Why the current index can't be used, as the log names it.
@@ -108,6 +110,11 @@ enum Reason {
 }
 
 impl Reason {
+    /// Whether the index itself may be as good as ever.
+    fn is_transient(self) -> bool {
+        matches!(self, Self::NotFound | Self::Network | Self::Store)
+    }
+
     fn as_str(self) -> &'static str {
         match self {
             Self::NotFound => "not-found",
@@ -184,11 +191,16 @@ fn diagnostic(fallback: Fallback, reason: Reason, serial: Option<u64>, detail: &
     )
 }
 
-/// One of the index's files over the network, at most a byte over `limit`: enough to refuse it as too large.
+/// One of the index's files over the network, at most a byte over `limit`: enough to refuse it as
+/// too large. One attempt: with a stand-in at hand, waiting out a lost connection helps nobody.
 fn download(file: &'static str, limit: usize) -> Result<Vec<u8>, Failure> {
-    let response = http::get_unless_missing(&crate::signed::asset_url(index::TAG, file))
-        .map_err(Failure::Network)?
-        .ok_or(Failure::NotFound(file))?;
+    let url = crate::signed::asset_url(index::TAG, file);
+    let agent = http::agent(&url).map_err(Failure::Network)?;
+    let response = agent.get(&url).call().map_err(|error| match error {
+        ureq::Error::Status(404, _) => Failure::NotFound(file),
+        ureq::Error::Status(code, _) => Failure::Network(format!("{file} answered {code}")),
+        ureq::Error::Transport(error) => Failure::Network(error.kind().to_string()),
+    })?;
     let mut body = Vec::new();
     response
         .into_reader()
@@ -198,7 +210,7 @@ fn download(file: &'static str, limit: usize) -> Result<Vec<u8>, Failure> {
     Ok(body)
 }
 
-fn online<T>(run: impl FnOnce(&Client<'_>) -> T) -> T {
+pub(crate) fn online<T>(run: impl FnOnce(&Client<'_>) -> T) -> T {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |since| since.as_secs());
@@ -213,7 +225,7 @@ fn online<T>(run: impl FnOnce(&Client<'_>) -> T) -> T {
 }
 
 /// Reads the index with everything outside it passed in.
-struct Client<'a> {
+pub(crate) struct Client<'a> {
     store: Store,
     keys: &'a [PublicKey],
     /// Unix seconds.
@@ -235,10 +247,27 @@ struct Saved {
     failure: Option<Reason>,
 }
 
+impl Saved {
+    fn instead_of(self, reason: Reason, detail: String) -> Unusable {
+        let checked = self.checked;
+        Unusable {
+            reason,
+            serial: self.floor,
+            detail,
+            saved: self
+                .index
+                .map(|index| Box::new(SavedIndex { index, checked })),
+        }
+    }
+}
+
 impl Client<'_> {
-    fn load(&self, policy: CachePolicy) -> Result<ReleaseIndex, LoadError> {
-        let mut saved = self.saved(Fallback::GithubApi)?;
-        if policy == CachePolicy::PreferCache {
+    /// The current index: from the network, or confirmed by it less than [`FRESH_SECS`] ago.
+    /// [`CachePolicy::Revalidate`] always asks. Anything else is [`Unusable`], a good saved copy
+    /// included, so an old index is never taken for the current one.
+    pub(crate) fn load(&self, policy: CachePolicy) -> Result<ReleaseIndex, Unusable> {
+        let mut saved = self.saved()?;
+        if policy != CachePolicy::Revalidate {
             if self.recent(saved.checked) {
                 if let Some(index) = saved.index.take() {
                     return Ok(index);
@@ -247,60 +276,85 @@ impl Client<'_> {
             if let Some(reason) = saved.failure.filter(|_| self.recent(saved.attempted)) {
                 let ago = self.now - saved.attempted;
                 let detail = format!("not asked again: the last attempt failed {ago} s ago");
-                return self.fall_back(saved, reason, &detail);
+                return Err(saved.instead_of(reason, detail));
             }
         }
         self.refresh(&mut saved)
-            .or_else(|failure| self.fall_back(saved, failure.reason(), &failure.detail()))
+            .map_err(|failure| saved.instead_of(failure.reason(), failure.detail()))
     }
 
-    fn load_fresh(&self, otherwise: Fallback) -> Result<ReleaseIndex, LoadError> {
-        let mut saved = self.saved(otherwise)?;
-        self.refresh(&mut saved).map_err(|failure| {
-            self.say(otherwise, &failure, saved.floor);
-            LoadError(failure.reason())
-        })
+    /// Whether the saved copy is as good as asking GitHub's API: it is under [`BRIEF_SECS`] old and
+    /// the index is only out of reach, not replaced by one this launcher refuses.
+    pub(crate) fn stands_in(&self, unusable: &Unusable) -> bool {
+        unusable.reason.is_transient()
+            && unusable
+                .saved
+                .as_ref()
+                .is_some_and(|saved| self.within(saved.checked, BRIEF_SECS))
+    }
+
+    /// Logs what is used in place of the current index.
+    pub(crate) fn say(&self, fallback: Fallback, unusable: &Unusable) {
+        (self.log)(&diagnostic(
+            fallback,
+            unusable.reason,
+            unusable.serial,
+            &unusable.detail,
+        ));
+    }
+
+    /// The game's builds in `index`, shaped as GitHub's release list, plus `indexed`.
+    pub(crate) fn game_rows(&self, index: &ReleaseIndex) -> Vec<serde_json::Value> {
+        let (rows, too_new) = rows::game(index, rows::this_launcher().as_ref());
+        if !too_new.is_empty() {
+            (self.log)(&format!(
+                "release-index: sdk-offers=withheld reason=launcher-too-old builds={}",
+                too_new.join(",")
+            ));
+        }
+        if let Some(withheld) = rows::withheld(index) {
+            (self.log)(&withheld);
+        }
+        rows
+    }
+
+    pub(crate) fn current_sums(&self, source: &str, tag: &str) -> Option<String> {
+        rows::sums(&self.current()?, source, tag)
+    }
+
+    pub(crate) fn current_launcher_sums(&self, tag: &str) -> Option<String> {
+        rows::launcher_sums(&self.current()?, tag)
+    }
+
+    /// The index as the network gives it now, or None, logged.
+    fn current(&self) -> Option<ReleaseIndex> {
+        self.load(CachePolicy::Revalidate)
+            .map_err(|unusable| self.say(Fallback::Nothing, &unusable))
+            .ok()
     }
 
     /// Whether `at` is less than [`FRESH_SECS`] ago. A time later than now (the clock was set back) isn't.
     fn recent(&self, at: u64) -> bool {
-        self.now.checked_sub(at).is_some_and(|ago| ago < FRESH_SECS)
+        self.within(at, FRESH_SECS)
     }
 
-    fn say(&self, fallback: Fallback, failure: &Failure, serial: Option<u64>) {
-        (self.log)(&diagnostic(
-            fallback,
-            failure.reason(),
-            serial,
-            &failure.detail(),
-        ));
+    fn within(&self, at: u64, seconds: u64) -> bool {
+        self.now.checked_sub(at).is_some_and(|ago| ago < seconds)
     }
 
-    fn fall_back(
-        &self,
-        saved: Saved,
-        reason: Reason,
-        detail: &str,
-    ) -> Result<ReleaseIndex, LoadError> {
-        let (fallback, answer) = match saved.index {
-            Some(index) => (Fallback::LastGood, Ok(index)),
-            None => (Fallback::GithubApi, Err(LoadError(reason))),
-        };
-        (self.log)(&diagnostic(fallback, reason, saved.floor, detail));
-        answer
+    /// Logs a failure nothing stands in for: the store's own, or a dropped copy.
+    fn note(&self, failure: &Failure, serial: Option<u64>) {
+        self.say(Fallback::Nothing, &Unusable::new(failure, serial));
     }
 
-    /// What is on disk. When it can't be read the floor is unknown, so no index can be accepted:
-    /// that is an error, and `otherwise` is what the caller turns to.
-    fn saved(&self, otherwise: Fallback) -> Result<Saved, LoadError> {
-        let (kept, damaged) = self.store.read().map_err(|error| {
-            let failure = Failure::Store(error.into());
-            self.say(otherwise, &failure, None);
-            LoadError(failure.reason())
-        })?;
+    /// What is on disk. When it can't be read the floor is unknown, so no index can be accepted.
+    fn saved(&self) -> Result<Saved, Unusable> {
+        let (kept, damaged) = self
+            .store
+            .read()
+            .map_err(|error| Unusable::new(&Failure::Store(error.into()), None))?;
         if damaged {
-            let failure = Failure::Store(StoreError::Damaged);
-            self.say(Fallback::Nothing, &failure, kept.serial);
+            self.note(&Failure::Store(StoreError::Damaged), kept.serial);
         }
         Ok(self.verified(kept))
     }
@@ -324,12 +378,11 @@ impl Client<'_> {
                 saved.index = Some(index);
             }
             Err(error) => {
-                let failure = Failure::Index(error);
-                let detail = format!("dropped the saved copy: {}", failure.detail());
-                let (nothing, reason) = (Fallback::Nothing, failure.reason());
-                (self.log)(&diagnostic(nothing, reason, saved.floor, &detail));
+                let mut dropped = Unusable::new(&Failure::Index(error), saved.floor);
+                dropped.detail.insert_str(0, "dropped the saved copy: ");
+                self.say(Fallback::Nothing, &dropped);
                 if let Err(error) = self.store.drop_copy(&kept.json) {
-                    self.say(nothing, &Failure::Store(error.into()), saved.floor);
+                    self.note(&Failure::Store(error.into()), saved.floor);
                 }
             }
         }
@@ -348,8 +401,7 @@ impl Client<'_> {
                         accepted,
                     }),
                     Err(error) => {
-                        let failure = Failure::Store(error.into());
-                        self.say(Fallback::Nothing, &failure, saved.floor);
+                        self.note(&Failure::Store(error.into()), saved.floor);
                         return Ok(index);
                     }
                 }
@@ -358,11 +410,7 @@ impl Client<'_> {
         };
         match self.store.fail(failure.reason(), self.now) {
             Ok(kept) => *saved = self.verified(kept),
-            Err(error) => self.say(
-                Fallback::Nothing,
-                &Failure::Store(error.into()),
-                saved.floor,
-            ),
+            Err(error) => self.note(&Failure::Store(error.into()), saved.floor),
         }
         Err(failure)
     }

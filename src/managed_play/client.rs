@@ -632,8 +632,8 @@ pub fn headless_first(instance: &instances::Instance) -> Result<FirstBuild, Stri
         Err(error) => error,
     };
     let releases = backend::releases()?;
-    let release = select_headless_release(instance, &releases);
-    FirstBuild::download(release.ok_or(installed)?)
+    let listed = select_headless_release(instance, &releases);
+    FirstBuild::choose(instance, None, listed, installed).map_err(Into::into)
 }
 
 /// Logs a preparation line to `launcher.log` before forwarding it to the caller (both the

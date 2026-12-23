@@ -3,7 +3,7 @@ use crate::backend::{LAUNCHER_REPO, VERSION};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use sunrise_launcher_domain::{IndexedBuild, IndexedSdk};
-use sunrise_launcher_release_verify::index::{Build, ReleaseFacts, ReleaseIndex};
+use sunrise_launcher_release_verify::index::{Build, LauncherRelease, ReleaseFacts, ReleaseIndex};
 use sunrise_launcher_sdk::Kind;
 
 /// The `sunrise-release.json` contract this launcher installs.
@@ -42,7 +42,7 @@ pub(super) fn game<'a>(
             let mut sdk = sdk_of(index, build);
             if sdk != IndexedSdk::Absent && !installs(build.release.as_ref(), launcher) {
                 too_new.push(build.tag.as_str());
-                sdk = IndexedSdk::Targets(Vec::new());
+                sdk = IndexedSdk::NeedsNewerLauncher;
             }
             json!({
                 "tag_name": build.tag,
@@ -60,25 +60,54 @@ pub(super) fn game<'a>(
     (rows, too_new)
 }
 
-/// The launcher releases its own repository holds too, as release rows of that repository.
-pub(super) fn launcher(index: &ReleaseIndex) -> Vec<Value> {
-    let releases = index.launcher.releases.iter();
-    releases
-        .filter_map(|release| {
-            let mirror = release.mirror.as_ref()?;
-            (mirror.repository == LAUNCHER_REPO).then(|| {
-                json!({
-                    "tag_name": mirror.tag,
-                    "name": format!("Sunrise Launcher {}", release.version),
-                    "draft": false,
-                    "prerelease": false,
-                    "published_at": release.published,
-                    "assets": assets(&release.assets),
-                    "body": "",
-                })
+/// This launcher's releases that its own repository holds, as release rows of that repository.
+pub(crate) fn launcher(index: &ReleaseIndex) -> Vec<Value> {
+    launcher_releases(index)
+        .map(|(tag, release)| {
+            json!({
+                "tag_name": tag,
+                "name": format!("Sunrise Launcher {}", release.version),
+                "draft": false,
+                "prerelease": false,
+                "published_at": release.published,
+                "assets": assets(&release.assets),
+                "body": "",
+                "indexed": IndexedBuild { sums: release.sums.clone(), sdk: IndexedSdk::Absent },
             })
         })
         .collect()
+}
+
+/// The launcher releases [`LAUNCHER_REPO`] holds, with their tags there.
+fn launcher_releases(index: &ReleaseIndex) -> impl Iterator<Item = (&str, &LauncherRelease)> {
+    index.launcher.releases.iter().filter_map(|release| {
+        let mirror = release.mirror.as_ref()?;
+        (mirror.repository == LAUNCHER_REPO).then_some((mirror.tag.as_str(), release))
+    })
+}
+
+/// The SHA-256 of `SHA256SUMS` of the launcher release `tag` in its own repository.
+pub(super) fn launcher_sums(index: &ReleaseIndex, tag: &str) -> Option<String> {
+    launcher_releases(index)
+        .find(|(mirrored, _)| *mirrored == tag)
+        .map(|(_, release)| release.sums.clone())
+}
+
+/// The log's line for the game releases the publisher held back; None when there are none.
+pub(super) fn withheld(index: &ReleaseIndex) -> Option<String> {
+    let held: Vec<_> = index
+        .withheld
+        .iter()
+        .filter(|held| !held.tag.starts_with("launcher@"))
+        .map(|held| format!("{}:{}", held.tag, held.reason))
+        .collect();
+    (!held.is_empty() || index.withheld_more > 0).then(|| {
+        format!(
+            "release-index: withheld={:?} more={}",
+            held.join(","),
+            index.withheld_more
+        )
+    })
 }
 
 /// The SHA-256 of `SHA256SUMS` of build `tag` as published under `source`.

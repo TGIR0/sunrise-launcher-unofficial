@@ -187,6 +187,19 @@ fn indexed_sdk_offers_need_no_request_and_only_a_differing_build_is_checked() {
 }
 
 #[test]
+fn a_build_that_needs_a_newer_launcher_is_not_offered_or_asked_about() {
+    let settings = Settings::default();
+    let tag = "26.3-0.1.0";
+    let list = [sdk_only(tag, Some("needs_newer_launcher".into()))];
+    let (releases, target) = game_releases_candidates(&list, &settings);
+    assert!(offered(&releases).is_empty());
+    assert!(!is_sdk_candidate(&releases[0]));
+    // An explicit install still has the offer, so the release itself can say what it needs.
+    let explicit = explicit_candidate(&list, tag, &settings).unwrap();
+    assert_eq!(explicit.asset.is_some(), target.is_some());
+}
+
+#[test]
 fn a_static_archive_stays_offered_whatever_the_index_says_of_its_sdk() {
     let asset = "sunrise-linux-x86_64.tar.gz";
     let mut row = sdk_only("26.3-0.1.0", Some("absent".into()));

@@ -1,13 +1,13 @@
 //! Where release rows come from: the signed release index first, GitHub's API when it can't be used,
 //! and one exact release when neither lists it.
-use super::{exact_game_releases_with, game_releases_with, is_source_tag};
-use crate::backend::release_index::{self, Fallback};
+use super::{exact_game_releases_with, game_releases_with, is_source_tag, signed_launcher_offer};
+use crate::backend::release_index::{self, Client, Fallback, Unusable};
 use crate::backend::release_selection::by_tag;
-use crate::backend::{Release, GAME_REPO, LAUNCHER_REPO};
+use crate::backend::{LauncherCheckError, Release, GAME_REPO, LAUNCHER_REPO};
 use crate::github::CachePolicy;
 use serde_json::Value;
 use sunrise_launcher_release_verify::index::ReleaseIndex;
-use sunrise_launcher_release_verify::{channel_tag_for, parse_build, Channel};
+use sunrise_launcher_release_verify::{channel_tag_for, parse_build, Channel, PublicKey};
 
 /// Why releases couldn't be read, as shown to the player.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -27,22 +27,125 @@ impl From<FeedError> for String {
     }
 }
 
-/// The game's published releases as the index lists them, else as GitHub or its mirror does.
-/// A release missing here can still exist: see [`release_rows_for`].
-pub(in crate::backend) fn release_list() -> Result<Vec<Value>, FeedError> {
-    game_rows_or(release_index::load(CachePolicy::PreferCache), || {
-        crate::github::release_list(GAME_REPO, CachePolicy::PreferCache).map_err(FeedError)
+type ReadList<'a> = dyn Fn(&str, CachePolicy) -> Result<Vec<Value>, FeedError> + 'a;
+type ReadRelease<'a> = dyn Fn(&str, &str) -> Result<Option<Value>, FeedError> + 'a;
+
+/// Where rows are read, passed in.
+pub(super) struct Feeds<'a> {
+    pub index: &'a Client<'a>,
+    /// A repository's release list from GitHub's API.
+    pub list: &'a ReadList<'a>,
+    /// One release of a repository by its tag, from GitHub's API.
+    pub release: &'a ReadRelease<'a>,
+}
+
+pub(super) fn online<T>(run: impl FnOnce(&Feeds<'_>) -> T) -> T {
+    release_index::online(|index| {
+        run(&Feeds {
+            index,
+            list: &|repo, policy| crate::github::release_list(repo, policy).map_err(FeedError),
+            release: &release_row,
+        })
     })
 }
 
-/// `load` has already logged why an index can't be used.
-pub(in crate::backend) fn game_rows_or<E>(
-    index: Result<ReleaseIndex, E>,
-    api: impl FnOnce() -> Result<Vec<Value>, FeedError>,
-) -> Result<Vec<Value>, FeedError> {
-    match index {
-        Ok(index) => Ok(release_index::game_rows(&index)),
-        Err(_) => api(),
+/// The game's published releases as the index lists them, else as GitHub or its mirror does.
+/// A release missing here can still exist: see [`release_rows_for`].
+pub(in crate::backend) fn release_list() -> Result<Vec<Value>, FeedError> {
+    online(|feeds| feeds.game())
+}
+
+impl Feeds<'_> {
+    /// The game's releases. A copy of the index stands in for it only briefly and while it is out
+    /// of reach; an index this launcher refuses must not freeze the list.
+    pub fn game(&self) -> Result<Vec<Value>, FeedError> {
+        let policy = CachePolicy::PreferCache;
+        let rows = |index: &ReleaseIndex| self.index.game_rows(index);
+        let unusable = match self.index.load(policy) {
+            Ok(index) => return Ok(rows(&index)),
+            Err(unusable) => unusable,
+        };
+        if self.index.stands_in(&unusable) {
+            if let Some(saved) = &unusable.saved {
+                self.index.say(Fallback::LastGood, &unusable);
+                return Ok(rows(&saved.index));
+            }
+        }
+        self.api_first(GAME_REPO, policy, unusable, rows)
+    }
+
+    /// The launcher's releases. No copy of the index hides a newer launcher while GitHub answers,
+    /// and a manual check never uses one: it must not call an old answer a successful check.
+    pub fn launcher(&self, policy: CachePolicy) -> Result<Vec<Value>, FeedError> {
+        match self.index.load(policy) {
+            Ok(index) => Ok(release_index::launcher_rows(&index)),
+            Err(unusable) => {
+                let rows = release_index::launcher_rows;
+                self.api_first(LAUNCHER_REPO, policy, unusable, rows)
+            }
+        }
+    }
+
+    /// GitHub's list of `repo`, or its own copy when that is newer than the index's; else the
+    /// rows of the index's copy, unless `policy` wants only a current answer. Logs which.
+    fn api_first(
+        &self,
+        repo: &str,
+        policy: CachePolicy,
+        mut unusable: Unusable,
+        rows: impl Fn(&ReleaseIndex) -> Vec<Value>,
+    ) -> Result<Vec<Value>, FeedError> {
+        let saved = unusable.saved.take();
+        let saved = saved.filter(|_| policy != CachePolicy::Revalidate);
+        let policy = saved
+            .as_ref()
+            .map_or(policy, |saved| CachePolicy::NotOlderThan(saved.checked));
+        let answer = (self.list)(repo, policy);
+        if let Err(error) = &answer {
+            unusable.api_failed(&error.0);
+        }
+        let (used, answer) = match (answer, saved) {
+            (Ok(list), _) => (Fallback::GithubApi, Ok(list)),
+            (Err(_), Some(saved)) => (Fallback::LastGood, Ok(rows(&saved.index))),
+            (Err(error), None) => (Fallback::Nothing, Err(error)),
+        };
+        self.index.say(used, &unusable);
+        answer
+    }
+
+    /// The newer launcher to offer, checked and with its notes for the update sheet.
+    pub fn launcher_offer(
+        &self,
+        policy: CachePolicy,
+        asset: Option<&str>,
+        keys: &[PublicKey],
+        fetch: impl Fn(&str) -> Result<Option<Vec<u8>>, String>,
+    ) -> Result<Option<Release>, LauncherCheckError> {
+        let list = self
+            .launcher(policy)
+            .map_err(|error| LauncherCheckError::Unavailable(error.into()))?;
+        let Some(asset) = asset else {
+            return Ok(None);
+        };
+        let current = |tag: &str| self.index.current_launcher_sums(tag);
+        let offer = signed_launcher_offer(&list, asset, keys, fetch, current)?;
+        Ok(offer.map(|release| self.with_launcher_notes(release)))
+    }
+
+    /// `release` with the notes the index leaves out; the offer stands without them.
+    fn with_launcher_notes(&self, release: Release) -> Release {
+        if release.indexed.is_none() || !release.body.is_empty() {
+            return release;
+        }
+        let noted = with_notes(release.clone(), |tag| (self.release)(LAUNCHER_REPO, tag));
+        noted.unwrap_or_else(|error| {
+            crate::elog!(
+                "launcher-notes: fallback=none tag={} detail=\"{}\"",
+                release.tag,
+                crate::launcher_log::safe_error(&error.0)
+            );
+            release
+        })
     }
 }
 
@@ -110,7 +213,8 @@ pub(in crate::backend) fn release_row(repo: &str, tag: &str) -> Result<Option<Va
         .map_err(FeedError)
 }
 
-/// `release` with the notes `fetch` gives for its GitHub tag: the index leaves them out.
+/// `release` with the notes `fetch` gives for its GitHub tag: the index leaves them out. A rolling
+/// tag can have moved on to another build, whose notes aren't this one's: then there are none.
 pub(in crate::backend) fn with_notes(
     mut release: Release,
     fetch: impl FnOnce(&str) -> Result<Option<Value>, FeedError>,
@@ -122,77 +226,24 @@ pub(in crate::backend) fn with_notes(
             &[("tag", source)],
         ))
     })?;
-    release.body = super::notes_of(&row);
+    if is_row_of(&row, &release) {
+        release.body = super::notes_of(&row);
+    } else {
+        crate::elog!(
+            "release-notes: fallback=none tag={} detail=\"{source} now holds {:?}\"",
+            release.tag,
+            row["name"].as_str().unwrap_or_default()
+        );
+    }
     Ok(release)
 }
 
-/// This launcher's release rows, and whether they came from the index, which has no notes.
-pub(super) struct LauncherFeed {
-    pub rows: Vec<Value>,
-    pub indexed: bool,
-}
-
-pub(super) fn launcher_feed(policy: CachePolicy) -> Result<LauncherFeed, FeedError> {
-    let index = launcher_index(
-        policy,
-        || release_index::load(policy),
-        || release_index::load_fresh(Fallback::GithubApi),
-    );
-    launcher_feed_from(index, || {
-        crate::github::release_list(LAUNCHER_REPO, policy).map_err(FeedError)
-    })
-}
-
-/// A manual check must not call an old answer a successful check, so it never takes a saved index.
-fn launcher_index<T>(
-    policy: CachePolicy,
-    saved_or_fresh: impl FnOnce() -> T,
-    fresh: impl FnOnce() -> T,
-) -> T {
-    match policy {
-        CachePolicy::PreferCache => saved_or_fresh(),
-        CachePolicy::Revalidate => fresh(),
-    }
-}
-
-fn launcher_feed_from<E>(
-    index: Result<ReleaseIndex, E>,
-    api: impl FnOnce() -> Result<Vec<Value>, FeedError>,
-) -> Result<LauncherFeed, FeedError> {
-    Ok(match index {
-        Ok(index) => LauncherFeed {
-            rows: release_index::launcher_rows(&index),
-            indexed: true,
-        },
-        Err(_) => LauncherFeed {
-            rows: api()?,
-            indexed: false,
-        },
-    })
-}
-
-impl LauncherFeed {
-    /// The offer with its notes for the update sheet; it stands without them.
-    pub fn with_notes(&self, release: Release) -> Release {
-        self.with_notes_from(release, |tag| release_row(LAUNCHER_REPO, tag))
-    }
-
-    pub fn with_notes_from(
-        &self,
-        release: Release,
-        fetch: impl FnOnce(&str) -> Result<Option<Value>, FeedError>,
-    ) -> Release {
-        if !self.indexed || !release.body.is_empty() {
-            return release;
-        }
-        with_notes(release.clone(), fetch).unwrap_or_else(|error| {
-            crate::elog!(
-                "launcher-notes: fallback=none tag={} detail=\"{}\"",
-                release.tag,
-                crate::launcher_log::safe_error(&error.0)
-            );
-            release
-        })
+/// Whether GitHub's `row` is still the build `release` was listed as.
+fn is_row_of(row: &Value, release: &Release) -> bool {
+    match release.nightly.as_deref() {
+        Some(source) => find_build(std::slice::from_ref(row), source)
+            .is_some_and(|published| published.tag == release.tag),
+        None => row["tag_name"].as_str() == Some(&release.tag),
     }
 }
 

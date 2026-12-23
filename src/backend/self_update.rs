@@ -1,8 +1,9 @@
 //! The launcher replacing itself: finding what runs, staging a signed update beside it, placing
 //! it, and restarting.
 use super::{
-    compare_versions, data_dir, download, fetch_small, launcher_version, plain, unpack,
-    LauncherCheckError, Release, LAUNCHER_APPIMAGE_ASSET, LAUNCHER_ASSET, LAUNCHER_BINARY, VERSION,
+    compare_versions, data_dir, download, fetch_small, launcher_offer_digest, launcher_version,
+    plain, unpack, LauncherCheckError, Release, LAUNCHER_APPIMAGE_ASSET, LAUNCHER_ASSET,
+    LAUNCHER_BINARY, VERSION,
 };
 use std::fs;
 use std::io::Read;
@@ -491,13 +492,21 @@ pub fn stage_update(
     release: &Release,
     progress: impl Fn(f32),
 ) -> Result<Option<Staged>, StageUpdateError> {
-    stage_update_with(release, progress, fetch_small)
+    stage_update_with(
+        release,
+        progress,
+        &sunrise_launcher_release_verify::trusted_launcher_keys(),
+        fetch_small,
+        super::release_index::current_launcher_sums,
+    )
 }
 
 pub(super) fn stage_update_with(
     release: &Release,
     progress: impl Fn(f32),
+    keys: &[sunrise_launcher_release_verify::PublicKey],
     fetch_manifest: impl Fn(&str) -> Result<Option<Vec<u8>>, String>,
+    current_sums: impl FnOnce(&str) -> Option<String>,
 ) -> Result<Option<Staged>, StageUpdateError> {
     let (url, size) = release.asset.as_ref().ok_or_else(|| {
         StageUpdateError::Download(
@@ -510,11 +519,12 @@ pub(super) fn stage_update_with(
     {
         return Ok(None);
     }
-    let sha256 = crate::signed::launcher_digest(
-        &release.tag,
+    let sha256 = launcher_offer_digest(
+        release,
         launcher_asset().unwrap_or_default(),
-        &sunrise_launcher_release_verify::trusted_launcher_keys(),
+        keys,
         fetch_manifest,
+        current_sums,
     )
     .map_err(StageUpdateError::Check)?;
     let work = update_work_dir();

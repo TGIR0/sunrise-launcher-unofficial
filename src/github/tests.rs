@@ -752,3 +752,68 @@ fn a_json_only_mirror_does_not_hide_the_next_page_after_a_full_one() {
     .unwrap();
     assert_eq!(read[RELEASES_PER_PAGE]["tag_name"], "26.3-0.1.0");
 }
+
+#[test]
+fn a_missing_release_tag_is_asked_for_once_in_five_minutes() {
+    let tag = |n: usize| format!("{API}/repos/sunrise-org/sunrise/releases/tags/26.3-0.1.{n}");
+    let missing = MissingTags::new();
+    let asked = std::cell::Cell::new(0);
+    let look = |url: &str, policy, now, answer: Result<Option<Page>, String>| {
+        let request = Request {
+            url,
+            policy,
+            paginated: false,
+        };
+        let ask = || {
+            asked.set(asked.get() + 1);
+            answer
+        };
+        missing
+            .remember(request, now, ask)
+            .map(|page| page.is_some())
+    };
+    let found = || {
+        Ok(Some(Page {
+            body: list("a"),
+            next: None,
+        }))
+    };
+    let prefer = CachePolicy::PreferCache;
+    assert_eq!(look(&tag(1), prefer, T0, Ok(None)), Ok(false));
+    assert_eq!(look(&tag(1), prefer, LATER - 1, found()), Ok(false));
+    assert_eq!(asked.get(), 1);
+    // Another tag, a later time and an explicit check are asked.
+    assert_eq!(look(&tag(2), prefer, T0, found()), Ok(true));
+    assert_eq!(
+        look(&tag(1), CachePolicy::Revalidate, T0, found()),
+        Ok(true)
+    );
+    assert_eq!(look(&tag(1), prefer, LATER, found()), Ok(true));
+    // Only a 404 is remembered: not an error, and not a missing list.
+    assert!(look(&tag(3), prefer, T0, Err("offline".into())).is_err());
+    assert_eq!(look(&tag(3), prefer, T0, found()), Ok(true));
+    assert_eq!(look(RELEASES, prefer, T0, Ok(None)), Ok(false));
+    assert_eq!(look(RELEASES, prefer, T0, found()), Ok(true));
+    for n in 0..MissingTags::MOST * 2 {
+        look(&tag(n), prefer, T0, Ok(None)).unwrap();
+    }
+    assert_eq!(missing.0.lock().unwrap().len(), MissingTags::MOST);
+}
+
+#[test]
+fn a_saved_answer_older_than_the_callers_own_is_no_answer() {
+    let cache = scratch("not-older");
+    let read = |policy, now, github: fn(&str, Option<&str>) -> Answer| {
+        json_with_policy(RELEASES, &cache, now, "", policy, github, no_mirror)
+    };
+    let offline = |_: &str, _: Option<&str>| Answer::Failed("offline".into());
+    let since = CachePolicy::NotOlderThan;
+    read(since(T0), T0, |_, _| fresh(list("a"), None)).unwrap();
+    let much_later = T0 + 100 * FRESH_SECS;
+    assert_eq!(read(since(T0), much_later, offline), Ok(Some(list("a"))));
+    assert!(read(since(T0 + 1), much_later, offline).is_err());
+    // A copy that is still fresh counts as GitHub's answer, as for any other read.
+    let unasked = |_: &str, _: Option<&str>| panic!("the copy is fresh");
+    assert_eq!(read(since(T0 + 1), LATER - 1, unasked), Ok(Some(list("a"))));
+    let _ = fs::remove_dir_all(cache);
+}

@@ -17,6 +17,7 @@ use sunrise_launcher_release_verify::{
 use sunrise_launcher_sdk::INDEX;
 
 mod pins;
+pub(in crate::backend) use pins::check_sums;
 pub(crate) use pins::ReleasePins;
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -332,7 +333,7 @@ impl GameDownload {
             keys,
             fetch,
         )?;
-        pins::check_sums(tag, pins.sums.as_deref(), &proved.sums, refresh)?;
+        check_sums(tag, pins.sums.as_deref(), &proved.sums, refresh)?;
         Ok(proved.proof)
     }
 

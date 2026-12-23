@@ -322,8 +322,9 @@ Builds and launcher releases come from Sunrise's signed release index, one file 
 game repository's `release-index` release. It is checked against the release keys built into the
 launcher and spends no API calls. The last good copy is kept in `release-index/` in the data folder,
 outside the caches, and an index older than one already accepted is refused. When a new one can't be
-read or verified, the launcher uses the saved copy, else GitHub's API, and says so in its log. A
-manual launcher check never relies on the saved copy. Builds the index no longer lists still install by
+read or verified, the launcher asks GitHub's API, and uses the saved copy if that fails too. While
+the index is only out of reach, the list of builds uses a saved copy less than a day old without
+asking. The log says which was used. A manual launcher check never relies on the saved copy. Builds the index no longer lists still install by
 their exact tag.
 
 GitHub's API, also used for release notes and commits, allows 60 anonymous calls an hour per
