@@ -128,6 +128,7 @@ fn next_install_recovers_before_requiring_a_download() {
         prerelease: false,
         nightly: Some("nightly".into()),
         target_commitish: None,
+        indexed: None,
     };
     let stop = sunrise_launcher::native_mods::Cancellation::default();
     stop.stop();

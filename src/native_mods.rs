@@ -3585,6 +3585,7 @@ mod tests {
                 prerelease: false,
                 nightly: None,
                 target_commitish: None,
+                indexed: None,
             };
             if intent == InstallIntent::Repair {
                 let result = install_as(&release, tag, &sha256, None, None, intent, |_| {});
@@ -4062,6 +4063,7 @@ mod tests {
             prerelease: false,
             nightly: None,
             target_commitish: None,
+            indexed: None,
         };
         let installed = ["26.3-0.1.0".to_owned()];
         let line = instances::GameLine::legacy();
@@ -4109,6 +4111,7 @@ mod tests {
             prerelease: true,
             nightly: Some(published.into()),
             target_commitish: None,
+            indexed: None,
         };
         let line = instances::GameLine::legacy();
         let pin = |releases| {
@@ -4140,6 +4143,7 @@ mod tests {
             prerelease: true,
             nightly: None,
             target_commitish: None,
+            indexed: None,
         }];
         let installed = [nightly.to_owned()];
         let line = instances::GameLine::legacy();

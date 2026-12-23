@@ -19,6 +19,9 @@
 //!   folder is one storage unit, evicted whole with what an unpack left in it (`.partial`,
 //!   `.lock`, a download).
 use super::Target;
+use crate::backend::installation::{
+    needs_release_commit, release_commit, signed_facts_name_commit,
+};
 use crate::i18n::{tr, trf};
 use crate::rust_toolchain;
 use std::collections::BTreeMap;
@@ -1280,6 +1283,7 @@ fn cached_build_of(
     keys: &[PublicKey],
 ) -> Result<Option<String>, Refusal> {
     let (_, tags, required) = version_tags(version);
+    let expected_commit = release_commit(version, expected_commit);
     if required && expected_commit.is_some_and(|commit| !super::is_revision(commit)) {
         return Err(Refusal::Refused {
             build: version.to_owned(),
@@ -1351,6 +1355,7 @@ fn build_of_in_with_commit(
             &[("version", version)],
         )));
     }
+    let expected_commit = release_commit(version, expected_commit);
     if let Some(commit) = cached_build_of(kept, version, expected_commit, base, keys)? {
         return Ok(commit);
     }
@@ -1565,18 +1570,22 @@ fn resolve_expected_commit(
     version: &str,
     required: bool,
     expected_commit: Option<&str>,
+    published: impl FnOnce() -> Option<String>,
 ) -> Result<Option<String>, Refusal> {
     let missing = || Refusal::Refused {
         build: version.to_owned(),
         why: format!("{version} is missing its full release commit, so it can't be verified."),
     };
-    match expected_commit {
+    match release_commit(tag, expected_commit) {
         Some(commit) if required && !super::is_revision(commit) => Err(missing()),
         Some(commit) => Ok(Some(commit.to_owned())),
-        None if required && base.is_live_github() => crate::backend::exact_commit_for(tag, version)
-            .filter(|commit| super::is_revision(commit))
-            .map(Some)
-            .ok_or_else(missing),
+        None if required && base.is_live_github() => {
+            let published = published().filter(|commit| super::is_revision(commit));
+            if published.is_none() && needs_release_commit(tag, version) {
+                return Err(missing());
+            }
+            Ok(published)
+        }
         None => Ok(None),
     }
 }
@@ -1598,7 +1607,10 @@ fn verify_game_release_facts(
         why,
     };
     let required = verify::requires_release_file(tag, version);
-    let resolved_commit = resolve_expected_commit(base, tag, version, required, expected_commit)?;
+    let resolved_commit =
+        resolve_expected_commit(base, tag, version, required, expected_commit, || {
+            crate::backend::exact_commit_for(tag, version)
+        })?;
     let commit_verified = resolved_commit.is_some();
     let facts_digest = match channel {
         Some(channel) => verify::build_digest(
@@ -1635,7 +1647,10 @@ fn verify_game_release_facts(
         resolved_commit.as_deref(),
     )
     .map_err(|e| refused(e.to_string()))?;
-    Ok((Some(verified), commit_verified))
+    Ok((
+        Some(verified),
+        commit_verified || signed_facts_name_commit(tag, version),
+    ))
 }
 
 #[cfg(test)]

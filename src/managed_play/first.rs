@@ -6,7 +6,7 @@ use super::{
 use crate::{
     backend::{
         self,
-        installation::{BoundVariant, GameDownload, GameProof},
+        installation::{exact_pins_for, BoundVariant, GameDownload, GameProof, ReleasePins},
     },
     native_mods,
     process::leases::ProfileHandoff,
@@ -30,7 +30,7 @@ pub struct FirstBuild {
     base: String,
     image: String,
     selection: Selection,
-    expected_commit: Option<String>,
+    pins: ReleasePins,
 }
 
 /// Resolves an installed build's Minecraft game line from its base tag and local metadata.
@@ -128,7 +128,7 @@ impl FirstBuild {
                 base: primary,
                 preferred,
             },
-            expected_commit: None,
+            pins: ReleasePins::default(),
         })
     }
 
@@ -155,7 +155,7 @@ impl FirstBuild {
             base: release.tag.clone(),
             image: release.tag.clone(),
             selection: Selection::Download { archive },
-            expected_commit: release.target_commitish.clone(),
+            pins: ReleasePins::of(release),
         })
     }
 }
@@ -641,7 +641,7 @@ impl Profile {
     ) -> Result<FirstAttempt<'_>, String> {
         let home = self.home().to_path_buf();
         let mut admitted = None;
-        let mut expected_commit = None;
+        let mut pins = None;
         let initial = {
             let _manifest = game_lock(&home)?;
             scan_packages(&home)?;
@@ -649,7 +649,7 @@ impl Profile {
             let initial = self.0.bind_bootstrap(
                 || {
                     let choice = choose()?;
-                    expected_commit = choice.expected_commit;
+                    pins = Some(choice.pins);
                     let profile = profile_identity()?;
                     let selection =
                         serde_json::to_value(&choice.selection).map_err(|e| e.to_string())?;
@@ -677,7 +677,7 @@ impl Profile {
             initial
         };
         let mut bound = admitted.map_or_else(|| Bound::from_record(initial), Ok)?;
-        self.prove_and_install_download(&home, &mut bound, expected_commit, progress)
+        self.prove_and_install_download(&home, &mut bound, pins, progress)
             .map_err(String::from)?;
         let stage = {
             let _manifest = game_lock(&home)?;
@@ -695,7 +695,7 @@ impl Profile {
         &mut self,
         home: &Path,
         bound: &mut Bound,
-        mut expected_commit: Option<String>,
+        pins: Option<ReleasePins>,
         progress: impl Fn(f32),
     ) -> Result<(), super::StartError> {
         let Selection::Download { archive } = &bound.selection else {
@@ -703,29 +703,24 @@ impl Profile {
         };
         let mut recovered = None;
         if bound.proof.is_none() {
-            if expected_commit.is_none()
-                && sunrise_launcher_release_verify::requires_release_file(
-                    archive.source(),
-                    &bound.base,
-                )
-            {
-                expected_commit = backend::exact_commit_for(archive.source(), &bound.base);
-            }
-            let proof =
-                match archive.prove_cancellable(&bound.base, expected_commit.as_deref(), None) {
-                    Ok(proof) => proof,
-                    Err(error) => {
-                        let Some((dated, dated_commit)) =
-                            dated_nightly_recovery(archive, &bound.base)
-                        else {
-                            return Err(error.into());
-                        };
-                        let commit = expected_commit.as_deref().or(dated_commit.as_deref());
-                        let proof = dated.prove_cancellable(&bound.base, commit, None)?;
-                        recovered = Some(dated);
-                        proof
-                    }
-                };
+            // A restarted Play kept its selection, not what the release list said about it.
+            let pins = pins
+                .or_else(|| exact_pins_for(archive.source(), &bound.base))
+                .unwrap_or_default();
+            let proof = match archive.prove_cancellable(&bound.base, &pins, None) {
+                Ok(proof) => proof,
+                Err(error) => {
+                    let Some((dated, mut dated_pins)) =
+                        dated_nightly_recovery(archive, &bound.base)
+                    else {
+                        return Err(error.into());
+                    };
+                    dated_pins.commit = pins.commit.or(dated_pins.commit);
+                    let proof = dated.prove_cancellable(&bound.base, &dated_pins, None)?;
+                    recovered = Some(dated);
+                    proof
+                }
+            };
             let _references = ReferencePublication::begin(home)?;
             self.0
                 .prove_bootstrap(|_| serde_json::to_value(&proof).map_err(|e| e.to_string()))?;
@@ -749,13 +744,12 @@ impl Profile {
 fn dated_nightly_recovery(
     archive: &GameDownload,
     tag: &str,
-) -> Option<(GameDownload, Option<String>)> {
+) -> Option<(GameDownload, ReleasePins)> {
     let release =
         backend::exact_dated_nightly(archive.source(), tag, archive.file(), archive.requested())?;
     let dated_source = release.nightly.as_deref()?;
-    let commit = release.target_commitish.clone();
     let download = archive.with_dated_source(dated_source, tag).ok()?;
-    Some((download, commit))
+    Some((download, ReleasePins::of(&release)))
 }
 
 fn profile_identity() -> Result<[u8; 16], String> {

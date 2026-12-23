@@ -194,6 +194,7 @@ fn release(tag: &str, date: &str, nightly: bool) -> Release {
         prerelease: false,
         nightly: nightly.then(|| "nightly".to_owned()),
         target_commitish: None,
+        indexed: None,
     }
 }
 

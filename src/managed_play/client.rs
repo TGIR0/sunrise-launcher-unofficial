@@ -760,6 +760,7 @@ mod cli_log_tests {
             prerelease,
             nightly: nightly.map(str::to_owned),
             target_commitish: None,
+            indexed: None,
         };
         let mut instance = instances::Instance {
             id: "sunrise".into(),

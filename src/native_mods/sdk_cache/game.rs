@@ -1,6 +1,6 @@
 //! Install the two signed SDK slices that make up a playable game without a Rust toolchain.
 use super::*;
-use crate::backend::installation::VerifiedReleaseFacts;
+use crate::backend::installation::{self, VerifiedReleaseFacts};
 use crate::backend::InstallPhase;
 use serde::{Deserialize, Serialize};
 use sunrise_launcher_release_verify::{
@@ -42,8 +42,9 @@ pub(crate) fn check_game_offer(
     {
         return Ok(false);
     }
+    let expected_commit = installation::release_commit(source, expected_commit);
     let fetch_error = std::cell::RefCell::new(None);
-    let (proof, verified_facts) = crate::backend::installation::prove_release_files_verified(
+    let proved = installation::prove_release_files_verified(
         source,
         version,
         INDEX,
@@ -74,13 +75,13 @@ pub(crate) fn check_game_offer(
         build: version.to_owned(),
         why,
     };
-    let Some(facts) = verified_facts else {
+    let Some(facts) = proved.facts else {
         return Err(refused("missing verified release facts".into()));
     };
     let Some(bytes) = base.release_file(source, version, INDEX)? else {
         return Err(Refusal::Host);
     };
-    sunrise_launcher_release_verify::check(INDEX, proof.archive(), &sha256(&bytes))
+    sunrise_launcher_release_verify::check(INDEX, proved.proof.archive(), &sha256(&bytes))
         .map_err(refused)?;
     let commit = game_commit(version, channel, &bytes)?;
     let index = checked_game_index(version, &bytes, &commit)?;
@@ -352,6 +353,97 @@ mod tests {
         assert!(check_game_offer(VERSION, SOURCE, Some(COMMIT_264), TRIPLE, &base, &keys).is_err());
         let kept_bad = tempfile::tempdir().unwrap();
         assert!(build_of_in(kept_bad.path(), VERSION, &base, &keys).is_err());
+    }
+
+    #[test]
+    fn a_stable_published_from_a_branch_is_offered_and_cached_by_its_signed_commit() {
+        const COMMIT: &str = "1a2b3c4000000000000000000000000000000002";
+        const OTHER: &str = "1a2b3c4000000000000000000000000000009999";
+        const STABLE: &str = "26.4-0.1.0";
+        const TRIPLE: &str = "x86_64-unknown-linux-gnu";
+        let mirror = tempfile::tempdir().unwrap();
+        let base = Base::Folder(mirror.path().to_owned());
+        let (key, _) = SigningKey::generate().unwrap();
+        let keys = [key.public()];
+        let names = game_slices(TRIPLE).map(|(_, name)| name);
+        let slices = [
+            (names[0].as_str(), b"runtime".as_slice()),
+            (names[1].as_str(), b"programs".as_slice()),
+        ];
+        let mut index = index_of(&slices, "1.99.1");
+        index.build.commit = COMMIT.into();
+        index.build.game = "26.4".into();
+        let index = index.to_json();
+        let publish_facts = |build: &str, channel: &str, commit: &str| {
+            let facts = serde_json::json!({
+                "contract": 1, "launcher_min": "1.0.0", "channel": channel, "build": build,
+                "commit": commit, "version_id": "26.4", "branch": "release/26.4"
+            })
+            .to_string();
+            let files = [(RELEASE_FILE, facts.as_bytes())];
+            publish(
+                mirror.path(),
+                STABLE,
+                STABLE,
+                &key,
+                index.as_bytes(),
+                &files,
+            );
+        };
+        let offer = |target| check_game_offer(STABLE, STABLE, target, TRIPLE, &base, &keys);
+        let cached =
+            |kept: &Path, target| build_of_in_with_commit(kept, STABLE, target, &base, &keys);
+
+        publish_facts(STABLE, "stable", COMMIT);
+        for target in [Some("main"), None, Some(COMMIT)] {
+            assert_eq!(offer(target), Ok(true), "{target:?}");
+            let kept = tempfile::tempdir().unwrap();
+            assert_eq!(cached(kept.path(), target).unwrap(), COMMIT, "{target:?}");
+            let read = kept_build_of_in(kept.path(), STABLE, &base);
+            assert_eq!(read.as_deref(), Some(COMMIT), "{target:?}");
+            // The kept build answers under every form of the target, but not for another commit.
+            assert_eq!(cached(kept.path(), Some("main")).unwrap(), COMMIT);
+            assert!(cached(kept.path(), Some(OTHER)).is_err());
+        }
+        assert!(offer(Some(OTHER)).is_err());
+        assert!(cached(tempfile::tempdir().unwrap().path(), Some(OTHER)).is_err());
+
+        for (build, channel, commit) in [
+            ("26.4-0.1.1", "stable", COMMIT),
+            (STABLE, "nightly", COMMIT),
+            (STABLE, "stable", OTHER),
+        ] {
+            publish_facts(build, channel, commit);
+            let kept = tempfile::tempdir().unwrap();
+            assert!(offer(Some("main")).is_err(), "{build} {channel} {commit}");
+            assert!(cached(kept.path(), Some("main")).is_err());
+            assert!(kept_build_of_in(kept.path(), STABLE, &base).is_none());
+        }
+    }
+
+    #[test]
+    fn only_a_stable_may_lack_a_published_commit_on_github() {
+        const COMMIT: &str = "1a2b3c4000000000000000000000000000000002";
+        const STABLE: &str = "26.4-0.1.0";
+        const NIGHTLY: &str = "nightly-26.4-2026-12-20-1a2b3c4";
+        const DEV: &str = "dev-26.4-2026-12-20-1a2b3c4";
+        let github = Base::Url(DEFAULT_BASE.into());
+        let resolve = |tag, version, target, published: Option<&str>| {
+            let published = published.map(str::to_owned);
+            resolve_expected_commit(&github, tag, version, true, target, || published)
+        };
+        for target in [Some("main"), None] {
+            assert_eq!(resolve(STABLE, STABLE, target, None), Ok(None));
+            let found = resolve(STABLE, STABLE, target, Some(COMMIT));
+            assert_eq!(found, Ok(Some(COMMIT.to_owned())), "{target:?}");
+            for (tag, version) in [("nightly-26.4", NIGHTLY), (DEV, DEV)] {
+                assert!(resolve(tag, version, target, None).is_err(), "{tag}");
+                assert!(
+                    resolve(tag, version, target, Some("main")).is_err(),
+                    "{tag}"
+                );
+            }
+        }
     }
 
     #[test]

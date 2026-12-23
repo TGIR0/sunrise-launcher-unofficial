@@ -3,6 +3,7 @@ docs/launcher-commands.md text eol=lf
 crates/theme/tokens.css text eol=lf
 # Signed test fixtures, checked byte for byte against their signatures and hashes: never converted.
 crates/release-verify/tests/signed/** -text
+crates/release-verify/tests/release-index/** -text
 crates/smod/tests/index/** -text
 crates/smod/tests/index_v2/** -text
 crates/smod/tests/index_v3/** -text

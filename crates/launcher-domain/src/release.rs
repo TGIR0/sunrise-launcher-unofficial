@@ -25,6 +25,29 @@ pub struct Release {
     /// Full 40-char commit SHA reported by GitHub (`target_commitish`), when present.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target_commitish: Option<String>,
+    /// What Sunrise's signed release index says beyond GitHub's fields; None from GitHub's API.
+    #[serde(skip)]
+    pub indexed: Option<IndexedBuild>,
+}
+
+/// A build's entry in the signed release index.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct IndexedBuild {
+    /// SHA-256 of the release's `SHA256SUMS`.
+    pub sums: String,
+    pub sdk: IndexedSdk,
+}
+
+/// Which SDK slices the index vouches for, so a list of builds needs no request per build.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IndexedSdk {
+    /// The release carries no `sdk.json`.
+    Absent,
+    /// The client targets this build can be installed for from its SDK.
+    Targets(Vec<String>),
+    /// The index's SDK is not the one this build names (macOS is attaching): ask the release.
+    Unresolved,
 }
 
 impl Release {

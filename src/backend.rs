@@ -45,6 +45,7 @@ mod play_log;
 mod player_settings;
 mod prepare;
 mod release_assets;
+pub(crate) mod release_index;
 mod release_notes;
 mod releases;
 mod runtime;
@@ -407,21 +408,22 @@ pub(crate) use release_selection::{
 
 /// One release's notes: the tag given, or the newest.
 pub fn release_notes(tag: Option<&str>) -> Result<Release, String> {
-    let releases = releases()?;
-    match tag {
-        Some(tag) => release_selection::by_tag(&releases, tag)
-            .cloned()
-            .ok_or_else(|| {
-                crate::i18n::trf("No Sunrise release is tagged {tag}.", &[("tag", tag)])
-            }),
-        None => releases
+    let release = match tag {
+        Some(tag) => find_build(&release_rows_for_build(tag)?, tag).ok_or_else(|| {
+            crate::i18n::trf("No Sunrise release is tagged {tag}.", &[("tag", tag)])
+        })?,
+        None => game_releases_with(&release_list()?, &[])
             .into_iter()
             .find(|release| {
                 crate::instances::Channel::of_release(release)
                     != Some(crate::instances::Channel::Dev)
             })
-            .ok_or_else(|| crate::i18n::tr("No release is published yet.").into()),
+            .ok_or_else(|| crate::i18n::tr("No release is published yet."))?,
+    };
+    if release.indexed.is_none() || !release.body.is_empty() {
+        return Ok(release);
     }
+    Ok(with_notes(release, |tag| release_row(GAME_REPO, tag))?)
 }
 
 /// A process whose output is kept: the last `LOG_KEEP` lines, and its result once it ends.
@@ -534,28 +536,9 @@ pub fn check_updates_for_line(
     channel: crate::instances::Channel,
     pinned: Option<&str>,
 ) -> Updates {
-    check_updates_for_line_with(
-        line,
-        channel,
-        pinned,
-        releases::releases,
-        installed,
-        launcher_update_prefer_cache,
-    )
-}
-
-fn launcher_update_prefer_cache() -> Result<Option<Release>, LauncherCheckError> {
-    let list = crate::github::release_list(LAUNCHER_REPO, crate::github::CachePolicy::PreferCache)
-        .map_err(LauncherCheckError::Unavailable)?;
-    let Some(asset) = launcher_asset() else {
-        return Ok(None);
-    };
-    releases::signed_launcher_offer(
-        &list,
-        asset,
-        &sunrise_launcher_release_verify::trusted_launcher_keys(),
-        fetch_small,
-    )
+    check_updates_for_line_with(line, channel, pinned, releases::releases, installed, || {
+        checked_launcher_update(crate::github::CachePolicy::PreferCache)
+    })
 }
 
 fn check_updates_for_line_with<E: Into<String>>(
@@ -602,7 +585,7 @@ pub fn install_tag(tag: &str, as_update: bool, progress: impl Fn(f32)) -> Result
     if tag == "latest" {
         return install_offered_tag(&releases()?, tag, as_update, download);
     }
-    let list = release_list()?;
+    let list = release_rows_for_build(tag)?;
     install_explicit_tag_from(
         &list,
         tag,
@@ -782,6 +765,7 @@ mod latest_line_tests {
             prerelease: false,
             nightly: None,
             target_commitish: None,
+            indexed: None,
         };
         let offered = [make("26.4-0.1.0"), make("26.3-0.1.0")];
         let picked = install_offered_tag(&offered, "latest", false, |_release| {

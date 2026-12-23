@@ -621,6 +621,7 @@ mod tests {
             prerelease: false,
             nightly: nightly.then(|| "nightly".into()),
             target_commitish: None,
+            indexed: None,
         }
     }
 

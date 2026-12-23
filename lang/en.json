@@ -2803,5 +2803,6 @@
   "{game} · Dev · no build yet": "{game} · Dev · no build yet",
   "This copy keeps Minecraft {version} from the selected profile. Switch builds after creating it.": "This copy keeps Minecraft {version} from the selected profile. Switch builds after creating it.",
   "Multiple Nightly builds for Minecraft {game} on {date} are installed ({builds}) and none is recorded as current. Choose one explicitly: sunrise-launcher switch <tag>": "Multiple Nightly builds for Minecraft {game} on {date} are installed ({builds}) and none is recorded as current. Choose one explicitly: sunrise-launcher switch <tag>",
-  "This server uses Minecraft {version}. Install and prepare a Sunrise build for Minecraft {version} first.": "This server uses Minecraft {version}. Install and prepare a Sunrise build for Minecraft {version} first."
+  "This server uses Minecraft {version}. Install and prepare a Sunrise build for Minecraft {version} first.": "This server uses Minecraft {version}. Install and prepare a Sunrise build for Minecraft {version} first.",
+  "{version} has just changed or is still being published, so it wasn't installed. Try again in a few minutes.": "{version} has just changed or is still being published, so it wasn't installed. Try again in a few minutes."
 }

@@ -211,9 +211,13 @@ fn first_play_proves_and_installs_the_two_sdk_slices() {
                     fs::write(mirror.join(&sdk_tag).join(&names[0]), damaged).unwrap();
                 }
                 let proof = download
-                    .prove_with(DEV, &keys, |name| {
-                        base.release_file(DEV, DEV, name).map_err(|e| e.to_string())
-                    })
+                    .prove_pinned(
+                        DEV,
+                        &ReleasePins::default(),
+                        &keys,
+                        |name| base.release_file(DEV, DEV, name).map_err(|e| e.to_string()),
+                        || None,
+                    )
                     .unwrap();
                 let proof = GameProof::saved(serde_json::to_value(proof).unwrap()).unwrap();
                 let outcome = download.publish_with(
@@ -474,9 +478,13 @@ fn signed_player_archive(content_length: bool) {
         &[(asset, &bytes)],
     );
     let proof = download
-        .prove_with(TAG, &keys, |name| {
-            base.release_file(TAG, TAG, name).map_err(|e| e.to_string())
-        })
+        .prove_pinned(
+            TAG,
+            &ReleasePins::default(),
+            &keys,
+            |name| base.release_file(TAG, TAG, name).map_err(|e| e.to_string()),
+            || None,
+        )
         .unwrap();
     if !content_length {
         assert_eq!(download.size, 0);

@@ -152,6 +152,7 @@ fn staging_distinguishes_a_missing_manifest_from_an_unavailable_feed() {
         prerelease: false,
         nightly: None,
         target_commitish: None,
+        indexed: None,
     };
     let no_progress = |_| panic!("an unverified release must not begin downloading");
     let rejected = stage_update_with(&release, no_progress, |_| Ok(None)).unwrap_err();

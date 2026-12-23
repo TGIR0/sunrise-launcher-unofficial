@@ -1,5 +1,5 @@
 //! Resolve a published release's channel or exact installed version.
-use super::{Release, RELEASE_FILE};
+use super::{installation::ReleasePins, Release, RELEASE_FILE};
 use chrono::NaiveDate;
 use std::{cmp::Ordering, collections::BTreeMap};
 use sunrise_launcher_domain::GameLine;
@@ -272,7 +272,7 @@ fn dated_source_for_rolling(source: &str, tag: &str) -> Option<String> {
     ))
 }
 
-fn exact_commit_in(list: &[serde_json::Value], source: &str, tag: &str) -> Option<String> {
+fn exact_pins_in(list: &[serde_json::Value], source: &str, tag: &str) -> Option<ReleasePins> {
     let releases = super::exact_game_releases_with(list, &[]);
     let dated = dated_source_for_rolling(source, tag);
     let pick = |wanted_source: &str| {
@@ -281,25 +281,48 @@ fn exact_commit_in(list: &[serde_json::Value], source: &str, tag: &str) -> Optio
             .find(|r| {
                 r.tag == tag && r.nightly.as_deref().unwrap_or(r.tag.as_str()) == wanted_source
             })
-            .and_then(|r| r.target_commitish.as_deref())
-            .filter(|tc| {
-                full_commit(tc)
-                    && Channel::of(tag).is_none_or(|ch| {
-                        parse_build(ch, tag).is_some_and(|b| tc.starts_with(b.commit))
+            .map(ReleasePins::of)
+            .filter(|pins| {
+                Channel::of(tag).is_none_or(|ch| {
+                    pins.commit.as_deref().is_some_and(|commit| {
+                        full_commit(commit)
+                            && parse_build(ch, tag).is_some_and(|b| commit.starts_with(b.commit))
                     })
+                })
             })
-            .map(str::to_owned)
     };
     pick(source).or_else(|| dated.as_deref().and_then(pick))
 }
 
-/// Looks up a release's published full commit (`target_commitish`) for an exact source and tag.
+/// Looks up a release's published full commit for an exact source and tag.
 pub(crate) fn exact_commit_for(source: &str, tag: &str) -> Option<String> {
+    exact_pins_for(source, tag)?.commit
+}
+
+/// Looks up what the release list says an exact source and tag must hold.
+pub(crate) fn exact_pins_for(source: &str, tag: &str) -> Option<ReleasePins> {
     if Channel::of(tag) == Some(Channel::Dev) {
-        return dev(tag).ok().flatten().and_then(|r| r.target_commitish);
+        return dev(tag).ok().flatten().as_ref().map(ReleasePins::of);
     }
-    let list = super::release_list().ok()?;
-    exact_commit_in(&list, source, tag)
+    // A release missing from the list can still exist, under its dated tag if the rolling one moved on.
+    logged_rows(tag, super::release_list())
+        .and_then(|rows| exact_pins_in(&rows, source, tag))
+        .or_else(|| {
+            let dated = dated_source_for_rolling(source, tag);
+            let rows = super::release_rows_for(dated.as_deref().unwrap_or(source));
+            exact_pins_in(&logged_rows(tag, rows)?, source, tag)
+        })
+}
+
+fn logged_rows<E: std::fmt::Display>(
+    tag: &str,
+    rows: Result<Vec<serde_json::Value>, E>,
+) -> Option<Vec<serde_json::Value>> {
+    rows.inspect_err(|error| {
+        let detail = crate::launcher_log::safe_error(&error.to_string());
+        crate::elog!("{tag}: couldn't look up its published commit and checksums: {detail}");
+    })
+    .ok()
 }
 
 /// Resolves the authenticated dated Nightly copy carrying `file` for a rotated rolling source.
@@ -310,7 +333,7 @@ pub(crate) fn exact_dated_nightly(
     requested: Option<super::GameArchitecture>,
 ) -> Option<Release> {
     let dated = dated_source_for_rolling(source, tag)?;
-    let list = super::release_list().ok()?;
+    let list = logged_rows(tag, super::release_rows_for(&dated))?;
     let mut release = super::exact_game_releases_with(&list, &[Some(file)])
         .into_iter()
         .find(|r| {
@@ -328,6 +351,24 @@ pub(crate) fn exact_dated_nightly(
         release.asset.as_ref()?;
     }
     Some(release)
+}
+
+/// The commit `target_commitish` binds `source` to: GitHub can keep a branch name there for a Stable, which binds nothing.
+pub(crate) fn release_commit<'a>(
+    source: &str,
+    target_commitish: Option<&'a str>,
+) -> Option<&'a str> {
+    target_commitish.filter(|commit| Channel::of(source).is_some() || full_commit(commit))
+}
+
+/// Whether `tag`'s signed [`RELEASE_FILE`] alone names its commit: a Stable's is signed for exactly its own tag.
+pub(crate) fn signed_facts_name_commit(source: &str, tag: &str) -> bool {
+    source == tag && Channel::of(source).is_none()
+}
+
+/// Whether `tag` can't be verified without the full commit its release was published for.
+pub(crate) fn needs_release_commit(source: &str, tag: &str) -> bool {
+    requires_release_file(source, tag) && !signed_facts_name_commit(source, tag)
 }
 
 /// Best local commit identity for a Nightly or Dev build. Without installed facts, the
@@ -1099,20 +1140,83 @@ mod tests {
             }),
         ];
         assert_eq!(
-            exact_commit_in(&list, "nightly-26.4", "nightly-26.4-2026-12-20-1a2b3c4").as_deref(),
+            exact_pins_in(&list, "nightly-26.4", "nightly-26.4-2026-12-20-1a2b3c4")
+                .and_then(|pins| pins.commit)
+                .as_deref(),
             Some(COMMIT_OLD)
         );
         assert_eq!(
-            exact_commit_in(&list, "nightly-26.3", "nightly-26.4-2026-12-20-1a2b3c4"),
+            exact_pins_in(&list, "nightly-26.3", "nightly-26.4-2026-12-20-1a2b3c4"),
             None
         );
         assert_eq!(
-            exact_commit_in(
+            exact_pins_in(
                 &list,
                 "nightly-26.4-2026-12-19",
                 "nightly-26.4-2026-12-20-1a2b3c4"
             ),
             None
+        );
+    }
+
+    #[test]
+    fn a_stable_branch_target_names_no_commit_and_other_channels_keep_theirs() {
+        const FULL: &str = "1a2b3c4000000000000000000000000000000002";
+        for (source, target, bound) in [
+            ("26.4-0.1.0", Some("main"), None),
+            ("26.4-0.1.0", Some("1a2b3c4"), None),
+            ("26.4-0.1.0", None, None),
+            ("26.4-0.1.0", Some(FULL), Some(FULL)),
+            ("nightly-26.4", Some("main"), Some("main")),
+            ("dev-26.4-2026-12-20-1a2b3c4", Some("main"), Some("main")),
+            ("nightly-26.4", None, None),
+        ] {
+            assert_eq!(release_commit(source, target), bound, "{source} {target:?}");
+        }
+        let nightly = "nightly-26.4-2026-12-20-1a2b3c4";
+        for (source, tag, needed) in [
+            ("26.4-0.1.0", "26.4-0.1.0", false),
+            ("26.4-0.1.1", "26.4-0.1.0", true),
+            ("26.4-0.1.0", nightly, true),
+            ("nightly-26.4", nightly, true),
+            ("nightly-26.4", "26.4-0.1.0", true),
+        ] {
+            assert_eq!(needs_release_commit(source, tag), needed, "{source} {tag}");
+        }
+    }
+
+    #[test]
+    fn exact_pins_carry_a_stables_checksums_without_its_branch_target() {
+        let sums = "a".repeat(64);
+        let row = |tag: &str, name: &str, target: &str, prerelease: bool| {
+            let release = serde_json::json!({
+                "tag_name": tag, "name": name, "target_commitish": target,
+                "prerelease": prerelease, "assets": [],
+                "indexed": {"sums": sums, "sdk": "absent"}
+            });
+            [release]
+        };
+        let stable = "26.4-0.1.0";
+        let pins = |target| exact_pins_in(&row(stable, "Sunrise", target, false), stable, stable);
+        let full = "1a2b3c4000000000000000000000000000000002";
+        for (target, commit) in [("main", None), (full, Some(full.to_owned()))] {
+            let sums = Some(sums.clone());
+            assert_eq!(pins(target), Some(ReleasePins { commit, sums }));
+        }
+        // A Nightly whose target isn't its full commit gives no pins, checksums included.
+        let nightly = |target| {
+            let list = row(
+                "nightly-26.4",
+                "Nightly 26.4 2026-12-20 · 1a2b3c4",
+                target,
+                true,
+            );
+            exact_pins_in(&list, "nightly-26.4", "nightly-26.4-2026-12-20-1a2b3c4")
+        };
+        assert_eq!(nightly("main"), None);
+        assert_eq!(
+            nightly(full).and_then(|pins| pins.commit).as_deref(),
+            Some(full)
         );
     }
 

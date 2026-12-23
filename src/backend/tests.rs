@@ -1455,6 +1455,7 @@ fn architecture_reinstall_repairs_only_a_still_offered_exact_game() {
         prerelease: false,
         nightly: None,
         target_commitish: None,
+        indexed: None,
     };
     let have = |requested, binary| Some(InstalledGameArchitecture { requested, binary });
     let exact = [
@@ -1511,6 +1512,7 @@ fn architecture_launch_guidance_never_offers_an_unavailable_repair() {
         prerelease: false,
         nightly,
         target_commitish: None,
+        indexed: None,
     };
     let catalogue = [
         release(stable, None),
@@ -2014,6 +2016,7 @@ fn the_version_is_the_one_the_release_workflow_injects() {
         prerelease: false,
         nightly: None,
         target_commitish: None,
+        indexed: None,
     };
     assert!(launcher_update(&[r(own_tag())]).is_none());
     assert_eq!(launcher_version(&own_tag()), Some(VERSION));
@@ -2048,6 +2051,7 @@ fn a_launcher_from_the_game_repository_updates_to_this_repositorys_releases() {
         prerelease: false,
         nightly: None,
         target_commitish: None,
+        indexed: None,
     };
     let mut list = vec![r("v1.1.0"), r("v1.0.1"), r("v1.2.0")];
     list.sort_by(|a, b| compare_versions(&b.tag, &a.tag));
@@ -2370,6 +2374,7 @@ fn launcher_updates_from_earlier_launcher_tags() {
         prerelease: false,
         nightly: None,
         target_commitish: None,
+        indexed: None,
     };
     assert!(launcher_update(&[r("launcher-v0.0.1")]).is_none());
     assert!(launcher_update(&[r("launcher@99.0.0")]).is_some());
@@ -4191,6 +4196,7 @@ fn available_game_lines_collects_sorts_newest_first_and_falls_back_to_legacy() {
         prerelease: false,
         nightly: nightly.map(str::to_owned),
         target_commitish: None,
+        indexed: None,
     };
     let l263 = GameLine::parse("26.3").unwrap();
     let l264 = GameLine::parse("26.4").unwrap();
@@ -4307,6 +4313,7 @@ fn check_updates_for_line_scopes_by_line_channel_pin_and_keeps_feeds_independent
         prerelease: false,
         nightly: nightly.map(str::to_owned),
         target_commitish: None,
+        indexed: None,
     };
     let offers = vec![
         make("26.4.1-0.1.0", None),

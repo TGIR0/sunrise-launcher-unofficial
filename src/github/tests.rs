@@ -705,17 +705,26 @@ fn old_full_pages_without_link_metadata_are_refetched_unconditionally() {
 }
 
 #[test]
-fn release_pagination_refuses_a_feed_past_the_cap() {
-    let calls = std::cell::Cell::new(0);
-    let err = release_list_with(backend::GAME_REPO, CachePolicy::PreferCache, |_| {
-        calls.set(calls.get() + 1);
-        Ok(Some(Page {
-            body: list("nightly"),
-            next: Some(true),
-        }))
-    })
-    .unwrap_err();
-    assert_eq!(calls.get(), MAX_RELEASE_PAGES);
+fn past_the_page_budget_the_games_list_is_partial_and_the_launchers_is_refused() {
+    let read = |repo| {
+        let calls = std::cell::Cell::new(0);
+        let list = release_list_with(repo, CachePolicy::PreferCache, |_| {
+            calls.set(calls.get() + 1);
+            Ok(Some(Page {
+                body: list(&format!("page-{}", calls.get())),
+                next: Some(true),
+            }))
+        });
+        assert_eq!(calls.get(), MAX_RELEASE_PAGES);
+        list
+    };
+    let tags: Vec<_> = read(backend::GAME_REPO)
+        .unwrap()
+        .iter()
+        .map(|row| row["tag_name"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(tags, ["page-1", "page-2", "page-3", "page-4"]);
+    let err = read(backend::LAUNCHER_REPO).unwrap_err();
     assert!(err.contains("release list exceeds"));
 }
 

@@ -110,6 +110,7 @@ mod tests {
             prerelease,
             nightly: nightly.map(str::to_owned),
             target_commitish: None,
+            indexed: None,
         }
     }
 

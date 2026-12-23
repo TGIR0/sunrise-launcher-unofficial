@@ -79,11 +79,11 @@ struct Request<'a> {
 }
 
 const RELEASES_PER_PAGE: usize = 100;
-// SDK and dated Nightly releases accumulate much faster than Stable releases. Bound the walk
-// well below GitHub's anonymous hourly limit without mistaking a partial feed for the whole list.
-const MAX_RELEASE_PAGES: usize = 32;
+/// How much of GitHub's anonymous hourly limit one release list may spend.
+const MAX_RELEASE_PAGES: usize = 4;
 
-/// Only a complete sequence of JSON arrays counts as a checked release feed.
+/// A repository's releases, from a complete sequence of JSON arrays. Past [`MAX_RELEASE_PAGES`] the
+/// game's list is its newest part (and says so in the log); the launcher's is refused.
 pub(crate) fn release_list(
     repo: &str,
     policy: CachePolicy,
@@ -119,6 +119,10 @@ fn release_list_with(
         if page.next != Some(true) {
             return Ok(releases);
         }
+    }
+    if repo == backend::GAME_REPO {
+        crate::elog!("github-releases: partial repo={repo} pages={MAX_RELEASE_PAGES}");
+        return Ok(releases);
     }
     Err(crate::i18n::trf(
         "{repo}'s release list exceeds {pages} pages.",

@@ -677,6 +677,7 @@ mod tests {
             prerelease: false,
             nightly: None,
             target_commitish: None,
+            indexed: None,
         }
     }
 
