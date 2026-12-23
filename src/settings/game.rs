@@ -36,13 +36,13 @@ impl Launcher {
             }),
             picker,
         );
-        let minecraft = match self.settings.minecraft_dir.as_deref() {
-            Some(dir) => match sunrise_launcher::offline::classify_local_source(dir) {
+        let minecraft = match self.settings.minecraft_dir.clone() {
+            Some(dir) => match self.offline_dialog.source_for(Some(&dir)) {
                 Some(src) => trf(
                     "{kind}: {path}",
-                    &[("kind", tr(src.kind_label())), ("path", &short(dir))],
+                    &[("kind", tr(src.kind_label())), ("path", &short(&dir))],
                 ),
-                None => short(dir),
+                None => short(&dir),
             },
             None => tr("Not found yet. Choose your Prism Launcher or .minecraft folder.")
                 .to_string(),

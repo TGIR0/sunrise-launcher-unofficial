@@ -103,6 +103,13 @@ pub(super) fn account_command(action: AccountCmd, as_json: bool) -> Result<(), E
         }
         AccountCmd::SignIn { target: Some(who) } => {
             let a = find(&accounts, &who)?;
+            if sunrise_launcher::offline::is_account_offline(&a) {
+                return Err(format!(
+                    "{} is an offline profile and does not use Microsoft sign-in.",
+                    a.name
+                )
+                .into());
+            }
             let sign_in = account::SignIn::start_for(a.clone());
             let mut shown = false;
             let signed_in = loop {
@@ -151,8 +158,12 @@ pub(super) fn account_command(action: AccountCmd, as_json: bool) -> Result<(), E
         }
         AccountCmd::SignOut { who } => {
             let a = find(&accounts, &who)?;
+            let was_offline = sunrise_launcher::offline::is_account_offline(&a);
             accounts.remove(account::store(), &a.uuid)?;
             accounts.save()?;
+            if was_offline {
+                sunrise_launcher::offline::remove_offline_record(&a.uuid);
+            }
             println!("Signed out {}.", a.name);
         }
         AccountCmd::Select { who } => {

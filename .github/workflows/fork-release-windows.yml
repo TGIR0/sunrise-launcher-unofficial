@@ -51,7 +51,7 @@ jobs:
       run:
         shell: bash
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ inputs.ref || github.sha }}
           fetch-depth: 0
@@ -111,13 +111,16 @@ jobs:
           echo "SUNRISE_LAUNCHER_NO_SELF_UPDATE=1" >> "$GITHUB_ENV"
           echo "SUNRISE_NO_AUDIO=1" >> "$GITHUB_ENV"
 
-      - name: Run unit tests (release-verify and launcher lib)
+      - name: Run unit tests (release-verify, lang keys, and launcher lib)
         run: |
           set -euo pipefail
+          python tools/ci/lang_keys_check.py --all
           cargo test --locked -p sunrise-launcher-release-verify --features signing
           cargo test --locked --lib offline
           cargo test --locked --lib releases
           cargo test --locked --lib account::tests::signing_in
+          cargo test --locked --lib backend::tests::minecraft_folders_in_only_returns_own_store
+          cargo test --locked --lib cli_tools::tests::the_launcher_reference_is_up_to_date
 
       - name: Build size-optimized Windows x64 portable binary
         env:

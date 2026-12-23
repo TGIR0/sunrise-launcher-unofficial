@@ -94,6 +94,9 @@ pub fn launch(
         if owned {
             break;
         }
+        if crate::offline::is_account_offline(&account) {
+            continue;
+        }
         let plays = Some(&account.uuid) == selected.as_ref();
         let operation = session::lock(store);
         let read = match store.get(&account.uuid) {

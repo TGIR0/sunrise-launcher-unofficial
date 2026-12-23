@@ -461,9 +461,7 @@ pub(crate) fn preparer_staged(
         && (crate::offline::has_offline_account(&crate::account::Accounts::load())
             || crate::account::client_id().is_none());
     if offline_local_only {
-        let major = read_json(&dir.join("research-lock.json"))
-            .and_then(|lock| lock["minecraft"]["java_major"].as_i64())
-            .unwrap_or(25);
+        let major = crate::offline::java_major_for(&dir);
         set_prepare_step(PrepareStep::Java);
         return crate::offline::build_local_preparer_command(
             &dir,

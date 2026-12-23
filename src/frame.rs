@@ -295,8 +295,7 @@ impl Launcher {
                     "left" if this.viewer_step(-1, cx) => {}
                     "right" if this.viewer_step(1, cx) => {}
                     "escape" if this.sign_in_screen.open => {
-                        this.cancel_sign_in();
-                        this.sign_in_screen.open = false;
+                        this.close_owner_screen();
                     }
                     "escape" if this.sheet_escape() => {}
                     "escape" if this.instances.dialog.is_some() => {

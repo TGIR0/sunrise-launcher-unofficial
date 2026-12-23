@@ -12,29 +12,34 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-/// Kind of local Minecraft installation detected on disk.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LocalSourceKind {
     Prism,
     StandardMinecraft,
 }
 
-/// A local folder holding Minecraft Java Edition files owned by the user.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LocalSource {
     pub path: PathBuf,
     pub kind: LocalSourceKind,
-    pub label: String,
 }
 
 impl LocalSource {
-    /// Human-readable short description of the detected folder type.
     pub fn kind_label(&self) -> &'static str {
         match self.kind {
             LocalSourceKind::Prism => crate::i18n::tr_key("Prism Launcher"),
             LocalSourceKind::StandardMinecraft => crate::i18n::tr_key("Minecraft folder"),
         }
     }
+}
+
+/// Reads `minecraft.java_major` from a build's `research-lock.json`, defaulting to 25 when absent.
+pub fn java_major_for(dir: &Path) -> i64 {
+    fs::read_to_string(dir.join("research-lock.json"))
+        .ok()
+        .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+        .and_then(|lock| lock["minecraft"]["java_major"].as_i64())
+        .unwrap_or(25)
 }
 
 /// Detects a Prism Launcher or MultiMC root from a root folder, `instances/<name>`, or its `.minecraft`.
@@ -80,14 +85,12 @@ pub fn classify_local_source(path: &Path) -> Option<LocalSource> {
         return Some(LocalSource {
             path: effective,
             kind: LocalSourceKind::Prism,
-            label: tr("Prism Launcher").into(),
         });
     }
     if path.join("versions").is_dir() && path.join("assets").is_dir() {
         return Some(LocalSource {
             path: path.to_path_buf(),
             kind: LocalSourceKind::StandardMinecraft,
-            label: tr("Minecraft folder").into(),
         });
     }
     None
@@ -140,7 +143,6 @@ pub fn collect_local_java_homes(dirs: &[PathBuf]) -> Vec<PathBuf> {
         }
     };
 
-    // 1. Prism Launcher managed Java installations (`<prism>/java/<jdk>/...`) and standard `runtime/`.
     for dir in dirs {
         let prism_root = detect_prism_root(dir).unwrap_or_else(|| dir.clone());
         let java_dir = prism_root.join("java");
@@ -166,7 +168,6 @@ pub fn collect_local_java_homes(dirs: &[PathBuf]) -> Vec<PathBuf> {
         }
     }
 
-    // 2. Installed system JDKs/JREs (JAVA_HOME, PATH, Program Files, ~/.jdks).
     for runtime in crate::java::installed() {
         push_unique(runtime.home);
     }
@@ -206,6 +207,44 @@ fn find_local_server_jar(version: &str, minecraft_dir: &Path) -> Option<PathBuf>
     candidates.into_iter().find(|p| p.is_file())
 }
 
+fn resolve_local_source(explicit_minecraft: Option<&Path>) -> Result<LocalSource, String> {
+    if let Some(explicit) = explicit_minecraft.filter(|d| !d.as_os_str().is_empty()) {
+        return classify_local_source(explicit).ok_or_else(|| {
+            trf(
+                "{path} is not a recognized Prism Launcher or Minecraft folder. Choose a folder containing Prism Launcher (libraries + assets) or a .minecraft directory.",
+                &[("path", &explicit.display().to_string())],
+            )
+        });
+    }
+    let settings_dir = Settings::load().minecraft_dir;
+    auto_detect_sources(settings_dir.as_deref())
+        .into_iter()
+        .next()
+        .ok_or_else(|| {
+            tr(
+                "No local Prism Launcher or Minecraft folder found. Open Settings -> Game -> Minecraft folder and choose your Prism Launcher folder. Offline mode never downloads Minecraft from Mojang.",
+            )
+            .into()
+        })
+}
+
+fn local_java_search_dirs(source_path: &Path) -> Vec<PathBuf> {
+    let mut dirs = vec![source_path.to_path_buf()];
+    if let Some(root) = detect_prism_root(source_path) {
+        dirs.push(root);
+    }
+    dirs.push(data_dir().join("minecraft"));
+    if let Some(folders) = sources::Folders::current() {
+        dirs.extend(
+            sources::known_folders(sources::Os::current(), &folders)
+                .into_iter()
+                .map(|(_, d)| d),
+        );
+        dirs.extend(sources::java_only_folders(sources::Os::current(), &folders));
+    }
+    dirs
+}
+
 /// Builds a strictly local `sunrise-prepare` command for offline mode with zero Mojang downloads.
 pub fn build_local_preparer_command(
     dir: &Path,
@@ -219,42 +258,8 @@ pub fn build_local_preparer_command(
     cancel: &std::sync::atomic::AtomicBool,
     log: &dyn Fn(String),
 ) -> Result<(Command, PathBuf), String> {
-    let settings_dir = Settings::load().minecraft_dir;
-    let configured = explicit_minecraft.or(settings_dir.as_deref());
-    let detected = auto_detect_sources(configured);
-
-    // If the user explicitly picked a folder, validate it clearly instead of silently falling back.
-    let source = if let Some(explicit) = explicit_minecraft.filter(|d| !d.as_os_str().is_empty()) {
-        classify_local_source(explicit).ok_or_else(|| {
-            trf(
-                "{path} is not a recognized Prism Launcher or Minecraft folder. Choose a folder containing Prism Launcher (libraries + assets) or a .minecraft directory.",
-                &[("path", &explicit.display().to_string())],
-            )
-        })?
-    } else if let Some(first) = detected.into_iter().next() {
-        first
-    } else {
-        return Err(tr(
-            "No local Prism Launcher or Minecraft folder found. Open Settings -> Game -> Minecraft folder and choose your Prism Launcher folder. Offline mode never downloads Minecraft from Mojang.",
-        )
-        .into());
-    };
-
-    let mut java_search = vec![source.path.clone()];
-    if let Some(root) = detect_prism_root(&source.path) {
-        java_search.push(root);
-    }
-    java_search.push(data_dir().join("minecraft"));
-    if let Some(folders) = sources::Folders::current() {
-        java_search.extend(
-            sources::known_folders(sources::Os::current(), &folders)
-                .into_iter()
-                .map(|(_, d)| d),
-        );
-        java_search.extend(sources::java_only_folders(sources::Os::current(), &folders));
-    }
-
-    let java_home = find_local_java(major, needs_jdk, &java_search)?;
+    let source = resolve_local_source(explicit_minecraft)?;
+    let java_home = find_local_java(major, needs_jdk, &local_java_search_dirs(&source.path))?;
 
     let mut cmd = Command::new(binary);
     crate::backend::with_java(&mut cmd, &java_home);

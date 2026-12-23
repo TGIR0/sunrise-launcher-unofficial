@@ -220,15 +220,15 @@ impl Accounts {
 
     /// Sign out: the secrets leave the keychain, the account the list.
     pub fn remove(&mut self, store: &dyn SecretStore, uuid: &str) -> Result<(), String> {
+        let _operation = session::lock(store)?;
         if crate::offline::is_offline_uuid(uuid) {
-            crate::offline::remove_offline_record(uuid);
+            // Leave offline-accounts.json intact until the caller persists accounts.json.
             self.accounts.retain(|a| a.uuid != uuid);
             if self.selected.as_deref() == Some(uuid) {
                 self.selected = self.accounts.first().map(|a| a.uuid.clone());
             }
             return Ok(());
         }
-        let _operation = session::lock(store)?;
         store.delete(uuid)?;
         self.accounts.retain(|a| a.uuid != uuid);
         if self.selected.as_deref() == Some(uuid) {

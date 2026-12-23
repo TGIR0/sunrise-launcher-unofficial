@@ -226,14 +226,7 @@ pub(in crate::backend) fn minecraft_folders_in(data: &Path) -> Vec<PathBuf> {
 }
 
 fn minecraft_folders() -> Vec<PathBuf> {
-    let mut folders = minecraft_folders_in(&data_dir());
-    let configured = crate::backend::Settings::load().minecraft_dir;
-    for source in crate::offline::auto_detect_sources(configured.as_deref()) {
-        if !folders.contains(&source.path) {
-            folders.push(source.path);
-        }
-    }
-    folders
+    minecraft_folders_in(&data_dir())
 }
 
 /// Candidate base folders from other launchers to copy hash-matching files from before
@@ -481,6 +474,10 @@ pub(crate) fn sounds_staged(
     let tag = tag.as_str();
     let dir = version_dir(tag);
     if super::sounds_in(&resources_at(&dir)) {
+        return;
+    }
+    // `preparer_staged` passes `--prism-dir ... --complete`, which already copies sounds.
+    if crate::offline::detect_prism_root(minecraft).is_some() {
         return;
     }
     set_prepare_step(PrepareStep::Sounds);

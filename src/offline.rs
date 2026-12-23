@@ -8,11 +8,13 @@ pub mod source;
 
 pub use profile::{
     add_profile, add_profile_in, has_offline_account, is_account_offline, is_offline_uuid,
-    is_offline_uuid_in, offline_status, offline_uuid, remove_offline_record, validate_username,
+    is_offline_uuid_in, offline_status, offline_uuid, offline_uuids, remove_offline_record,
+    validate_username,
 };
 pub use source::{
     auto_detect_sources, build_local_preparer_command, classify_local_source,
-    collect_local_java_homes, detect_prism_root, find_local_java, LocalSource, LocalSourceKind,
+    collect_local_java_homes, detect_prism_root, find_local_java, java_major_for, LocalSource,
+    LocalSourceKind,
 };
 
 /// Disables official Sunrise telemetry and heartbeats by default for this unofficial fork unless

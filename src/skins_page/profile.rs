@@ -56,6 +56,12 @@ impl Launcher {
         if let Some(offline) = self.skins.offline_for_test {
             return offline;
         }
+        if self
+            .look_account()
+            .is_some_and(|a| sunrise_launcher::offline::is_account_offline(&a))
+        {
+            return true;
+        }
         if !sunrise_launcher::developer_offline::requested() {
             return false;
         }

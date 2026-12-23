@@ -4,12 +4,16 @@
 use crate::account::{session, Account, Accounts};
 use crate::i18n::{tr, trf};
 use std::collections::BTreeSet;
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::time::SystemTime;
 
-/// File beside `accounts.json` recording UUIDs created as offline profiles.
 pub const REGISTRY_FILE: &str = "offline-accounts.json";
 
-/// Path to the offline account UUID registry in the launcher data directory.
+type RegistryCache = Option<(PathBuf, u64, Option<SystemTime>, BTreeSet<String>)>;
+static REGISTRY_CACHE: Mutex<RegistryCache> = Mutex::new(None);
+
 pub fn registry_path() -> PathBuf {
     crate::backend::data_dir().join(REGISTRY_FILE)
 }
@@ -61,44 +65,68 @@ pub fn format_uuid(undashed: &str) -> String {
     )
 }
 
+fn load_registry_checked(path: &Path) -> Result<BTreeSet<String>, String> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeSet::new()),
+        Err(e) => return Err(format!("{}: {e}", path.display())),
+    };
+    let list: Vec<String> = serde_json::from_str(&text)
+        .map_err(|e| format!("Invalid offline account registry {}: {e}", path.display()))?;
+    Ok(list.into_iter().collect())
+}
+
 fn load_registry(path: &Path) -> BTreeSet<String> {
-    std::fs::read_to_string(path)
-        .ok()
-        .and_then(|text| serde_json::from_str::<Vec<String>>(&text).ok())
-        .map(|list| list.into_iter().collect())
-        .unwrap_or_default()
+    let meta = std::fs::metadata(path).ok();
+    let stamp = meta.as_ref().map(|m| (m.len(), m.modified().ok()));
+    if let (Some((len, modified)), Ok(guard)) = (stamp, REGISTRY_CACHE.lock()) {
+        if let Some((cached_path, cached_len, cached_mod, cached)) = guard.as_ref() {
+            if cached_path == path && *cached_len == len && *cached_mod == modified {
+                return cached.clone();
+            }
+        }
+    }
+    let loaded = load_registry_checked(path).unwrap_or_default();
+    if let (Some((len, modified)), Ok(mut guard)) = (stamp, REGISTRY_CACHE.lock()) {
+        *guard = Some((path.to_path_buf(), len, modified, loaded.clone()));
+    }
+    loaded
 }
 
 fn save_registry(path: &Path, uuids: &BTreeSet<String>) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-    }
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     let list: Vec<&str> = uuids.iter().map(String::as_str).collect();
-    let text = serde_json::to_string_pretty(&list).map_err(|e| e.to_string())?;
-    let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
-    if let Err(e) = std::fs::write(&tmp, text + "\n").and_then(|()| std::fs::rename(&tmp, path)) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(e.to_string());
+    let mut text = serde_json::to_string_pretty(&list).map_err(|e| e.to_string())?;
+    text.push('\n');
+    let mut tmp = tempfile::NamedTempFile::new_in(parent).map_err(|e| e.to_string())?;
+    tmp.write_all(text.as_bytes()).map_err(|e| e.to_string())?;
+    tmp.persist(path).map_err(|e| e.error.to_string())?;
+    if let Ok(mut guard) = REGISTRY_CACHE.lock() {
+        *guard = None;
     }
     Ok(())
 }
 
-/// Returns whether `uuid` is registered as an offline profile in `path`.
+pub fn offline_uuids() -> BTreeSet<String> {
+    load_registry(&registry_path())
+}
+
 pub fn is_offline_uuid_in(path: &Path, uuid: &str) -> bool {
     load_registry(path).contains(uuid)
 }
 
-/// Returns whether `uuid` is registered as an offline profile in the active launcher data folder.
 pub fn is_offline_uuid(uuid: &str) -> bool {
     is_offline_uuid_in(&registry_path(), uuid)
 }
 
-/// Returns whether `account` is an offline profile.
 pub fn is_account_offline(account: &Account) -> bool {
     is_offline_uuid(&account.uuid)
 }
 
-/// Returns whether `accounts` has an offline profile selected or present.
 pub fn has_offline_account(accounts: &Accounts) -> bool {
     let uuids = load_registry(&registry_path());
     if uuids.is_empty() {
@@ -110,33 +138,32 @@ pub fn has_offline_account(accounts: &Accounts) -> bool {
         .any(|account| uuids.contains(&account.uuid))
 }
 
-/// Registers `uuid` as an offline profile in `path`.
 pub fn register_offline_in(path: &Path, uuid: &str) -> Result<(), String> {
-    let mut uuids = load_registry(path);
-    uuids.insert(uuid.to_owned());
-    save_registry(path, &uuids)
+    let mut uuids = load_registry_checked(path)?;
+    if uuids.insert(uuid.to_owned()) {
+        save_registry(path, &uuids)?;
+    }
+    Ok(())
 }
 
-/// Removes `uuid` from the offline profile registry at `path`.
 pub fn unregister_offline_in(path: &Path, uuid: &str) -> Result<(), String> {
-    let mut uuids = load_registry(path);
+    let mut uuids = load_registry_checked(path)?;
     if uuids.remove(uuid) {
         save_registry(path, &uuids)?;
     }
     Ok(())
 }
 
-/// Removes `uuid` from the active offline profile registry (best effort on sign-out/delete).
 pub fn remove_offline_record(uuid: &str) {
-    let _ = unregister_offline_in(&registry_path(), uuid);
+    if let Err(e) = unregister_offline_in(&registry_path(), uuid) {
+        eprintln!("Sunrise: could not update offline account registry: {e}");
+    }
 }
 
-/// Creates (or selects if already present) an offline profile in the launcher's active data folder.
 pub fn add_profile(raw_name: &str) -> Result<Account, String> {
     add_profile_in(&Accounts::path(), &registry_path(), raw_name)
 }
 
-/// Creates (or selects if already present) an offline profile at explicit paths (for testing).
 pub fn add_profile_in(
     accounts_path: &Path,
     registry_path: &Path,
@@ -144,6 +171,8 @@ pub fn add_profile_in(
 ) -> Result<Account, String> {
     let name = validate_username(raw_name)?;
     let uuid = offline_uuid(&name);
+    let mut uuids = load_registry_checked(registry_path)?;
+    let already_offline = uuids.contains(&uuid);
     let mut accounts = Accounts::load_from(accounts_path);
     let account = Account {
         uuid: uuid.clone(),
@@ -152,7 +181,7 @@ pub fn add_profile_in(
         cape: None,
     };
     if let Some(existing) = accounts.accounts.iter_mut().find(|a| a.uuid == uuid) {
-        if !is_offline_uuid_in(registry_path, &uuid) {
+        if !already_offline {
             return Err(trf(
                 "{name} already exists as a signed-in account.",
                 &[("name", &name)],
@@ -163,8 +192,16 @@ pub fn add_profile_in(
         accounts.accounts.push(account.clone());
     }
     accounts.selected = Some(uuid.clone());
-    register_offline_in(registry_path, &uuid)?;
-    accounts.save_to(accounts_path)?;
+    if !already_offline {
+        uuids.insert(uuid.clone());
+        save_registry(registry_path, &uuids)?;
+    }
+    if let Err(e) = accounts.save_to(accounts_path) {
+        if !already_offline {
+            let _ = unregister_offline_in(registry_path, &uuid);
+        }
+        return Err(e);
+    }
     Ok(account)
 }
 
@@ -313,6 +350,37 @@ mod tests {
             .map(|a| a.to_string_lossy().into_owned())
             .collect();
         assert_eq!(args, vec!["--name", "PlayerOne"]);
+    }
+
+    #[test]
+    fn corrupt_registry_refuses_overwrite() {
+        let dir = tempfile::tempdir().unwrap();
+        let registry_path = dir.path().join(REGISTRY_FILE);
+        std::fs::write(&registry_path, "{broken").unwrap();
+
+        assert!(register_offline_in(&registry_path, &offline_uuid("PlayerOne")).is_err());
+        assert_eq!(std::fs::read_to_string(&registry_path).unwrap(), "{broken");
+    }
+
+    #[test]
+    fn add_profile_rejects_existing_signed_in_account_with_same_uuid() {
+        let dir = tempfile::tempdir().unwrap();
+        let accounts_path = dir.path().join("accounts.json");
+        let registry_path = dir.path().join(REGISTRY_FILE);
+        let uuid = offline_uuid("PlayerOne");
+        let existing = Accounts {
+            accounts: vec![Account {
+                uuid: uuid.clone(),
+                name: "PlayerOne".into(),
+                skin: None,
+                cape: None,
+            }],
+            selected: Some(uuid),
+        };
+        existing.save_to(&accounts_path).unwrap();
+
+        assert!(add_profile_in(&accounts_path, &registry_path, "PlayerOne").is_err());
+        assert!(!registry_path.exists());
     }
 
     #[test]

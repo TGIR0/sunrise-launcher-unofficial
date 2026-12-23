@@ -18,10 +18,16 @@ impl Launcher {
                 generation,
                 account::session::Phase::SigningOut,
             ));
+            let was_offline = sunrise_launcher::offline::is_offline_uuid(&uuid);
             let result = accounts
                 .remove(account::store(), &uuid)
                 .and_then(|()| accounts.save())
-                .map(|()| accounts.has_owner(account::store()));
+                .map(|()| {
+                    if was_offline {
+                        sunrise_launcher::offline::remove_offline_record(&uuid);
+                    }
+                    accounts.has_owner(account::store())
+                });
             let _ = tx.send(Msg::AccountRemoved(uuid, generation, result));
         });
     }
@@ -38,6 +44,7 @@ impl Launcher {
         let selected = self.accounts.selected.clone();
         let total = self.accounts.accounts.len();
         let open_menu = self.ui.settings.account_menu.clone();
+        let offline_uuids = sunrise_launcher::offline::offline_uuids();
         let mut rows = Vec::new();
         for (i, a) in self.accounts.accounts.clone().into_iter().enumerate() {
             let plays = selected.as_ref() == Some(&a.uuid);
@@ -46,7 +53,7 @@ impl Launcher {
                 status.is_some_and(|s| s.state == account::session::State::SignInRequired);
             let progress = self.auth_progress.get(&a.uuid).map(|phase| phase.label());
             let busy = self.auth_busy.contains_key(&a.uuid);
-            let is_offline = sunrise_launcher::offline::is_offline_uuid(&a.uuid);
+            let is_offline = offline_uuids.contains(&a.uuid);
             let said = match (progress, status) {
                 (Some(doing), _) => tr(doing).to_string(),
                 (None, Some(s)) if needs_sign_in => tr(&s.message).to_string(),
