@@ -12,6 +12,7 @@ fn can_fast_save_choice_checks_kind_recovery_and_target() {
         work: dir.path().to_path_buf(),
         version: Some("dev-2026-11-24-abc".into()),
         channel: Channel::Dev,
+        game_line: sunrise_launcher::instances::GameLine::legacy(),
         kind: InstanceKind::Own,
         group: None,
         icon: None,

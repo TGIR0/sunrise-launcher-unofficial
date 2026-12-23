@@ -146,27 +146,7 @@ impl SwitchQuestion {
                 } else {
                     None
                 };
-                let mods = summary.mods.map(|list| {
-                    let listed: BTreeSet<&str> = list.iter().map(String::as_str).collect();
-                    if !omitted.is_empty() && listed == omitted {
-                        tr("content from the mods above may be lost").into()
-                    } else if !omitted.is_empty() && omitted.is_subset(&listed) {
-                        let extra: Vec<_> = list
-                            .iter()
-                            .map(String::as_str)
-                            .filter(|name| !omitted.contains(*name))
-                            .collect();
-                        trf(
-                            "content from the mods above and {mods} may be lost",
-                            &[("mods", &extra.join(", "))],
-                        )
-                    } else {
-                        trf(
-                            "content from these mods may be lost: {mods}",
-                            &[("mods", &list.join(", "))],
-                        )
-                    }
-                });
+                let mods = summary.mods.map(|list| format_world_mods(list, &omitted));
                 match (age, mods) {
                     (Some(age), Some(mods)) => Some(trf(
                         "{world}: {age}; {mods}.",
@@ -186,6 +166,28 @@ impl SwitchQuestion {
     }
 }
 
+fn format_world_mods(list: &[String], omitted: &BTreeSet<&str>) -> String {
+    let listed: BTreeSet<&str> = list.iter().map(String::as_str).collect();
+    if !omitted.is_empty() && listed == *omitted {
+        tr("content from the mods above may be lost").into()
+    } else if !omitted.is_empty() && omitted.is_subset(&listed) {
+        let extra: Vec<_> = list
+            .iter()
+            .map(String::as_str)
+            .filter(|name| !omitted.contains(*name))
+            .collect();
+        trf(
+            "content from the mods above and {mods} may be lost",
+            &[("mods", &extra.join(", "))],
+        )
+    } else {
+        trf(
+            "content from these mods may be lost: {mods}",
+            &[("mods", &list.join(", "))],
+        )
+    }
+}
+
 pub enum Switched {
     AlreadySelected,
     Stayed,
@@ -195,19 +197,8 @@ pub enum Switched {
 pub use crate::managed_play::BuildChoice;
 
 pub fn save_build_choice(instance_id: &str, tag: &str, choice: BuildChoice) -> Result<(), String> {
-    crate::instances::edit(instance_id, |meta| match choice {
-        BuildChoice::Follow(channel) => {
-            meta.version = None;
-            meta.channel = Some(channel);
-        }
-        BuildChoice::Keep => {
-            meta.version = Some(tag.into());
-            if let Some(channel) = crate::instances::Channel::of_build(tag) {
-                meta.channel = Some(channel);
-            }
-        }
-    })
-    .map(|_| ())
+    crate::managed_play::Target::save_build_choice_for(instance_id, tag, choice)
+        .map_err(String::from)
 }
 
 pub(super) fn sha256_bytes(hex: &str) -> Result<[u8; 32], String> {

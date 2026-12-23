@@ -1454,6 +1454,7 @@ fn architecture_reinstall_repairs_only_a_still_offered_exact_game() {
         asset: Some((format!("https://example.invalid/{file}"), 1)),
         prerelease: false,
         nightly: None,
+        target_commitish: None,
     };
     let have = |requested, binary| Some(InstalledGameArchitecture { requested, binary });
     let exact = [
@@ -1509,6 +1510,7 @@ fn architecture_launch_guidance_never_offers_an_unavailable_repair() {
         )),
         prerelease: false,
         nightly,
+        target_commitish: None,
     };
     let catalogue = [
         release(stable, None),
@@ -2011,6 +2013,7 @@ fn the_version_is_the_one_the_release_workflow_injects() {
         asset: Some(("u".into(), 1)),
         prerelease: false,
         nightly: None,
+        target_commitish: None,
     };
     assert!(launcher_update(&[r(own_tag())]).is_none());
     assert_eq!(launcher_version(&own_tag()), Some(VERSION));
@@ -2044,6 +2047,7 @@ fn a_launcher_from_the_game_repository_updates_to_this_repositorys_releases() {
         asset: Some(("u".into(), 1)),
         prerelease: false,
         nightly: None,
+        target_commitish: None,
     };
     let mut list = vec![r("v1.1.0"), r("v1.0.1"), r("v1.2.0")];
     list.sort_by(|a, b| compare_versions(&b.tag, &a.tag));
@@ -2365,6 +2369,7 @@ fn launcher_updates_from_earlier_launcher_tags() {
         asset: Some(("u".into(), 1)),
         prerelease: false,
         nightly: None,
+        target_commitish: None,
     };
     assert!(launcher_update(&[r("launcher-v0.0.1")]).is_none());
     assert!(launcher_update(&[r("launcher@99.0.0")]).is_some());
@@ -2907,7 +2912,7 @@ fn reuse_checks_the_source_stamp_even_when_both_preparers_declare_the_same_versi
 
 #[test]
 fn any_missing_extra_sends_the_store_refill_once_per_run() {
-    use std::sync::atomic::AtomicBool;
+    use std::collections::BTreeSet;
     let lacks = |kinds: &[&str]| -> crate::preparer::Extras {
         kinds.iter().map(|k| (k.to_string(), "x".into())).collect()
     };
@@ -2918,22 +2923,32 @@ fn any_missing_extra_sends_the_store_refill_once_per_run() {
         &["sounds", "fonts"],
         &["languages"],
     ] {
-        let asked = AtomicBool::new(false);
-        assert!(refill_wanted(Some(&lacks(kinds)), &asked), "{kinds:?}");
-        // Asked once: the second call in the run says no.
-        assert!(!refill_wanted(Some(&lacks(kinds)), &asked), "{kinds:?}");
+        let asked = Mutex::new(BTreeSet::new());
+        assert!(
+            refill_wanted(Some(&lacks(kinds)), "26.3", &asked),
+            "{kinds:?}"
+        );
+        // Asked once per version: the second call for 26.3 says no, while 26.4 is still asked.
+        assert!(
+            !refill_wanted(Some(&lacks(kinds)), "26.3", &asked),
+            "{kinds:?}"
+        );
+        assert!(
+            refill_wanted(Some(&lacks(kinds)), "26.4", &asked),
+            "{kinds:?}"
+        );
     }
     // Nothing missing or no answer from the preparer: not asked, and a refusal does not use up
-    // the run's one ask.
-    let asked = AtomicBool::new(false);
-    assert!(!refill_wanted(Some(&lacks(&[])), &asked));
-    assert!(!refill_wanted(None, &asked));
-    assert!(refill_wanted(Some(&lacks(&["fonts"])), &asked));
+    // the version's one ask.
+    let asked = Mutex::new(BTreeSet::new());
+    assert!(!refill_wanted(Some(&lacks(&[])), "26.3", &asked));
+    assert!(!refill_wanted(None, "26.3", &asked));
+    assert!(refill_wanted(Some(&lacks(&["fonts"])), "26.3", &asked));
 }
 
 #[test]
 fn refill_own_store_runs_without_asset_index_and_with_unrelated_index() {
-    use std::sync::atomic::AtomicBool;
+    use std::collections::BTreeSet;
     let root = tempfile::tempdir().unwrap();
     let version = root.path().join("versions/v1");
     fs::create_dir_all(&version).unwrap();
@@ -2951,7 +2966,7 @@ fn refill_own_store_runs_without_asset_index_and_with_unrelated_index() {
 
     // Partial own store without any `assets/indexes` directory still triggers a refill once.
     let own_without_index = root.path().join("own-empty");
-    let asked = AtomicBool::new(false);
+    let asked = Mutex::new(BTreeSet::new());
     let calls = std::cell::RefCell::new(Vec::<(String, PathBuf)>::new());
     let record = |pins: &sources::Pins, own: &Path| {
         calls
@@ -2969,10 +2984,51 @@ fn refill_own_store_runs_without_asset_index_and_with_unrelated_index() {
     let own_unrelated = root.path().join("own-unrelated");
     fs::create_dir_all(own_unrelated.join("assets/indexes")).unwrap();
     fs::write(own_unrelated.join("assets/indexes/old.json"), "{}").unwrap();
-    let asked = AtomicBool::new(false);
+    let asked = Mutex::new(BTreeSet::new());
     calls.borrow_mut().clear();
     refill_own_store_with(&version, &own_unrelated, Some(&lacks), &asked, &record);
     assert_eq!(*calls.borrow(), vec![("26.3".to_string(), own_unrelated)]);
+}
+
+#[test]
+fn refill_own_store_asks_once_per_distinct_minecraft_version() {
+    use std::collections::BTreeSet;
+    let root = tempfile::tempdir().unwrap();
+    let make_build = |name: &str, mc: Option<&str>| {
+        let dir = root.path().join("versions").join(name);
+        fs::create_dir_all(&dir).unwrap();
+        if let Some(mc) = mc {
+            fs::write(
+                dir.join("research-lock.json"),
+                serde_json::json!({"minecraft": {
+                    "version": mc,
+                    "client_sha1": "aa",
+                    "manifest_sha1": "bb",
+                }})
+                .to_string(),
+            )
+            .unwrap();
+        }
+        dir
+    };
+    let broken = make_build("broken", None);
+    let b263 = make_build("26.3-0.1.0", Some("26.3"));
+    let b264_a = make_build("26.4-0.1.0", Some("26.4"));
+    let b264_b = make_build("26.4-0.2.0", Some("26.4"));
+    let b2641 = make_build("26.4.1-0.1.0", Some("26.4.1"));
+    let own = root.path().join("own");
+    let lacks: crate::preparer::Extras = vec![("sounds".into(), "The sounds".into())];
+    let asked = Mutex::new(BTreeSet::new());
+    let calls = std::cell::RefCell::new(Vec::<String>::new());
+    let record = |pins: &sources::Pins, _: &Path| calls.borrow_mut().push(pins.version.clone());
+
+    refill_own_store_with(&broken, &own, Some(&lacks), &asked, &record);
+    refill_own_store_with(&b263, &own, Some(&lacks), &asked, &record);
+    refill_own_store_with(&b264_a, &own, Some(&lacks), &asked, &record);
+    refill_own_store_with(&b264_b, &own, Some(&lacks), &asked, &record);
+    refill_own_store_with(&b2641, &own, Some(&lacks), &asked, &record);
+    refill_own_store_with(&b263, &own, Some(&lacks), &asked, &record);
+    assert_eq!(*calls.borrow(), ["26.3", "26.4", "26.4.1"]);
 }
 
 #[test]
@@ -4118,5 +4174,208 @@ fn startup_probes_missing_extras_once_even_when_repair_runs() {
             .collect::<Vec<_>>(),
         ["missing-extras", "extras", "data-file"],
         "finish_preparation must feed the unlocked missing-extras probe without probing again under lock"
+    );
+}
+
+#[test]
+fn available_game_lines_collects_sorts_newest_first_and_falls_back_to_legacy() {
+    use crate::instances::GameLine;
+    let make = |tag: &str, nightly: Option<&str>| Release {
+        tag: tag.into(),
+        name: String::new(),
+        body: String::new(),
+        date: String::new(),
+        time: String::new(),
+        published_at: String::new(),
+        asset: Some(("https://example.invalid/a.tar.gz".into(), 1)),
+        prerelease: false,
+        nightly: nightly.map(str::to_owned),
+        target_commitish: None,
+    };
+    let l263 = GameLine::parse("26.3").unwrap();
+    let l264 = GameLine::parse("26.4").unwrap();
+    let l2641 = GameLine::parse("26.4.1").unwrap();
+
+    assert_eq!(available_game_lines(&[], &[], None), vec![l263.clone()]);
+    assert_eq!(
+        available_game_lines(&[], &[], Some(&l2641)),
+        vec![l2641.clone()]
+    );
+    let releases = [
+        make("26.3-0.1.0", None),
+        make("nightly-26.4-2026-12-20-1a2b3c4", Some("nightly-26.4")),
+    ];
+    let installed = [
+        "native-aaaaaaa-0123456789abcdef".to_owned(),
+        "26.4.1-0.1.0".to_owned(),
+        "26.3-0.1.0".to_owned(),
+    ];
+    assert_eq!(
+        available_game_lines(&releases, &installed, Some(&l264)),
+        vec![l2641, l264, l263]
+    );
+}
+
+#[test]
+fn available_game_lines_with_surfaces_imported_and_opaque_installed_builds() {
+    use crate::instances::GameLine;
+    let l263 = GameLine::parse("26.3").unwrap();
+    let l264 = GameLine::parse("26.4").unwrap();
+    let imported = "imported-2026-12-20-1a2b3c4".to_owned();
+    let installed = [imported.clone()];
+    let installed_lines = std::collections::BTreeMap::from([(imported, l264.clone())]);
+
+    assert_eq!(
+        available_game_lines_with(&[], &installed, &installed_lines, Some(&l263)),
+        vec![l264.clone(), l263]
+    );
+    assert_eq!(
+        available_game_lines_with(&[], &installed, &installed_lines, None),
+        vec![l264]
+    );
+}
+
+#[test]
+fn played_version_id_for_line_in_reads_disk_or_tag_or_fallback_without_global_bleed() {
+    use crate::instances::GameLine;
+    let root = tempfile::tempdir().unwrap();
+    let versions = root.path();
+    let l263 = GameLine::parse("26.3").unwrap();
+    let l264 = GameLine::parse("26.4").unwrap();
+    let l2641 = GameLine::parse("26.4.1").unwrap();
+
+    let install_build = |tag: &str, release_json: Option<&str>, lock_json: Option<&str>| {
+        let dir = versions.join(tag);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join(COMPLETE), "").unwrap();
+        if let Some(text) = release_json {
+            fs::write(dir.join(RELEASE_FILE), text).unwrap();
+        }
+        if let Some(text) = lock_json {
+            fs::write(dir.join("research-lock.json"), text).unwrap();
+        }
+    };
+    install_build(
+        "26.3-0.1.0",
+        Some(r#"{"version_id":"26.3","vanilla":"26.3"}"#),
+        None,
+    );
+    install_build(
+        "26.4-0.1.0",
+        Some(r#"{"version_id":"26.4-pre1","vanilla":"26.4 Pre-Release 1"}"#),
+        Some(r#"{"minecraft":{"version":"26.4"}}"#),
+    );
+    install_build(
+        "26.4.1-0.1.0",
+        None,
+        Some(r#"{"minecraft":{"version":"26.4.1"}}"#),
+    );
+
+    assert_eq!(
+        played_version_id_for_line_in(versions, Some("26.4-0.1.0"), &l263),
+        "26.4-pre1"
+    );
+    assert_eq!(
+        played_version_id_for_line_in(versions, Some("26.4.1-0.1.0"), &l263),
+        "26.4.1"
+    );
+    assert_eq!(
+        played_version_id_for_line_in(versions, Some("26.4-0.9.0"), &l263),
+        "26.4"
+    );
+    assert_eq!(
+        played_version_id_for_line_in(versions, None, &l2641),
+        "26.4.1"
+    );
+    assert_eq!(
+        played_version_id_for_line_in(versions, Some("imported-untagged"), &l264),
+        "26.4"
+    );
+}
+
+#[test]
+fn check_updates_for_line_scopes_by_line_channel_pin_and_keeps_feeds_independent() {
+    use crate::instances::{Channel, GameLine};
+    let make = |tag: &str, nightly: Option<&str>| Release {
+        tag: tag.into(),
+        name: String::new(),
+        body: String::new(),
+        date: String::new(),
+        time: String::new(),
+        published_at: String::new(),
+        asset: Some(("https://example.invalid/a.tar.gz".into(), 1)),
+        prerelease: false,
+        nightly: nightly.map(str::to_owned),
+        target_commitish: None,
+    };
+    let offers = vec![
+        make("26.4.1-0.1.0", None),
+        make("26.4-0.2.0", None),
+        make("26.3-0.2.0", None),
+        make("nightly-26.4-2026-12-20-1a2b3c4", Some("nightly-26.4")),
+    ];
+    let launcher_rel = make("v9.9.9", None);
+    let l263 = GameLine::parse("26.3").unwrap();
+    let l264 = GameLine::parse("26.4").unwrap();
+    let l2641 = GameLine::parse("26.4.1").unwrap();
+
+    let u264 = check_updates_for_line_with(
+        &l264,
+        Channel::Stable,
+        None,
+        || Ok::<_, String>(offers.clone()),
+        || vec!["26.4-0.1.0".into(), "26.3-0.2.0".into()],
+        || Ok(Some(launcher_rel.clone())),
+    );
+    assert_eq!(
+        u264.sunrise.as_ref().map(|r| r.tag.as_str()),
+        Some("26.4-0.2.0")
+    );
+    assert_eq!(
+        u264.launcher.as_ref().map(|r| r.tag.as_str()),
+        Some("v9.9.9")
+    );
+    assert!(u264.sunrise_error.is_none() && u264.launcher_error.is_none());
+
+    let u2641 = check_updates_for_line_with(
+        &l2641,
+        Channel::Stable,
+        None,
+        || Ok::<_, String>(offers.clone()),
+        || vec!["26.4-0.2.0".into()],
+        || Ok(None),
+    );
+    assert_eq!(
+        u2641.sunrise.as_ref().map(|r| r.tag.as_str()),
+        Some("26.4.1-0.1.0")
+    );
+
+    let pinned = check_updates_for_line_with(
+        &l264,
+        Channel::Stable,
+        Some("26.4-0.1.0"),
+        || Ok::<_, String>(offers.clone()),
+        || panic!("pinned check should not scan installed versions"),
+        || Ok(Some(launcher_rel.clone())),
+    );
+    assert!(pinned.sunrise.is_none());
+    assert_eq!(
+        pinned.launcher.as_ref().map(|r| r.tag.as_str()),
+        Some("v9.9.9")
+    );
+
+    let game_err = check_updates_for_line_with(
+        &l263,
+        Channel::Nightly,
+        None,
+        || Err("offline"),
+        Vec::new,
+        || Err(LauncherCheckError::Unavailable("launcher offline".into())),
+    );
+    assert!(game_err.sunrise.is_none());
+    assert_eq!(game_err.sunrise_error.as_deref(), Some("offline"));
+    assert_eq!(
+        game_err.launcher_error,
+        Some(LauncherCheckError::Unavailable("launcher offline".into()))
     );
 }

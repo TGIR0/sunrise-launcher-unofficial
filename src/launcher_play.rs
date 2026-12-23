@@ -257,6 +257,7 @@ impl Launcher {
                         let select = !for_instance || self.launcher_version().is_none();
                         if select {
                             self.settings.selected = Some(tag.clone());
+                            self.refresh_installed();
                         }
                         // Pruning reads settings from disk: protect the selection only once
                         // it has been saved there. A failed save leaves all versions in place.

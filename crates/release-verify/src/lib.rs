@@ -20,6 +20,10 @@ pub const SIGNATURE: &str = "SHA256SUMS.sig";
 /// version (`horizon release <channel>-<date>-<commit>`) rather than for the channel, so one
 /// build can't be served as another. Current launchers require this signature for both channels.
 pub const SIGNATURE_V2: &str = "SHA256SUMS.v2.sig";
+/// Release metadata asset name carried alongside signed game releases.
+pub const RELEASE_FILE: &str = "sunrise-release.json";
+/// Game line implied by legacy unversioned Nightly and Dev tags.
+pub const LEGACY_GAME_LINE: &str = "26.3";
 
 /// The repository whose releases this build installs and checks: Sunrise's.
 pub const REPOSITORY: &str = "sunrise-org/sunrise";
@@ -182,7 +186,7 @@ pub fn verify(
     signature: &str,
     keys: &[PublicKey],
 ) -> Result<Vec<(String, String)>, String> {
-    verify_message(tag, &message(tag, sums), sums, signature, keys)
+    verify_message(&message(tag, sums), sums, signature, keys).map_err(|e| e.into_message(tag))
 }
 
 /// [`verify`] for the launcher's own releases ([`launcher_message`]), for a [`launcher_version`] tag only, so no newline enters the signed tag.
@@ -197,21 +201,39 @@ pub fn verify_launcher(
             "{tag:?} is not a launcher release tag (vX.Y.Z), so it was not installed."
         ));
     }
-    verify_message(tag, &launcher_message(tag, sums), sums, signature, keys)
+    verify_message(&launcher_message(tag, sums), sums, signature, keys)
+        .map_err(|e| e.into_message(tag))
+}
+
+enum VerifyError {
+    NoKeys,
+    BadSignature,
+    NotText,
+    BadSums(String),
+}
+
+impl VerifyError {
+    fn into_message(self, tag: &str) -> String {
+        match self {
+            Self::NoKeys => "This build has no release key built in, so it can't check downloads: none are installed.".into(),
+            Self::BadSignature => format!(
+                "{tag}'s signature doesn't match Sunrise's release key, so it was not installed. \
+                 The download may have been tampered with: please report it on Discord or GitHub."
+            ),
+            Self::NotText => format!("{SUMS} is not text"),
+            Self::BadSums(message) => message,
+        }
+    }
 }
 
 fn verify_message(
-    tag: &str,
     message: &[u8],
     sums: &[u8],
     signature: &str,
     keys: &[PublicKey],
-) -> Result<Vec<(String, String)>, String> {
+) -> Result<Vec<(String, String)>, VerifyError> {
     if keys.is_empty() {
-        return Err(
-            "This build has no release key built in, so it can't check downloads: none are installed."
-                .into(),
-        );
+        return Err(VerifyError::NoKeys);
     }
     let signed = signature
         .lines()
@@ -224,13 +246,10 @@ fn verify_message(
             })
         });
     if !signed {
-        return Err(format!(
-            "{tag}'s signature doesn't match Sunrise's release key, so it was not installed. \
-             The download may have been tampered with: please report it on Discord or GitHub."
-        ));
+        return Err(VerifyError::BadSignature);
     }
-    let text = std::str::from_utf8(sums).map_err(|_| format!("{SUMS} is not text"))?;
-    parse_sums(text)
+    let text = std::str::from_utf8(sums).map_err(|_| VerifyError::NotText)?;
+    parse_sums(text).map_err(VerifyError::BadSums)
 }
 
 /// The channel nightly builds are signed for (nightly-build.yml): their message is
@@ -283,6 +302,195 @@ pub fn is_nightly(tag: &str) -> bool {
     Channel::of(tag) == Some(Channel::Nightly)
 }
 
+fn is_decimal_part(part: &str) -> bool {
+    !part.is_empty()
+        && part.bytes().all(|b| b.is_ascii_digit())
+        && (part == "0" || !part.starts_with('0'))
+}
+
+fn is_semver_core(text: &str) -> bool {
+    let mut parts = text.split('.');
+    matches!(
+        (parts.next(), parts.next(), parts.next(), parts.next()),
+        (Some(major), Some(minor), Some(patch), None)
+            if is_decimal_part(major) && is_decimal_part(minor) && is_decimal_part(patch)
+    )
+}
+
+/// Whether `text` is a 2- or 3-part dot-separated Minecraft version without leading zeros.
+pub fn is_game_version(text: &str) -> bool {
+    let mut parts = text.split('.');
+    match (parts.next(), parts.next(), parts.next(), parts.next()) {
+        (Some(a), Some(b), None, None) => is_decimal_part(a) && is_decimal_part(b),
+        (Some(a), Some(b), Some(c), None) => {
+            is_decimal_part(a) && is_decimal_part(b) && is_decimal_part(c)
+        }
+        _ => false,
+    }
+}
+
+fn stable_game_version(tag: &str) -> Option<&str> {
+    let (game, release) = tag.split_once('-')?;
+    (is_game_version(game) && is_semver_core(release)).then_some(game)
+}
+
+/// Parsed components of a Nightly or Dev build version.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BuildVersion<'a> {
+    pub channel: Channel,
+    pub game: Option<&'a str>,
+    pub date: &'a str,
+    pub commit: &'a str,
+}
+
+impl<'a> BuildVersion<'a> {
+    /// Game line for this build, defaulting legacy unversioned builds to [`LEGACY_GAME_LINE`].
+    pub const fn game_line(self) -> &'a str {
+        match self.game {
+            Some(game) => game,
+            None => LEGACY_GAME_LINE,
+        }
+    }
+}
+
+fn split_date_commit(rest: &str) -> Option<(&str, &str)> {
+    let (date, tail) = rest.split_at_checked(10)?;
+    let commit = tail.strip_prefix('-')?;
+    (is_date(date) && is_commit(commit)).then_some((date, commit))
+}
+
+/// Parses a legacy or versioned Nightly/Dev build ID.
+pub fn parse_build(channel: Channel, version: &str) -> Option<BuildVersion<'_>> {
+    let rest = version.strip_prefix(channel.tag())?.strip_prefix('-')?;
+    if let Some((date, commit)) = split_date_commit(rest) {
+        return Some(BuildVersion {
+            channel,
+            game: None,
+            date,
+            commit,
+        });
+    }
+    let (game, after_game) = rest.split_once('-')?;
+    if !is_game_version(game) {
+        return None;
+    }
+    let (date, commit) = split_date_commit(after_game)?;
+    Some(BuildVersion {
+        channel,
+        game: Some(game),
+        date,
+        commit,
+    })
+}
+
+/// Parsed components of a rolling or dated Nightly release tag.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NightlyTag<'a> {
+    pub game: Option<&'a str>,
+    pub date: Option<&'a str>,
+}
+
+impl<'a> NightlyTag<'a> {
+    /// Game line for this Nightly tag, defaulting legacy tags to [`LEGACY_GAME_LINE`].
+    pub const fn game_line(self) -> &'a str {
+        match self.game {
+            Some(game) => game,
+            None => LEGACY_GAME_LINE,
+        }
+    }
+}
+
+/// Parses a rolling or dated Nightly tag (`nightly`, `nightly-<date>`, `nightly-<mc>`, `nightly-<mc>-<date>`).
+pub fn parse_nightly_tag(tag: &str) -> Option<NightlyTag<'_>> {
+    if tag == NIGHTLY {
+        return Some(NightlyTag {
+            game: None,
+            date: None,
+        });
+    }
+    let rest = tag.strip_prefix(NIGHTLY)?.strip_prefix('-')?;
+    if is_date(rest) {
+        return Some(NightlyTag {
+            game: None,
+            date: Some(rest),
+        });
+    }
+    if is_game_version(rest) {
+        return Some(NightlyTag {
+            game: Some(rest),
+            date: None,
+        });
+    }
+    let (game, date) = rest.split_once('-')?;
+    (is_game_version(game) && is_date(date)).then_some(NightlyTag {
+        game: Some(game),
+        date: Some(date),
+    })
+}
+
+/// Parses a rolling channel tag (`nightly`, `nightly-<mc>`, `dev`, `dev-<mc>`).
+pub fn parse_channel_tag(tag: &str) -> Option<(Channel, Option<&str>)> {
+    let channel = Channel::of(tag)?;
+    let rest = tag.strip_prefix(channel.tag())?;
+    if rest.is_empty() {
+        return Some((channel, None));
+    }
+    let game = rest.strip_prefix('-')?;
+    is_game_version(game).then_some((channel, Some(game)))
+}
+
+/// Formats the rolling channel tag for `channel` and optional game version.
+pub fn channel_tag_for(channel: Channel, game: Option<&str>) -> String {
+    match game {
+        Some(mc) => format!("{}-{mc}", channel.tag()),
+        None => channel.tag().to_owned(),
+    }
+}
+
+/// Returns the Minecraft game line for stable, Nightly, or Dev tags, or `None` for legacy/non-game tags.
+pub fn tag_game_line(tag: &str) -> Option<&str> {
+    if let Some(game) = stable_game_version(tag) {
+        return Some(game);
+    }
+    if let Some(nightly) = parse_nightly_tag(tag) {
+        return Some(nightly.game_line());
+    }
+    if let Some((_, game)) = parse_channel_tag(tag) {
+        return Some(game.unwrap_or(LEGACY_GAME_LINE));
+    }
+    let channel = Channel::of(tag)?;
+    parse_build(channel, tag).map(BuildVersion::game_line)
+}
+
+/// Verifies that a release's reported game version matches what its tag expects.
+pub fn check_game_version(tag: &str, expected: &str, actual: &str) -> Result<(), String> {
+    if expected == actual {
+        Ok(())
+    } else {
+        Err(format!(
+            "{tag} is for Minecraft {actual}, not {expected}: it was not installed."
+        ))
+    }
+}
+
+fn tag_requires_release_file(tag: &str) -> bool {
+    if let Some(nightly) = parse_nightly_tag(tag) {
+        return nightly.game.is_some();
+    }
+    if let Some((_, game)) = parse_channel_tag(tag) {
+        return game.is_some();
+    }
+    if let Some(build) = Channel::of(tag).and_then(|channel| parse_build(channel, tag)) {
+        return build.game.is_some();
+    }
+    stable_game_version(tag).is_some_and(|mc| mc != LEGACY_GAME_LINE)
+}
+
+/// Whether `source` or `tag` requires a signed [`RELEASE_FILE`] under the S3 contract.
+pub fn requires_release_file(source: &str, tag: &str) -> bool {
+    tag_requires_release_file(source) || tag_requires_release_file(tag)
+}
+
 /// The version a nightly is listed as, from its release title ("Nightly 2026-10-28 · 0c02067"):
 /// `nightly-2026-10-28-0c02067`. `published` (GitHub's `published_at`) dates a title without one.
 /// For listing only: what installs is checked against [`build_title_version`], which has no
@@ -292,24 +500,48 @@ pub fn nightly_version(title: &str, published: &str) -> String {
         .strip_prefix("Nightly ")
         .unwrap_or_default()
         .split(" · ");
-    let date = words
-        .next()
-        .filter(|d| is_date(d))
-        .unwrap_or_else(|| published.get(..10).unwrap_or(published));
+    let head = words.next().unwrap_or_default();
+    let fallback = published.get(..10).unwrap_or(published);
+    let (game, date) = if is_date(head) {
+        (None, head)
+    } else if is_game_version(head) {
+        (Some(head), fallback)
+    } else if let Some((game, date)) = head
+        .split_once(' ')
+        .filter(|&(g, d)| is_game_version(g) && is_date(d))
+    {
+        (Some(game), date)
+    } else {
+        (None, fallback)
+    };
     let commit = words
         .next()
         .filter(|c| !c.is_empty() && c.chars().all(|c| c.is_ascii_hexdigit()));
-    match commit {
-        Some(commit) => format!("{NIGHTLY}-{date}-{commit}"),
-        None => format!("{NIGHTLY}-{date}"),
+    match (game, commit) {
+        (Some(mc), Some(commit)) => format!("{NIGHTLY}-{mc}-{date}-{commit}"),
+        (Some(mc), None) => format!("{NIGHTLY}-{mc}-{date}"),
+        (None, Some(commit)) => format!("{NIGHTLY}-{date}-{commit}"),
+        (None, None) => format!("{NIGHTLY}-{date}"),
     }
+}
+
+fn leading_date(rest: &str) -> Option<&str> {
+    let (date, tail) = rest.split_at_checked(10)?;
+    (is_date(date) && (tail.is_empty() || tail.starts_with('-'))).then_some(date)
 }
 
 /// The date of a nightly's version or tag (`nightly-2026-10-28-0c02067`, `nightly-2026-10-28`):
 /// nightlies follow every release and each other by it.
 pub fn nightly_date(version: &str) -> Option<&str> {
-    let date = version.strip_prefix("nightly-")?.get(..10)?;
-    is_date(date).then_some(date)
+    let rest = version.strip_prefix(NIGHTLY)?.strip_prefix('-')?;
+    if let Some(date) = leading_date(rest) {
+        return Some(date);
+    }
+    let (game, after_game) = rest.split_once('-')?;
+    if !is_game_version(game) {
+        return None;
+    }
+    leading_date(after_game)
 }
 
 fn is_date(text: &str) -> bool {
@@ -396,11 +628,19 @@ pub fn sdk_digest(
 /// version it installs as, so a title that doesn't name its date and commit is refused rather than
 /// dated by when GitHub says it was published.
 pub fn build_title_version(channel: Channel, title: &str) -> Option<String> {
-    let (date, commit) = title
+    let (head, commit) = title
         .strip_prefix(channel.title())?
         .strip_prefix(' ')?
         .split_once(" · ")?;
-    (is_date(date) && is_commit(commit)).then(|| format!("{}-{date}-{commit}", channel.tag()))
+    if !is_commit(commit) {
+        return None;
+    }
+    if is_date(head) {
+        return Some(format!("{}-{head}-{commit}", channel.tag()));
+    }
+    let (game, date) = head.split_once(' ')?;
+    (is_game_version(game) && is_date(date))
+        .then(|| format!("{}-{game}-{date}-{commit}", channel.tag()))
 }
 
 fn is_commit(text: &str) -> bool {
@@ -410,16 +650,9 @@ fn is_commit(text: &str) -> bool {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
-/// Whether `version` is a full version of a build of `channel`, `<channel>-<date>-<commit>`, the
-/// form its [`SIGNATURE_V2`] is signed for.
+/// Whether `version` is a full version of a build of `channel`, the form [`SIGNATURE_V2`] signs.
 pub fn is_build(channel: Channel, version: &str) -> bool {
-    version
-        .strip_prefix(channel.tag())
-        .and_then(|rest| rest.strip_prefix('-'))
-        .and_then(|rest| rest.split_at_checked(10))
-        .is_some_and(|(date, commit)| {
-            is_date(date) && commit.strip_prefix('-').is_some_and(is_commit)
-        })
+    parse_build(channel, version).is_some()
 }
 
 /// The signed SHA-256 of `asset` in the build of `channel` (the channel the caller asked for) that

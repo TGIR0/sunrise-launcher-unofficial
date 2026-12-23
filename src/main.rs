@@ -211,7 +211,8 @@ struct Launcher {
     install_next: Option<Release>,
     releases: Load<Vec<Release>>,
     installed: Vec<String>,
-    known_nightly: Option<String>,
+    known_installs_by_line: std::collections::BTreeMap<instances::GameLine, String>,
+    installed_lines: std::collections::BTreeMap<String, instances::GameLine>,
     installing: Option<(String, backend::InstallPhase)>,
     /// Stops the game build download under way: its own, or the build switch's it serves.
     install_stop: Option<native_mods::Cancellation>,

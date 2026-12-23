@@ -347,6 +347,7 @@ fn install_nightly_selects_the_current_build_cached_by_the_picker() {
                 asset: Some((url, download.size)),
                 prerelease: true,
                 nightly: Some(NIGHTLY.into()),
+                target_commitish: None,
             };
 
             // Exercise both an already-current receipt and a stale receipt without a

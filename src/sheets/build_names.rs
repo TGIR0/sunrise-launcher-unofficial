@@ -12,11 +12,19 @@ pub(crate) fn build_name(tag: &str) -> String {
     }
     channel_build(tag).map_or_else(
         || tag.to_owned(),
-        |(channel, version)| {
-            trf(
+        |(channel, version)| match instances::GameLine::of_tag(tag) {
+            Some(line) => trf(
+                "{game} · {channel} {version}",
+                &[
+                    ("game", line.as_str()),
+                    ("channel", channel_name(channel)),
+                    ("version", &version),
+                ],
+            ),
+            None => trf(
                 "{channel} · {version}",
                 &[("channel", channel_name(channel)), ("version", &version)],
-            )
+            ),
         },
     )
 }
@@ -29,11 +37,28 @@ fn channel_name(channel: instances::Channel) -> &'static str {
     }
 }
 
+/// The commit suffix of a dated Nightly or Dev build tag, or `None` when it carries none.
+pub(crate) fn build_commit(tag: &str) -> Option<&str> {
+    use sunrise_launcher_release_verify::{parse_build, Channel};
+    if let Some(parsed) =
+        parse_build(Channel::Nightly, tag).or_else(|| parse_build(Channel::Dev, tag))
+    {
+        return Some(parsed.commit);
+    }
+    dated_channel(tag)?;
+    let (left, suffix) = tag.rsplit_once('-')?;
+    let date = left.get(left.len().checked_sub(10)?..)?;
+    if chrono::NaiveDate::parse_from_str(date, "%Y-%m-%d").is_err() {
+        return None;
+    }
+    (!suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_alphanumeric())).then_some(suffix)
+}
+
 /// [`build_name`] with a dated build's short commit, which tells apart two builds of one day.
 pub(crate) fn build_name_with_commit(tag: &str) -> String {
     let name = build_name(tag);
-    match dated_channel(tag).and(tag.rsplit_once('-')) {
-        Some((_, commit)) => trf(
+    match build_commit(tag) {
+        Some(commit) => trf(
             "{build} ({commit})",
             &[("build", &name), ("commit", commit)],
         ),

@@ -2,7 +2,191 @@
 use super::{Release, RELEASE_FILE};
 use chrono::NaiveDate;
 use std::{cmp::Ordering, collections::BTreeMap};
-use sunrise_launcher_release_verify::Channel;
+use sunrise_launcher_domain::GameLine;
+use sunrise_launcher_release_verify::{
+    channel_tag_for, check_game_version, is_build, is_game_version, parse_build, parse_nightly_tag,
+    requires_release_file, tag_game_line, Channel,
+};
+
+/// Authenticated release metadata extracted from a verified `sunrise-release.json`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct VerifiedReleaseFacts {
+    pub(crate) build: String,
+    pub(crate) commit: String,
+    pub(crate) version_id: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ReleaseFactsError(String);
+
+impl std::fmt::Display for ReleaseFactsError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl From<ReleaseFactsError> for String {
+    fn from(error: ReleaseFactsError) -> Self {
+        error.0
+    }
+}
+
+/// Validates a signed `sunrise-release.json` payload against S3 contract v1.
+pub(crate) fn verify_release_facts(
+    source: &str,
+    tag: &str,
+    bytes: &[u8],
+    expected_commit: Option<&str>,
+) -> Result<VerifiedReleaseFacts, ReleaseFactsError> {
+    #[derive(serde::Deserialize)]
+    struct RawFacts {
+        contract: u32,
+        #[serde(default)]
+        launcher_min: Option<String>,
+        channel: String,
+        build: String,
+        commit: String,
+        version_id: String,
+        #[serde(default)]
+        branch: Option<String>,
+    }
+    let facts: RawFacts = serde_json::from_slice(bytes)
+        .map_err(|e| ReleaseFactsError(format!("{RELEASE_FILE}: {e}")))?;
+    if facts.contract != 1 {
+        return Err(ReleaseFactsError(format!(
+            "{RELEASE_FILE}: unsupported contract {} (update the launcher)",
+            facts.contract
+        )));
+    }
+    check_facts_launcher_min(source, tag, facts.launcher_min.as_deref())?;
+    if !is_game_version(&facts.version_id) {
+        return Err(ReleaseFactsError(format!(
+            "{RELEASE_FILE}: invalid version_id {:?}",
+            facts.version_id
+        )));
+    }
+    if let Some(expected_mc) = tag_game_line(tag) {
+        if tag_game_line(source) != Some(expected_mc) {
+            return Err(ReleaseFactsError(format!(
+                "{source} does not match Minecraft {expected_mc} for {tag}"
+            )));
+        }
+        check_game_version(tag, expected_mc, &facts.version_id).map_err(ReleaseFactsError)?;
+    }
+    let channel = Channel::of(source);
+    let expected_channel = match channel {
+        Some(Channel::Nightly) => "nightly",
+        Some(Channel::Dev) => "dev",
+        None => "stable",
+    };
+    if facts.channel != expected_channel {
+        return Err(ReleaseFactsError(format!(
+            "{RELEASE_FILE}: channel {:?} does not match {expected_channel:?}",
+            facts.channel
+        )));
+    }
+    if facts.build != tag {
+        return Err(ReleaseFactsError(format!(
+            "{RELEASE_FILE}: build {:?} does not match {tag:?}",
+            facts.build
+        )));
+    }
+    check_facts_commit(source, tag, channel, &facts.commit, expected_commit)?;
+    if let Some(branch) = facts.branch.as_deref() {
+        check_facts_branch(channel, &facts.version_id, branch)?;
+    }
+    Ok(VerifiedReleaseFacts {
+        build: facts.build,
+        commit: facts.commit,
+        version_id: facts.version_id,
+    })
+}
+
+fn check_facts_launcher_min(
+    source: &str,
+    tag: &str,
+    launcher_min: Option<&str>,
+) -> Result<(), ReleaseFactsError> {
+    let Some(required_raw) = launcher_min else {
+        if requires_release_file(source, tag) {
+            return Err(ReleaseFactsError(format!(
+                "{RELEASE_FILE}: missing launcher_min"
+            )));
+        }
+        return Ok(());
+    };
+    let required = semver::Version::parse(required_raw).map_err(|_| {
+        ReleaseFactsError(format!(
+            "{RELEASE_FILE}: invalid launcher_min {required_raw:?}"
+        ))
+    })?;
+    let current = semver::Version::parse(super::VERSION)
+        .or_else(|_| semver::Version::parse(env!("CARGO_PKG_VERSION")))
+        .map_err(|e| ReleaseFactsError(format!("invalid launcher version: {e}")))?;
+    if current < required {
+        return Err(ReleaseFactsError(format!(
+            "{RELEASE_FILE}: requires Sunrise Launcher {required} or newer (current {current})"
+        )));
+    }
+    Ok(())
+}
+
+fn check_facts_commit(
+    source: &str,
+    tag: &str,
+    channel: Option<Channel>,
+    commit: &str,
+    expected_commit: Option<&str>,
+) -> Result<(), ReleaseFactsError> {
+    if !full_commit(commit) {
+        return Err(ReleaseFactsError(format!(
+            "{RELEASE_FILE}: invalid commit {commit:?}"
+        )));
+    }
+    if let Some(expected) = expected_commit {
+        if commit != expected {
+            return Err(ReleaseFactsError(format!(
+                "{RELEASE_FILE}: commit {commit} does not match {expected}"
+            )));
+        }
+    }
+    let Some(channel) = channel else {
+        return Ok(());
+    };
+    let parsed = parse_build(channel, tag).ok_or_else(|| {
+        ReleaseFactsError(format!("{tag:?} is not a valid {} build", channel.tag()))
+    })?;
+    let source_ok = match channel {
+        Channel::Dev => source == tag,
+        Channel::Nightly => parse_nightly_tag(source).is_some_and(|src| {
+            src.game == parsed.game && (src.date.is_none() || src.date == Some(parsed.date))
+        }),
+    };
+    if !source_ok || !commit.starts_with(parsed.commit) {
+        return Err(ReleaseFactsError(format!(
+            "{RELEASE_FILE}: commit {commit} does not match {source}/{tag}"
+        )));
+    }
+    Ok(())
+}
+
+fn check_facts_branch(
+    channel: Option<Channel>,
+    version_id: &str,
+    branch: &str,
+) -> Result<(), ReleaseFactsError> {
+    let allowed = match channel {
+        Some(Channel::Nightly) => branch == "main" || branch == format!("nightly/{version_id}"),
+        Some(Channel::Dev) => branch == "main" || branch == format!("dev/{version_id}"),
+        None => branch == format!("release/{version_id}"),
+    };
+    if !allowed {
+        return Err(ReleaseFactsError(format!(
+            "{RELEASE_FILE}: branch {branch:?} is not allowed for {version_id}"
+        )));
+    }
+    Ok(())
+}
 
 /// Look up an explicit Dev build by its exact tag, independently of the catalog, or return None
 /// for a different channel. Its title and SHA256SUMS.v2.sig must both name that exact build.
@@ -10,7 +194,7 @@ pub(super) fn dev(tag: &str) -> Result<Option<Release>, String> {
     if Channel::of(tag) != Some(Channel::Dev) {
         return Ok(None);
     }
-    if !sunrise_launcher_release_verify::is_build(Channel::Dev, tag) {
+    if !is_build(Channel::Dev, tag) {
         return Err(crate::i18n::trf(
             "{tag} is not a full Dev tag (dev-<date>-<commit>).",
             &[("tag", tag)],
@@ -61,6 +245,12 @@ fn dev_in(list: &[serde_json::Value], tag: &str, assets: &[Option<&str>]) -> Opt
     let mut dev = super::parse_releases(list, assets, keep)
         .into_iter()
         .find(|r| r.tag == tag && r.prerelease)?;
+    let commit_ok = dev.target_commitish.as_deref().is_none_or(|tc| {
+        parse_build(Channel::Dev, tag).is_some_and(|b| full_commit(tc) && tc.starts_with(b.commit))
+    });
+    if !commit_ok {
+        return None;
+    }
     // Its GitHub tag is its version: its files are there, and it installs and verifies as that.
     dev.nightly = Some(dev.tag.clone());
     Some(dev)
@@ -72,6 +262,74 @@ pub(super) fn by_tag<'a>(releases: &'a [Release], tag: &str) -> Option<&'a Relea
         .find(|release| release.tag == tag || release.nightly.as_deref() == Some(tag))
 }
 
+fn dated_source_for_rolling(source: &str, tag: &str) -> Option<String> {
+    let src = parse_nightly_tag(source).filter(|n| n.date.is_none())?;
+    let build = parse_build(Channel::Nightly, tag).filter(|b| b.game == src.game)?;
+    Some(format!(
+        "{}-{}",
+        channel_tag_for(Channel::Nightly, build.game),
+        build.date
+    ))
+}
+
+fn exact_commit_in(list: &[serde_json::Value], source: &str, tag: &str) -> Option<String> {
+    let releases = super::exact_game_releases_with(list, &[]);
+    let dated = dated_source_for_rolling(source, tag);
+    let pick = |wanted_source: &str| {
+        releases
+            .iter()
+            .find(|r| {
+                r.tag == tag && r.nightly.as_deref().unwrap_or(r.tag.as_str()) == wanted_source
+            })
+            .and_then(|r| r.target_commitish.as_deref())
+            .filter(|tc| {
+                full_commit(tc)
+                    && Channel::of(tag).is_none_or(|ch| {
+                        parse_build(ch, tag).is_some_and(|b| tc.starts_with(b.commit))
+                    })
+            })
+            .map(str::to_owned)
+    };
+    pick(source).or_else(|| dated.as_deref().and_then(pick))
+}
+
+/// Looks up a release's published full commit (`target_commitish`) for an exact source and tag.
+pub(crate) fn exact_commit_for(source: &str, tag: &str) -> Option<String> {
+    if Channel::of(tag) == Some(Channel::Dev) {
+        return dev(tag).ok().flatten().and_then(|r| r.target_commitish);
+    }
+    let list = super::release_list().ok()?;
+    exact_commit_in(&list, source, tag)
+}
+
+/// Resolves the authenticated dated Nightly copy carrying `file` for a rotated rolling source.
+pub(crate) fn exact_dated_nightly(
+    source: &str,
+    tag: &str,
+    file: &str,
+    requested: Option<super::GameArchitecture>,
+) -> Option<Release> {
+    let dated = dated_source_for_rolling(source, tag)?;
+    let list = super::release_list().ok()?;
+    let mut release = super::exact_game_releases_with(&list, &[Some(file)])
+        .into_iter()
+        .find(|r| {
+            r.tag == tag && r.nightly.as_deref() == Some(dated.as_str()) && r.asset.is_some()
+        })?;
+    if file == sunrise_launcher_sdk::INDEX {
+        let target = super::installation::sdk_target(requested)?;
+        super::check_sdk_offer_strict(
+            &mut release,
+            target,
+            &crate::native_mods::sdk_cache::Base::from_env(),
+            &sunrise_launcher_release_verify::trusted_keys_for(super::GAME_REPO),
+        )
+        .ok()?;
+        release.asset.as_ref()?;
+    }
+    Some(release)
+}
+
 /// Best local commit identity for a Nightly or Dev build. Without installed facts, the
 /// version tag supplies only its validated prefix. This is for display, not admission.
 pub fn build_revision(tag: &str) -> Option<String> {
@@ -80,10 +338,8 @@ pub fn build_revision(tag: &str) -> Option<String> {
 
 fn build_revision_in(versions: &std::path::Path, tag: &str) -> Option<String> {
     let channel = Channel::of(tag)?;
-    if !sunrise_launcher_release_verify::is_build(channel, tag) {
-        return None;
-    }
-    let (_, prefix) = tag.rsplit_once('-')?;
+    let parsed = parse_build(channel, tag)?;
+    let prefix = parsed.commit;
     Some(if full_commit(prefix) {
         prefix.to_owned()
     } else {
@@ -98,11 +354,17 @@ fn build_revision_in(versions: &std::path::Path, tag: &str) -> Option<String> {
 struct SignedIdentity {
     commit: String,
     day: NaiveDate,
+    line: GameLine,
 }
 
 impl SignedIdentity {
     fn read(release: &Release) -> Option<Self> {
         let source = release.nightly.as_deref()?;
+        if requires_release_file(source, &release.tag)
+            && !release.target_commitish.as_deref().is_some_and(full_commit)
+        {
+            return None;
+        }
         let bytes = super::fetch_small(&crate::signed::asset_url(source, RELEASE_FILE)).ok()??;
         let digest = crate::signed::build_digest(
             source,
@@ -115,39 +377,46 @@ impl SignedIdentity {
         if sunrise_launcher_release_verify::sha256_hex(&bytes) != digest {
             return None;
         }
-        Self::decode(&release.tag, &bytes)
+        Self::decode_for(
+            source,
+            &release.tag,
+            &bytes,
+            release.target_commitish.as_deref(),
+        )
+    }
+
+    fn decode_for(
+        source: &str,
+        tag: &str,
+        verified: &[u8],
+        expected_commit: Option<&str>,
+    ) -> Option<Self> {
+        let channel = Channel::of(tag)?;
+        let parsed = parse_build(channel, tag)?;
+        let facts = verify_release_facts(source, tag, verified, expected_commit).ok()?;
+        Some(Self {
+            commit: facts.commit,
+            day: NaiveDate::parse_from_str(parsed.date, "%Y-%m-%d").ok()?,
+            line: GameLine::parse(&facts.version_id)?,
+        })
     }
 
     fn decode(tag: &str, verified: &[u8]) -> Option<Self> {
-        #[derive(serde::Deserialize)]
-        struct Facts {
-            contract: u32,
-            build: String,
-            commit: String,
-        }
-        let facts: Facts = serde_json::from_slice(verified).ok()?;
         let channel = Channel::of(tag)?;
-        if facts.contract != 1
-            || facts.build != tag
-            || !sunrise_launcher_release_verify::is_build(channel, tag)
-            || !full_commit(&facts.commit)
-        {
-            return None;
-        }
-        let (_, suffix) = tag.split_once('-')?;
-        let (day, abbreviated) = suffix.rsplit_once('-')?;
-        if !facts.commit.starts_with(abbreviated) {
-            return None;
-        }
-        Some(Self {
-            commit: facts.commit,
-            day: NaiveDate::parse_from_str(day, "%Y-%m-%d").ok()?,
-        })
+        let parsed = parse_build(channel, tag)?;
+        let source = match channel {
+            Channel::Nightly => channel_tag_for(channel, parsed.game),
+            Channel::Dev => tag.to_owned(),
+        };
+        Self::decode_for(&source, tag, verified, None)
     }
 
     fn compare(&self, other: &Self) -> Option<Ordering> {
         if self.commit == other.commit {
             return Some(Ordering::Equal);
+        }
+        if self.line != other.line {
+            return None;
         }
         let order = self.day.cmp(&other.day);
         // The signed release contract has no sequence within a UTC day.
@@ -155,21 +424,75 @@ impl SignedIdentity {
     }
 }
 
-fn full_commit(commit: &str) -> bool {
+pub(super) fn full_commit(commit: &str) -> bool {
     commit.len() == 40
         && commit
             .bytes()
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
+enum TargetOrder {
+    Channel(SignedIdentity),
+    Stable {
+        tag: String,
+        commit: String,
+        line: GameLine,
+    },
+    Unknown,
+}
+
+fn read_installed_stable(versions_dir: &std::path::Path, tag: &str) -> Option<(String, GameLine)> {
+    if !super::is_game_tag(tag) || !versions_dir.join(tag).join(super::COMPLETE).is_file() {
+        return None;
+    }
+    let bytes = std::fs::read(versions_dir.join(tag).join(RELEASE_FILE)).ok()?;
+    let facts = verify_release_facts(tag, tag, &bytes, None).ok()?;
+    let line = GameLine::parse(&facts.version_id)?;
+    Some((facts.commit, line))
+}
+
+fn compare_installed_stable(
+    versions_dir: &std::path::Path,
+    target_tag: &str,
+    target_line: &GameLine,
+    saved_commit: &str,
+) -> Option<Ordering> {
+    let mut found: Option<Ordering> = None;
+    for entry in std::fs::read_dir(versions_dir).ok()?.flatten() {
+        let Ok(name) = entry.file_name().into_string() else {
+            continue;
+        };
+        let Some((commit, line)) = read_installed_stable(versions_dir, &name) else {
+            continue;
+        };
+        if line != *target_line || !commit.eq_ignore_ascii_case(saved_commit) {
+            continue;
+        }
+        let order = super::compare_game_versions(&name, target_tag);
+        if let Some(prev) = found {
+            if prev != order {
+                return None;
+            }
+        } else {
+            found = Some(order);
+        }
+    }
+    found
+}
+
 pub(crate) struct WorldBuildOrder {
-    target: Option<SignedIdentity>,
+    target: TargetOrder,
+    versions_dir: std::path::PathBuf,
     releases: Vec<Release>,
     comparisons: BTreeMap<String, Option<Ordering>>,
 }
 
 impl WorldBuildOrder {
     pub(crate) fn for_target(tag: &str) -> Self {
+        let versions_dir = super::versions_dir();
+        if super::is_game_tag(tag) {
+            return Self::for_stable_in(versions_dir, tag);
+        }
         let mut releases = super::release_list()
             .map(|list| world_order_releases(&list))
             .unwrap_or_default();
@@ -178,11 +501,30 @@ impl WorldBuildOrder {
         }
         let target = releases
             .iter()
-            .find(|r| r.tag == tag)
-            .and_then(SignedIdentity::read);
+            .filter(|r| r.tag == tag)
+            .find_map(SignedIdentity::read)
+            .map_or(TargetOrder::Unknown, TargetOrder::Channel);
         Self {
             target,
+            versions_dir,
             releases,
+            comparisons: BTreeMap::new(),
+        }
+    }
+
+    fn for_stable_in(versions_dir: std::path::PathBuf, tag: &str) -> Self {
+        let target = match read_installed_stable(&versions_dir, tag) {
+            Some((commit, line)) => TargetOrder::Stable {
+                tag: tag.to_owned(),
+                commit,
+                line,
+            },
+            None => TargetOrder::Unknown,
+        };
+        Self {
+            target,
+            versions_dir,
+            releases: Vec::new(),
             comparisons: BTreeMap::new(),
         }
     }
@@ -197,47 +539,81 @@ impl WorldBuildOrder {
         commit: &str,
         read_signed: impl FnMut(&Release) -> Option<SignedIdentity>,
     ) -> Option<Ordering> {
-        let target = self.target.as_ref()?;
-        if commit == target.commit {
-            return Some(Ordering::Equal);
-        }
-        if !full_commit(commit) {
-            return None;
-        }
-        *self.comparisons.entry(commit.into()).or_insert_with(|| {
-            let mut signed = self
-                .releases
-                .iter()
-                .filter(|r| {
-                    r.nightly.is_some()
-                        && r.tag
-                            .rsplit_once('-')
-                            .is_some_and(|(_, hint)| commit.starts_with(hint))
-                })
-                .filter_map(read_signed)
-                .filter(|identity| identity.commit == commit);
-            let saved = signed.next()?;
-            if signed.any(|identity| identity.day != saved.day) {
-                return None;
+        let normalized = commit.to_ascii_lowercase();
+        match &self.target {
+            TargetOrder::Unknown => None,
+            TargetOrder::Stable {
+                tag,
+                commit: target_commit,
+                line,
+            } => {
+                if commit.eq_ignore_ascii_case(target_commit) {
+                    return Some(Ordering::Equal);
+                }
+                if !full_commit(&normalized) {
+                    return None;
+                }
+                let versions_dir = self.versions_dir.clone();
+                let target_tag = tag.clone();
+                let target_line = line.clone();
+                *self
+                    .comparisons
+                    .entry(normalized.clone())
+                    .or_insert_with(|| {
+                        compare_installed_stable(
+                            &versions_dir,
+                            &target_tag,
+                            &target_line,
+                            &normalized,
+                        )
+                    })
             }
-            saved.compare(target)
-        })
+            TargetOrder::Channel(target) => {
+                if commit.eq_ignore_ascii_case(&target.commit) {
+                    return Some(Ordering::Equal);
+                }
+                if !full_commit(&normalized) {
+                    return None;
+                }
+                *self
+                    .comparisons
+                    .entry(normalized.clone())
+                    .or_insert_with(|| {
+                        let mut signed = self
+                            .releases
+                            .iter()
+                            .filter(|r| {
+                                r.nightly.is_some()
+                                    && Channel::of(&r.tag)
+                                        .and_then(|c| parse_build(c, &r.tag))
+                                        .is_some_and(|b| normalized.starts_with(b.commit))
+                            })
+                            .filter_map(read_signed)
+                            .filter(|identity| identity.commit == normalized);
+                        let saved = signed.next()?;
+                        if signed.any(|identity| {
+                            identity.day != saved.day || identity.line != saved.line
+                        }) {
+                            return None;
+                        }
+                        saved.compare(target)
+                    })
+            }
+        }
     }
 }
 
 fn world_order_releases(list: &[serde_json::Value]) -> Vec<Release> {
-    let mut releases = super::game_releases_with(list, &[]);
+    let mut releases = super::exact_game_releases_with(list, &[]);
     // Use each Dev source once for provenance, independent of the picker and update filters.
     releases.retain(|r| Channel::of(&r.tag) != Some(Channel::Dev));
     releases.extend(
-        super::parse_releases(list, &[], |tag| {
-            sunrise_launcher_release_verify::is_build(Channel::Dev, tag)
-        })
-        .into_iter()
-        .map(|mut dev| {
-            dev.nightly = Some(dev.tag.clone());
-            dev
-        }),
+        super::parse_releases(list, &[], |tag| is_build(Channel::Dev, tag))
+            .into_iter()
+            .map(|mut dev| {
+                dev.nightly = Some(dev.tag.clone());
+                dev
+            }),
     );
     releases
 }
@@ -250,22 +626,41 @@ mod tests {
     #[test]
     fn build_revision_prefers_saved_full_facts_to_the_validated_tag_prefix() {
         let versions = tempfile::tempdir().unwrap();
-        let tag = "nightly-2026-11-20-9425651";
-        let commit = format!("9425651{}", "a".repeat(33));
-        assert_eq!(
-            build_revision_in(versions.path(), tag).as_deref(),
-            Some("9425651")
-        );
+        for (tag, channel, prefix, version_id) in [
+            ("nightly-2026-11-20-9425651", "nightly", "9425651", "26.3"),
+            (
+                "nightly-26.4-2026-12-20-1a2b3c4",
+                "nightly",
+                "1a2b3c4",
+                "26.4",
+            ),
+            ("dev-26.4.1-2026-12-20-2b3c4d5", "dev", "2b3c4d5", "26.4.1"),
+        ] {
+            let commit = format!("{prefix}{}", "a".repeat(33));
+            assert_eq!(
+                build_revision_in(versions.path(), tag).as_deref(),
+                Some(prefix)
+            );
+            let dir = versions.path().join(tag);
+            std::fs::create_dir(&dir).unwrap();
+            std::fs::write(
+                dir.join(RELEASE_FILE),
+                serde_json::json!({
+                    "contract": 1,
+                    "launcher_min": "1.0.0",
+                    "channel": channel,
+                    "build": tag,
+                    "commit": commit,
+                    "version_id": version_id
+                })
+                .to_string(),
+            )
+            .unwrap();
+            assert_eq!(build_revision_in(versions.path(), tag), Some(commit));
+        }
         assert!(build_revision_in(versions.path(), "nightly-2026-11-20-942565").is_none());
         assert!(build_revision_in(versions.path(), "nightly-2026-11-20").is_none());
-        let dir = versions.path().join(tag);
-        std::fs::create_dir(&dir).unwrap();
-        std::fs::write(
-            dir.join(RELEASE_FILE),
-            serde_json::json!({"contract": 1, "build": tag, "commit": commit}).to_string(),
-        )
-        .unwrap();
-        assert_eq!(build_revision_in(versions.path(), tag), Some(commit));
+        assert!(build_revision_in(versions.path(), "nightly-026.4-2026-12-20-1a2b3c4").is_none());
     }
 
     #[test]
@@ -281,17 +676,26 @@ mod tests {
         })]);
         assert_eq!(releases.len(), 1);
         let mut order = WorldBuildOrder {
-            target: Some(SignedIdentity {
+            target: TargetOrder::Channel(SignedIdentity {
                 commit: "a".repeat(40),
                 day: NaiveDate::from_ymd_opt(2026, 11, 18).unwrap(),
+                line: GameLine::legacy(),
             }),
+            versions_dir: std::path::PathBuf::new(),
             releases,
             comparisons: BTreeMap::new(),
         };
         assert_eq!(
             order.compare_saved_with(&saved, |release| {
                 assert_eq!(release.nightly.as_deref(), Some(tag));
-                let signed = serde_json::json!({ "contract": 1, "build": tag, "commit": saved });
+                let signed = serde_json::json!({
+                    "contract": 1,
+                    "launcher_min": "1.0.0",
+                    "channel": "dev",
+                    "build": tag,
+                    "commit": saved,
+                    "version_id": "26.3"
+                });
                 SignedIdentity::decode(&release.tag, signed.to_string().as_bytes())
             }),
             Some(Ordering::Greater)
@@ -300,26 +704,302 @@ mod tests {
 
     #[test]
     fn world_order_uses_full_signed_identity_and_has_no_order_within_one_day() {
-        let decode = |build: &str, commit: &str| {
-            SignedIdentity::decode(
-                build,
-                &serde_json::to_vec(&serde_json::json!({
-                    "contract": 1, "build": build, "commit": commit,
-                }))
-                .unwrap(),
-            )
-        };
-        let a = &"a".repeat(40);
-        let b = &"b".repeat(40);
-        let first = decode("nightly-2026-11-18-aaaaaaa", a).unwrap();
-        let same_day = decode("dev-2026-11-18-bbbbbbb", b).unwrap();
-        let newer = decode("nightly-2026-11-19-bbbbbbb", b).unwrap();
+        let decode =
+            |build: &str, channel: &str, commit: &str, version_id: Option<&str>, min: &str| {
+                let mut value = serde_json::json!({
+                    "contract": 1,
+                    "launcher_min": min,
+                    "channel": channel,
+                    "build": build,
+                    "commit": commit,
+                });
+                if let Some(version_id) = version_id {
+                    value["version_id"] = serde_json::json!(version_id);
+                }
+                SignedIdentity::decode(build, &serde_json::to_vec(&value).unwrap())
+            };
+        let a = "a".repeat(40);
+        let b = "b".repeat(40);
+        let c = "c".repeat(40);
+        let (a, b, c) = (a.as_str(), b.as_str(), c.as_str());
+        let first = decode(
+            "nightly-2026-11-18-aaaaaaa",
+            "nightly",
+            a,
+            Some("26.3"),
+            "1.0.0",
+        )
+        .unwrap();
+        let same_day = decode("dev-2026-11-18-bbbbbbb", "dev", b, Some("26.3"), "1.0.0").unwrap();
+        let newer = decode(
+            "nightly-2026-11-19-bbbbbbb",
+            "nightly",
+            b,
+            Some("26.3"),
+            "1.0.0",
+        )
+        .unwrap();
+        let other_line = decode(
+            "nightly-26.4-2026-11-19-ccccccc",
+            "nightly",
+            c,
+            Some("26.4"),
+            "1.0.0",
+        )
+        .unwrap();
         assert_eq!(first.compare(&same_day), None);
         assert_eq!(first.compare(&newer), Some(Ordering::Less));
         assert_eq!(newer.compare(&same_day), Some(Ordering::Equal));
-        assert!(decode("nightly-2026-11-18-aaaaaaa", "aaaaaaa").is_none());
-        assert!(decode("nightly-2026-11-18-aaaaaaa", b).is_none());
-        assert!(decode("preview-2026-11-18-bbbbbbb", b).is_none());
+        assert_eq!(first.compare(&other_line), None);
+        for (build, ch, rev, ver, min) in [
+            (
+                "nightly-26.4-2026-11-19-ccccccc",
+                "nightly",
+                c,
+                Some("26.3"),
+                "1.0.0",
+            ),
+            (
+                "nightly-26.4-2026-11-19-ccccccc",
+                "nightly",
+                c,
+                None,
+                "1.0.0",
+            ),
+            (
+                "nightly-26.4-2026-11-19-ccccccc",
+                "dev",
+                c,
+                Some("26.4"),
+                "1.0.0",
+            ),
+            (
+                "nightly-26.4-2026-11-19-ccccccc",
+                "nightly",
+                c,
+                Some("26.4"),
+                "99.0.0",
+            ),
+            (
+                "nightly-2026-11-18-aaaaaaa",
+                "nightly",
+                "aaaaaaa",
+                Some("26.3"),
+                "1.0.0",
+            ),
+            (
+                "nightly-2026-11-18-aaaaaaa",
+                "nightly",
+                b,
+                Some("26.3"),
+                "1.0.0",
+            ),
+            (
+                "preview-2026-11-18-bbbbbbb",
+                "nightly",
+                b,
+                Some("26.3"),
+                "1.0.0",
+            ),
+        ] {
+            assert!(decode(build, ch, rev, ver, min).is_none(), "{build}");
+        }
+    }
+
+    #[test]
+    fn world_order_resolves_dated_only_nightly_source_and_rejects_mismatched_dated_rows() {
+        let commit_264 = "1a2b3c4000000000000000000000000000000002";
+        let target_commit = "2b3c4d5000000000000000000000000000000003";
+        let dated_tag = "nightly-26.4-2026-12-20";
+        let build_id = "nightly-26.4-2026-12-20-1a2b3c4";
+        let list = [
+            serde_json::json!({
+                "tag_name": dated_tag,
+                "name": "Nightly 26.4 2026-12-20 · 1a2b3c4",
+                "prerelease": true,
+                "target_commitish": commit_264,
+                "assets": []
+            }),
+            serde_json::json!({
+                "tag_name": "nightly-26.4-2026-12-19",
+                "name": "Nightly 26.4 2026-12-20 · 1a2b3c4",
+                "prerelease": true,
+                "target_commitish": commit_264,
+                "assets": []
+            }),
+            serde_json::json!({
+                "tag_name": "nightly-26.4-2026-12-18",
+                "name": "Nightly 26.3 2026-12-18 · 1a2b3c4",
+                "prerelease": true,
+                "target_commitish": commit_264,
+                "assets": []
+            }),
+        ];
+        assert!(game_releases_with(&list, &[]).is_empty());
+        let releases = world_order_releases(&list);
+        assert_eq!(releases.len(), 1);
+        assert_eq!(releases[0].tag, build_id);
+        assert_eq!(releases[0].nightly.as_deref(), Some(dated_tag));
+        let mut order = WorldBuildOrder {
+            target: TargetOrder::Channel(SignedIdentity {
+                commit: target_commit.into(),
+                day: NaiveDate::from_ymd_opt(2026, 12, 21).unwrap(),
+                line: GameLine::parse("26.4").unwrap(),
+            }),
+            versions_dir: std::path::PathBuf::new(),
+            releases,
+            comparisons: BTreeMap::new(),
+        };
+        assert_eq!(
+            order.compare_saved_with(commit_264, |release| {
+                let source = release.nightly.as_deref().unwrap();
+                let signed = serde_json::json!({
+                    "contract": 1,
+                    "launcher_min": "1.0.0",
+                    "channel": "nightly",
+                    "build": build_id,
+                    "commit": commit_264,
+                    "version_id": "26.4",
+                    "branch": "nightly/26.4"
+                });
+                SignedIdentity::decode_for(
+                    source,
+                    &release.tag,
+                    signed.to_string().as_bytes(),
+                    release.target_commitish.as_deref(),
+                )
+            }),
+            Some(Ordering::Less)
+        );
+    }
+
+    #[test]
+    fn verify_release_facts_enforces_s3_contract() {
+        let c263 = "0c02067000000000000000000000000000000001";
+        let c264 = "1a2b3c4000000000000000000000000000000002";
+        let c2641 = "2b3c4d5000000000000000000000000000000003";
+        let n264 = "nightly-26.4-2026-12-20-1a2b3c4";
+        let dev2641 = "dev-26.4.1-2026-12-20-2b3c4d5";
+        for (source, tag, channel, mc, commit, branch) in [
+            (
+                "26.3-0.1.0",
+                "26.3-0.1.0",
+                "stable",
+                "26.3",
+                c263,
+                Some("release/26.3"),
+            ),
+            (
+                "26.4-0.1.0",
+                "26.4-0.1.0",
+                "stable",
+                "26.4",
+                c264,
+                Some("release/26.4"),
+            ),
+            (
+                "26.4.1-0.1.0",
+                "26.4.1-0.1.0",
+                "stable",
+                "26.4.1",
+                c2641,
+                None,
+            ),
+            (
+                "nightly",
+                "nightly-2026-12-20-0c02067",
+                "nightly",
+                "26.3",
+                c263,
+                Some("main"),
+            ),
+            (
+                "nightly-26.4",
+                n264,
+                "nightly",
+                "26.4",
+                c264,
+                Some("nightly/26.4"),
+            ),
+            (
+                "nightly-26.4-2026-12-20",
+                n264,
+                "nightly",
+                "26.4",
+                c264,
+                Some("nightly/26.4"),
+            ),
+            (dev2641, dev2641, "dev", "26.4.1", c2641, Some("dev/26.4.1")),
+        ] {
+            let mut doc = serde_json::json!({
+                "contract": 1, "launcher_min": "1.0.0", "channel": channel, "build": tag,
+                "commit": commit, "version_id": mc, "future_unknown_field": true
+            });
+            if let Some(branch) = branch {
+                doc["branch"] = serde_json::json!(branch);
+            }
+            let bytes = serde_json::to_vec(&doc).unwrap();
+            let verified = verify_release_facts(source, tag, &bytes, Some(commit)).unwrap();
+            assert_eq!(
+                (
+                    verified.build.as_str(),
+                    verified.commit.as_str(),
+                    verified.version_id.as_str()
+                ),
+                (tag, commit, mc)
+            );
+        }
+        let valid_264 = serde_json::json!({
+            "contract": 1, "launcher_min": "1.0.0", "channel": "nightly",
+            "build": n264, "commit": c264, "version_id": "26.4", "branch": "nightly/26.4"
+        });
+        let bytes = serde_json::to_vec(&valid_264).unwrap();
+        for (src, exp) in [
+            ("nightly-26.4", Some(c263)),
+            ("nightly-26.3", None),
+            ("nightly-26.4-2026-12-19", None),
+        ] {
+            assert!(verify_release_facts(src, n264, &bytes, exp).is_err());
+        }
+        for (field, bad) in [
+            ("contract", serde_json::json!(2)),
+            ("launcher_min", serde_json::json!("99.0.0")),
+            ("launcher_min", serde_json::json!("not-semver")),
+            ("launcher_min", serde_json::Value::Null),
+            ("channel", serde_json::json!("dev")),
+            (
+                "build",
+                serde_json::json!("nightly-26.4-2026-12-19-1a2b3c4"),
+            ),
+            ("commit", serde_json::json!(c263)),
+            ("version_id", serde_json::json!("26.3")),
+            ("version_id", serde_json::json!("026.4")),
+            ("branch", serde_json::json!("nightly/26.3")),
+            ("branch", serde_json::json!("release/26.4")),
+            ("branch", serde_json::json!("")),
+        ] {
+            let mut mutated = valid_264.clone();
+            mutated[field] = bad;
+            assert!(
+                verify_release_facts(
+                    "nightly-26.4",
+                    n264,
+                    &serde_json::to_vec(&mutated).unwrap(),
+                    None
+                )
+                .is_err(),
+                "mutated {field}"
+            );
+        }
+        let mut missing_min = valid_264;
+        missing_min.as_object_mut().unwrap().remove("launcher_min");
+        assert!(verify_release_facts(
+            "nightly-26.4",
+            n264,
+            &serde_json::to_vec(&missing_min).unwrap(),
+            None
+        )
+        .is_err());
     }
 
     fn published(channel: &str) -> Vec<Release> {
@@ -396,5 +1076,102 @@ mod tests {
         assert!(by_tag(&releases, "nightly-2026-11-09").is_none());
         assert!(by_tag(&releases, "nightly-2026-11-10-deadbee").is_none());
         assert!(by_tag(&[], "nightly").is_none());
+    }
+
+    #[test]
+    fn exact_commit_recovers_from_dated_nightly_after_rolling_rotates() {
+        const COMMIT_OLD: &str = "1a2b3c4000000000000000000000000000000002";
+        const COMMIT_NEW: &str = "abcdef0000000000000000000000000000000003";
+        let list = [
+            serde_json::json!({
+                "tag_name": "nightly-26.4",
+                "name": "Nightly 26.4 2026-12-21 · abcdef0",
+                "target_commitish": COMMIT_NEW,
+                "prerelease": true,
+                "assets": []
+            }),
+            serde_json::json!({
+                "tag_name": "nightly-26.4-2026-12-20",
+                "name": "Nightly 26.4 2026-12-20 · 1a2b3c4",
+                "target_commitish": COMMIT_OLD,
+                "prerelease": true,
+                "assets": []
+            }),
+        ];
+        assert_eq!(
+            exact_commit_in(&list, "nightly-26.4", "nightly-26.4-2026-12-20-1a2b3c4").as_deref(),
+            Some(COMMIT_OLD)
+        );
+        assert_eq!(
+            exact_commit_in(&list, "nightly-26.3", "nightly-26.4-2026-12-20-1a2b3c4"),
+            None
+        );
+        assert_eq!(
+            exact_commit_in(
+                &list,
+                "nightly-26.4-2026-12-19",
+                "nightly-26.4-2026-12-20-1a2b3c4"
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn stable_world_order_matches_authenticated_commit_and_same_line_versions() {
+        let versions = tempfile::tempdir().unwrap();
+        let write_facts =
+            |tag: &str, commit: &str, version_id: &str, channel: &str, complete: bool| {
+                let dir = versions.path().join(tag);
+                std::fs::create_dir_all(&dir).unwrap();
+                if complete {
+                    std::fs::write(dir.join(super::super::COMPLETE), []).unwrap();
+                }
+                std::fs::write(
+                    dir.join(RELEASE_FILE),
+                    serde_json::json!({
+                        "contract": 1,
+                        "launcher_min": "1.0.0",
+                        "channel": channel,
+                        "build": tag,
+                        "commit": commit,
+                        "version_id": version_id
+                    })
+                    .to_string(),
+                )
+                .unwrap();
+            };
+        let c1 = "1".repeat(40);
+        let c2 = "2".repeat(40);
+        let c3 = "3".repeat(40);
+        let c5 = "5".repeat(40);
+        let c264 = "4".repeat(40);
+        let unknown = "9".repeat(40);
+        write_facts("26.3-0.1.0", &c1, "26.3", "stable", true);
+        write_facts("26.3-0.2.0", &c2, "26.3", "stable", true);
+        write_facts("26.3-0.3.0", &c3, "26.3", "stable", true);
+        write_facts("26.3-0.5.0", &c5, "26.3", "stable", false);
+        write_facts("26.4-0.1.0", &c264, "26.4", "stable", true);
+
+        let mut order = WorldBuildOrder::for_stable_in(versions.path().to_owned(), "26.3-0.2.0");
+        assert_eq!(order.compare_saved(&c2), Some(Ordering::Equal));
+        assert_eq!(
+            order.compare_saved(&c2.to_uppercase()),
+            Some(Ordering::Equal)
+        );
+        assert_eq!(order.compare_saved(&c1), Some(Ordering::Less));
+        assert_eq!(order.compare_saved(&c3), Some(Ordering::Greater));
+        assert_eq!(order.compare_saved(&c5), None);
+        assert_eq!(order.compare_saved(&c264), None);
+        assert_eq!(order.compare_saved(&unknown), None);
+
+        // Tampered or invalid Stable release facts fail closed to Unknown.
+        write_facts("26.3-0.4.0", &c3, "26.3", "nightly", true);
+        let mut tampered = WorldBuildOrder::for_stable_in(versions.path().to_owned(), "26.3-0.4.0");
+        assert_eq!(tampered.compare_saved(&c3), None);
+
+        // Incomplete target Stable directory also fails closed to Unknown.
+        let mut incomplete =
+            WorldBuildOrder::for_stable_in(versions.path().to_owned(), "26.3-0.5.0");
+        assert_eq!(incomplete.compare_saved(&c5), None);
     }
 }

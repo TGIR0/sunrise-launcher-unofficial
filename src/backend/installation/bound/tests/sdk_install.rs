@@ -9,7 +9,18 @@ use sunrise_launcher_release_verify::{sha256_hex, SigningKey};
 use sunrise_launcher_sdk::{Asset, Kind, Side};
 
 const DEV: &str = "dev-2026-11-13-0123456";
-const FACTS: &[u8] = br#"{"contract":1,"build":"dev-2026-11-13-0123456","commit":"0123456789abcdef0123456789abcdef01234567"}"#;
+const FACTS: &[u8] = br#"{"contract":1,"channel":"dev","build":"dev-2026-11-13-0123456","commit":"0123456789abcdef0123456789abcdef01234567","version_id":"26.3"}"#;
+
+fn stable_facts(tag: &str) -> Vec<u8> {
+    serde_json::to_vec(&serde_json::json!({
+        "contract": 1,
+        "channel": "stable",
+        "build": tag,
+        "commit": COMMIT,
+        "version_id": "26.3",
+    }))
+    .unwrap()
+}
 #[cfg(windows)]
 const SLICES: [&[u8]; 2] = [
     include_bytes!("sdk-fixture/windows-runtime.tar.xz"),
@@ -56,8 +67,9 @@ fn a_newer_sdk_without_both_client_slices_does_not_win_update_or_first_play() {
     let list = [row(OLDER, &[INDEX]), row(NEWER, &[INDEX])];
     let full = index_of(&slices, "1.0.0").to_json();
     let publish_index = |tag, index: &str, with_facts: bool| {
+        let facts = stable_facts(tag);
         let extra: &[(&str, &[u8])] = if with_facts {
-            &[(RELEASE_FILE, FACTS)]
+            &[(RELEASE_FILE, facts.as_slice())]
         } else {
             &[]
         };
@@ -519,13 +531,14 @@ fn explicit_install_preserves_sdk_lookup_errors_instead_of_saying_no_build() {
     let names = [Kind::Runtime, Kind::Programs].map(|kind| Asset::name(kind, triple, Side::Client));
     let slices = [(names[0].as_str(), SLICES[0])];
     // Verified index missing one slice: legitimately has no build for this platform.
+    let missing_facts = stable_facts(MISSING_SLICE);
     publish(
         mirror.path(),
         MISSING_SLICE,
         MISSING_SLICE,
         &key,
         index_of(&slices, "1.0.0").to_json().as_bytes(),
-        &[("sunrise-release.json", b"{}")],
+        &[(RELEASE_FILE, missing_facts.as_slice())],
     );
     // UNREACHABLE has no index file at all, simulating a fetch/lookup failure.
     let list = [row(MISSING_SLICE, &[INDEX]), row(UNREACHABLE, &[INDEX])];

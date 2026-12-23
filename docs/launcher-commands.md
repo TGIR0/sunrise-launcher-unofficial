@@ -23,6 +23,7 @@ List Sunrise releases, or the installed versions.
     sunrise-launcher versions
 
 - `--installed`: Only the versions installed here (no network)
+- `--game`: Only versions for this Minecraft version line (e.g. 26.3, 26.4, 26.4.1)
 
 MCP: `versions`.
 
@@ -115,6 +116,7 @@ Switch a profile to an exact installed and prepared game build.
 
 - `TAG`: The target build tag
 - `--profile`: The profile to switch (name or id; defaults to the selected profile)
+- `--confirm-world-loss`: Allow a switch that could risk saved worlds
 
 MCP: none: the player's switch.
 
@@ -318,6 +320,9 @@ Look for a newer Sunrise release and launcher, and install them.
     sunrise-launcher update
 
 - `--check`: Only report what is available
+- `--game`: Target Minecraft version line (e.g. 26.3, 26.4, 26.4.1)
+- `--profile`: The profile to update (name or id; defaults to the selected profile)
+- `--confirm-world-loss`: Allow switching to another Minecraft version that could risk saved worlds
 
 MCP: `update`.
 
@@ -443,6 +448,9 @@ Make a profile: empty but for your options and name, or a copy of another one's 
 
 - `NAME`
 - `--copy`: The profile to copy (its name or id)
+- `--game`: Minecraft version line (e.g. 26.3, 26.4, 26.4.1)
+- `--channel`: Release channel to follow (stable, nightly, or dev)
+- `--version`: Pin a specific Sunrise build tag (e.g. 26.4-0.1.0, nightly-26.4-2026-12-20-1a2b3c4)
 
 MCP: `instance_create`.
 

@@ -1,22 +1,35 @@
-//! The signed v2 mod registry catalogue (`v2/index.json`, signed by `v2/index.json.minisig`;
-//! readers fetch both as one `v2/index.signed`).
+//! Signed v2 and v3 mod registry catalogues (`v2/index.signed` and `v3/index.signed`).
 //!
 //! Readers verify the minisign signature over the exact bytes of `index.json` before parsing.
-//! Schema 2 ignores unknown fields for forward compatibility, and refuses any malformed payload
+//! Both schemas ignore unknown fields for forward compatibility and refuse any malformed payload
 //! whole without salvaging partial entries.
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
 use std::fmt;
 
 pub use crate::index::Kind;
 use crate::manifest::JarRef;
 pub use crate::manifest::valid_mod_id;
 
-/// The schema number accepted by this reader. Breaking changes raise `schema` and move to a new
-/// address.
+mod validate;
+
+pub use validate::{
+    build_game_line, is_game_version, parse_rfc3339_utc, valid_build_id, valid_build_id_v2,
+    valid_build_id_v3, valid_project_id, valid_slug,
+};
+
+/// The schema-2 version number accepted by legacy readers.
 pub const SCHEMA: u32 = 2;
 
-/// Maximum size of a fetched v2 registry index in bytes (same bound as v1).
+/// The schema-3 version number carrying multi-line Minecraft game versions and versioned builds.
+pub const SCHEMA_V3: u32 = 3;
+
+/// Exact minisign trusted comment required on every `v3/index.signed` signature (and forbidden on v2).
+pub const TRUSTED_COMMENT_V3: &str = "Sunrise mod registry v3";
+
+/// Minecraft game line implied by legacy unversioned Nightly/Dev build IDs.
+pub const LEGACY_GAME_LINE: &str = "26.3";
+
+/// Maximum size of a fetched registry index in bytes (same bound as v1).
 pub const MAX_INDEX: u64 = 16 << 20;
 
 /// Maximum size of a fetched minisign `.minisig` signature file in bytes.
@@ -29,7 +42,7 @@ pub const STALE_AFTER_SECS: i64 = 7 * 24 * 60 * 60;
 /// Maximum number of categories a project page may declare (Modrinth `tags.rs:10`).
 const MAX_PROJECT_CATEGORIES: usize = 8;
 
-/// The published v2 mod registry catalogue.
+/// The published v2 or v3 mod registry catalogue.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Index {
     pub schema: u32,
@@ -70,13 +83,23 @@ pub struct Member {
     pub default: bool,
 }
 
-/// One offered Sunrise game build listed in the v2 index.
+/// One offered Sunrise game build listed in the registry index.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Build {
-    /// Exact Sunrise build ID (`26.3-<semver>` or `<channel>-<YYYY-MM-DD>-<short>`).
+    /// Exact Sunrise build ID (`<mc>-<semver>` or `<channel>-[<mc>-]<YYYY-MM-DD>-<short>`).
     pub id: String,
     /// Full 40-character lowercase Git commit SHA of the game build's SDK.
     pub commit: String,
+    /// Canonical Minecraft game line (`26.3`, `26.4`, `26.4.1`); required in schema 3.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub game: Option<String>,
+}
+
+impl Build {
+    /// Returns the declared Minecraft game line, falling back to the line implied by `self.id`.
+    pub fn game_line(&self) -> Option<&str> {
+        self.game.as_deref().or_else(|| build_game_line(&self.id))
+    }
 }
 
 /// One registry-owned category row.
@@ -151,9 +174,7 @@ pub struct Release {
     pub sunrise: String,
     /// Full signer workflow reference (`<project.workflow>@refs/tags/release-v<number>`).
     pub workflow: String,
-    /// Numeric GitHub ID of the repository this release was signed from, recorded when it was
-    /// published, so a project that later moves to another repository keeps its older releases
-    /// verifiable. Absent in indexes written before the field existed: the project's repository.
+    /// Numeric GitHub ID of the repository this release was signed from; absent in older indexes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub repository: Option<u64>,
     /// Exact Sunrise build IDs this release is known to fit.
@@ -161,18 +182,14 @@ pub struct Release {
     /// Exact Sunrise build IDs this release is definitively known not to fit.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub does_not_fit: Vec<String>,
-    /// The original jars this release lists that Modrinth no longer serves, one entry per jar.
-    /// A release with any is not installable: its `[[jar]]` files can't be fetched. Left out when
-    /// empty. An installed copy whose jar is already cached keeps working.
+    /// Original jars Modrinth no longer serves; left out when empty.
     #[serde(
         default,
         skip_serializing_if = "Vec::is_empty",
         deserialize_with = "unavailable_jars"
     )]
     pub jar_unavailable: Vec<JarRef>,
-    /// The builds where this release fits but a required dependency has no release, one entry
-    /// per build and dependency, written by the registry and never worked out by the launcher.
-    /// On a listed build the release is not installable. Left out when empty.
+    /// Builds where a required dependency has no release; left out when empty.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub dependency_unavailable: Vec<DependencyUnavailable>,
     pub file: File,
@@ -180,8 +197,6 @@ pub struct Release {
     pub dependencies: Vec<Dependency>,
 }
 
-/// Reads `jar_unavailable` like the release's other fields: a field the reader doesn't know is
-/// ignored, and each jar is checked as a manifest's `[[jar]]` is.
 fn unavailable_jars<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Vec<JarRef>, D::Error> {
@@ -198,9 +213,6 @@ fn unavailable_jars<'de, D: serde::Deserializer<'de>>(
 }
 
 /// Three-way compatibility verdict for a release against a specific Sunrise game build.
-///
-/// Compatibility comes solely from the release's generated `fits` and `does_not_fit` lists;
-/// never inferred from `sunrise` or semver.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum FitVerdict {
     /// The build ID is listed in `fits`.
@@ -254,14 +266,14 @@ pub struct Revoked {
     pub date: String,
 }
 
-/// Why verifying or parsing a signed v2 catalogue failed.
+/// Why verifying or parsing a signed registry catalogue failed.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum VerifyError {
     /// No trusted registry public key is configured in this build.
     KeyNotConfigured,
     /// The minisign signature could not be decoded or did not verify against any trusted key.
     BadSignature(String),
-    /// The verified payload is not a valid schema-2 index (refused whole, no salvage).
+    /// The verified payload is not a valid index for the expected schema (refused whole, no salvage).
     Malformed(String),
 }
 
@@ -281,7 +293,6 @@ impl std::error::Error for VerifyError {}
 
 impl Release {
     /// Three-way fit verdict for `build` using only the generated `fits` and `does_not_fit` lists.
-    /// Never infers compatibility from `sunrise` or semver.
     pub fn fit_verdict(&self, build: &str) -> FitVerdict {
         if self.fits.iter().any(|entry| entry == build) {
             FitVerdict::Fits
@@ -309,26 +320,37 @@ impl Project {
         self.releases.iter().filter(move |r| r.fits_build(build))
     }
 
-    /// Verifies that `bytes` match the SHA-256 embedded in a content-addressed image path for this
-    /// project (`pages/<project id>/<sha256>.<png|jpg>`).
+    /// Verifies that `bytes` match the SHA-256 embedded in a content-addressed image path.
     pub fn verify_image_bytes(&self, relative_path: &str, bytes: &[u8]) -> Result<(), String> {
         verify_image_bytes(&self.id, relative_path, bytes)
     }
 }
 
 impl Index {
-    /// Parses exact UTF-8 bytes of a schema-2 `index.json` strictly. Refuses malformed payloads
-    /// whole without salvaging partial projects, releases, or takedowns.
-    pub fn parse_bytes(bytes: &[u8]) -> Result<Self, String> {
+    fn parse_bytes_for_schema(bytes: &[u8], expected_schema: u32) -> Result<Self, VerifyError> {
         if bytes.len() as u64 > MAX_INDEX {
-            return Err(format!("registry index exceeds {MAX_INDEX} bytes"));
+            return Err(VerifyError::Malformed(format!(
+                "registry index exceeds {MAX_INDEX} bytes"
+            )));
         }
-        let text = std::str::from_utf8(bytes)
-            .map_err(|e| format!("registry index is not valid UTF-8: {e}"))?;
-        let index: Index =
-            serde_json::from_str(text).map_err(|e| format!("invalid registry v2 JSON: {e}"))?;
-        index.check()?;
+        let text = std::str::from_utf8(bytes).map_err(|e| {
+            VerifyError::Malformed(format!("registry index is not valid UTF-8: {e}"))
+        })?;
+        let index: Index = serde_json::from_str(text).map_err(|e| {
+            VerifyError::Malformed(format!("invalid registry v{expected_schema} JSON: {e}"))
+        })?;
+        validate::check_index(&index, expected_schema)?;
         Ok(index)
+    }
+
+    /// Parses exact UTF-8 bytes of a schema-2 `index.json` strictly.
+    pub fn parse_bytes(bytes: &[u8]) -> Result<Self, String> {
+        Self::parse_bytes_for_schema(bytes, SCHEMA).map_err(malformed_reason)
+    }
+
+    /// Parses exact UTF-8 bytes of a schema-3 `index.json` strictly.
+    pub fn parse_bytes_v3(bytes: &[u8]) -> Result<Self, String> {
+        Self::parse_bytes_for_schema(bytes, SCHEMA_V3).map_err(malformed_reason)
     }
 
     /// Parses a schema-2 `index.json` string strictly.
@@ -336,242 +358,19 @@ impl Index {
         Self::parse_bytes(text.as_bytes())
     }
 
+    /// Parses a schema-3 `index.json` string strictly.
+    pub fn parse_v3(text: &str) -> Result<Self, String> {
+        Self::parse_bytes_v3(text.as_bytes())
+    }
+
     /// Validates every schema-2 structural invariant. Any violation rejects the whole index.
     pub fn check(&self) -> Result<(), String> {
-        if self.schema != SCHEMA {
-            return Err(format!(
-                "unsupported registry index schema {}, expected {SCHEMA}",
-                self.schema
-            ));
-        }
-        parse_rfc3339_utc(&self.generated).map_err(|e| format!("generated: {e}"))?;
+        validate::check_index(self, SCHEMA).map_err(malformed_reason)
+    }
 
-        let mut seen_builds = HashSet::new();
-        for build in &self.builds {
-            if !valid_build_id(&build.id) {
-                return Err(format!("invalid offered build id {:?}", build.id));
-            }
-            if !crate::manifest::revision(&build.commit) {
-                return Err(format!(
-                    "build {:?}: invalid commit {:?}",
-                    build.id, build.commit
-                ));
-            }
-            if (build.id.starts_with("nightly-") || build.id.starts_with("dev-"))
-                && build
-                    .id
-                    .rsplit_once('-')
-                    .is_none_or(|(_, short)| !build.commit.starts_with(short))
-            {
-                return Err(format!(
-                    "build {:?}: commit {:?} does not match build id",
-                    build.id, build.commit
-                ));
-            }
-            if !seen_builds.insert(build.id.as_str()) {
-                return Err(format!("duplicate offered build id {:?}", build.id));
-            }
-        }
-
-        let mut declared_categories = HashMap::new();
-        for category in &self.categories {
-            if !valid_slug(&category.id) {
-                return Err(format!("invalid category id {:?}", category.id));
-            }
-            if declared_categories
-                .insert(category.id.as_str(), category)
-                .is_some()
-            {
-                return Err(format!("duplicate category id {:?}", category.id));
-            }
-            if !valid_slug(&category.icon) {
-                return Err(format!(
-                    "category {:?}: invalid icon {:?}",
-                    category.id, category.icon
-                ));
-            }
-        }
-
-        let mut seen_projects = HashSet::new();
-        let mut seen_slugs = HashSet::new();
-        let mut seen_repo_paths = HashSet::new();
-        for project in &self.projects {
-            if !valid_project_id(&project.id) {
-                return Err(format!("invalid project id {:?}", project.id));
-            }
-            if !seen_projects.insert(project.id.as_str()) {
-                return Err(format!("duplicate project id {:?}", project.id));
-            }
-            if !valid_slug(&project.slug) {
-                return Err(format!("{}: invalid slug {:?}", project.id, project.slug));
-            }
-            if !seen_slugs.insert(project.slug.as_str()) {
-                return Err(format!("duplicate project slug {:?}", project.slug));
-            }
-            if !valid_mod_id(&project.mod_id) {
-                return Err(format!(
-                    "{}: invalid mod id {:?}",
-                    project.id, project.mod_id
-                ));
-            }
-            if project.name.trim().is_empty()
-                || project.summary.trim().is_empty()
-                || project.description.trim().is_empty()
-                || project.license.trim().is_empty()
-            {
-                return Err(format!(
-                    "{}: name, summary, description, and license must be non-empty",
-                    project.id
-                ));
-            }
-            for (field, url) in [
-                ("homepage", &project.homepage),
-                ("issues", &project.issues),
-                ("source", &project.source),
-            ] {
-                if let Some(url) = url {
-                    check_http_url(url).map_err(|e| format!("{}: {field}: {e}", project.id))?;
-                }
-            }
-            check_page_path(&project.id, &project.icon)
-                .map_err(|e| format!("{}: icon: {e}", project.id))?;
-            if project.screenshots.is_empty() {
-                return Err(format!(
-                    "{}: project must have at least one screenshot",
-                    project.id
-                ));
-            }
-            for screenshot in &project.screenshots {
-                check_page_path(&project.id, &screenshot.path)
-                    .map_err(|e| format!("{}: screenshot: {e}", project.id))?;
-            }
-            if project.categories.len() > MAX_PROJECT_CATEGORIES {
-                return Err(format!(
-                    "{}: at most {MAX_PROJECT_CATEGORIES} categories are allowed",
-                    project.id
-                ));
-            }
-            let mut project_categories = HashSet::new();
-            for category in &project.categories {
-                if !project_categories.insert(category.as_str()) {
-                    return Err(format!("{}: duplicate category {category:?}", project.id));
-                }
-                let Some(declared) = declared_categories.get(category.as_str()) else {
-                    return Err(format!("{}: undeclared category {category:?}", project.id));
-                };
-                if !declared.kinds.contains(&project.kind) {
-                    return Err(format!(
-                        "{}: category {category:?} does not apply to kind {:?}",
-                        project.id,
-                        project.kind.name()
-                    ));
-                }
-            }
-            if project.repository.id == 0 {
-                return Err(format!("{}: repository.id must be positive", project.id));
-            }
-            check_repo_name(&project.repository.name)
-                .map_err(|e| format!("{}: repository.name: {e}", project.id))?;
-            check_package_path(&project.repository.path)
-                .map_err(|e| format!("{}: repository.path: {e}", project.id))?;
-            if !seen_repo_paths.insert((project.repository.id, project.repository.path.as_str())) {
-                return Err(format!(
-                    "{}: duplicate repository ({}, {:?})",
-                    project.id, project.repository.id, project.repository.path
-                ));
-            }
-            if !valid_token(&project.workflow) || project.workflow.contains('@') {
-                return Err(format!(
-                    "{}: invalid workflow {:?}",
-                    project.id, project.workflow
-                ));
-            }
-            if project.releases.is_empty() {
-                return Err(format!(
-                    "{}: project must have at least one release",
-                    project.id
-                ));
-            }
-            let mut seen_versions = HashSet::new();
-            for release in &project.releases {
-                check_release(&project.id, &project.workflow, release)?;
-                if !seen_versions.insert(release.version.as_str()) {
-                    return Err(format!(
-                        "{}: duplicate release version {:?}",
-                        project.id, release.version
-                    ));
-                }
-            }
-        }
-
-        let mut seen_collections = HashSet::new();
-        for collection in &self.collections {
-            let id = &collection.id;
-            if !valid_project_id(id) || seen_projects.contains(id.as_str()) {
-                return Err(format!("invalid collection id {id:?}"));
-            }
-            if !seen_collections.insert(id.as_str()) {
-                return Err(format!("duplicate collection id {id:?}"));
-            }
-            if collection.name.trim().is_empty() || collection.summary.trim().is_empty() {
-                return Err(format!(
-                    "collection {id}: name and summary must be non-empty"
-                ));
-            }
-            check_page_path(id, &collection.icon)
-                .map_err(|e| format!("collection {id}: icon: {e}"))?;
-            if collection.members.len() < 2 || !collection.members.iter().any(|m| m.default) {
-                return Err(format!(
-                    "collection {id}: needs at least two members and one picked by default"
-                ));
-            }
-            let mut members = HashSet::new();
-            for member in &collection.members {
-                let Some(project) = self.project(&member.project) else {
-                    return Err(format!(
-                        "collection {id}: member {:?} is not a listed project",
-                        member.project
-                    ));
-                };
-                if !members.insert(member.project.as_str()) {
-                    return Err(format!(
-                        "collection {id}: member {:?} is listed twice",
-                        member.project
-                    ));
-                }
-                // The owner's rule: only the publisher of every member curates a collection.
-                let owner = project
-                    .repository
-                    .name
-                    .split_once('/')
-                    .map(|(owner, _)| owner);
-                if owner != Some(collection.publisher.as_str()) {
-                    return Err(format!(
-                        "collection {id}: member {} is not published by {:?}",
-                        member.project, collection.publisher
-                    ));
-                }
-            }
-        }
-
-        let mut seen_revoked = HashSet::new();
-        for row in &self.revoked {
-            if !valid_project_id(&row.project) {
-                return Err(format!("revoked: invalid project id {:?}", row.project));
-            }
-            if let Some(hash) = &row.sha256 {
-                check_hex64(hash).map_err(|e| format!("revoked {}: sha256: {e}", row.project))?;
-            }
-            if row.reason.trim().is_empty() {
-                return Err(format!("revoked {}: reason must be non-empty", row.project));
-            }
-            check_date(&row.date).map_err(|e| format!("revoked {}: date: {e}", row.project))?;
-            if !seen_revoked.insert((row.project.as_str(), row.sha256.as_deref())) {
-                return Err(format!("revoked {}: duplicate takedown row", row.project));
-            }
-        }
-
-        Ok(())
+    /// Validates every schema-3 structural invariant. Any violation rejects the whole index.
+    pub fn check_v3(&self) -> Result<(), String> {
+        validate::check_index(self, SCHEMA_V3).map_err(malformed_reason)
     }
 
     /// Finds a collection by its permanent ID.
@@ -599,8 +398,7 @@ impl Index {
         self.projects.iter().filter(move |p| p.mod_id == mod_id)
     }
 
-    /// Returns the matching takedown row for `project` (whole-project takedown if `sha256` is
-    /// `None`, or whole-project / exact-digest takedown if `sha256` is `Some`).
+    /// Returns the matching takedown row for `project`.
     pub fn revoked(&self, project: &str, sha256: Option<&str>) -> Option<&Revoked> {
         self.revoked.iter().find(|row| {
             row.project == project
@@ -613,8 +411,6 @@ impl Index {
     }
 
     /// Returns any exact-digest takedown row matching `sha256`, regardless of project ownership.
-    /// Whole-project takedowns (`sha256: None`) are not returned here because they require proved
-    /// project ownership.
     pub fn revoked_by_sha256(&self, sha256: &str) -> Option<&Revoked> {
         self.revoked.iter().find(|row| {
             row.sha256
@@ -623,9 +419,7 @@ impl Index {
         })
     }
 
-    /// Finds every `(Project, Release)` pair providing `mod_id` whose archive SHA-256 equals
-    /// `sha256`. Used to adopt a v1 receipt only when verified digest history uniquely identifies
-    /// one v2 project.
+    /// Finds every `(Project, Release)` pair providing `mod_id` whose archive SHA-256 equals `sha256`.
     pub fn releases_by_sha256(&self, mod_id: &str, sha256: &str) -> Vec<(&Project, &Release)> {
         self.projects
             .iter()
@@ -652,12 +446,19 @@ impl Index {
     }
 }
 
-/// Verifies a minisign `.minisig` signature over the exact bytes of `index.json` against a list of
-/// trusted registry public keys.
-///
-/// If `keys` contains no non-empty key, returns [`VerifyError::KeyNotConfigured`] and trusts
-/// nothing.
-pub fn verify_signature(bytes: &[u8], signature: &str, keys: &[&str]) -> Result<(), VerifyError> {
+fn malformed_reason(error: VerifyError) -> String {
+    match error {
+        VerifyError::Malformed(reason) | VerifyError::BadSignature(reason) => reason,
+        VerifyError::KeyNotConfigured => error.to_string(),
+    }
+}
+
+fn verify_signature_with_comment(
+    bytes: &[u8],
+    signature: &str,
+    keys: &[&str],
+    comment_ok: impl FnOnce(&str) -> bool,
+) -> Result<(), VerifyError> {
     let active_keys: Vec<&str> = keys
         .iter()
         .copied()
@@ -669,6 +470,11 @@ pub fn verify_signature(bytes: &[u8], signature: &str, keys: &[&str]) -> Result<
     }
     let decoded = minisign_verify::Signature::decode(signature)
         .map_err(|e| VerifyError::BadSignature(format!("invalid minisign signature: {e}")))?;
+    if !comment_ok(decoded.trusted_comment()) {
+        return Err(VerifyError::BadSignature(
+            "signature trusted comment does not match expected registry schema".into(),
+        ));
+    }
     for key_text in active_keys {
         let Ok(public_key) = parse_public_key(key_text) else {
             continue;
@@ -682,15 +488,42 @@ pub fn verify_signature(bytes: &[u8], signature: &str, keys: &[&str]) -> Result<
     ))
 }
 
-/// Verifies `signature` over the exact `bytes` first, then strictly parses and validates the
-/// schema-2 index without salvaging malformed data.
+/// Verifies a prehashed minisign signature for schema 2, rejecting v3 domain signatures.
+pub fn verify_signature(bytes: &[u8], signature: &str, keys: &[&str]) -> Result<(), VerifyError> {
+    verify_signature_with_comment(bytes, signature, keys, |comment| {
+        comment != TRUSTED_COMMENT_V3
+    })
+}
+
+/// Verifies a prehashed minisign signature for schema 3, requiring [`TRUSTED_COMMENT_V3`].
+pub fn verify_signature_v3(
+    bytes: &[u8],
+    signature: &str,
+    keys: &[&str],
+) -> Result<(), VerifyError> {
+    verify_signature_with_comment(bytes, signature, keys, |comment| {
+        comment == TRUSTED_COMMENT_V3
+    })
+}
+
+/// Verifies `signature` for schema 2 over exact `bytes`, then parses and validates schema 2.
 pub fn verify_and_parse(
     bytes: &[u8],
     signature: &str,
     keys: &[&str],
 ) -> Result<Index, VerifyError> {
     verify_signature(bytes, signature, keys)?;
-    Index::parse_bytes(bytes).map_err(VerifyError::Malformed)
+    Index::parse_bytes_for_schema(bytes, SCHEMA)
+}
+
+/// Verifies `signature` for schema 3 over exact `bytes`, then parses and validates schema 3.
+pub fn verify_and_parse_v3(
+    bytes: &[u8],
+    signature: &str,
+    keys: &[&str],
+) -> Result<Index, VerifyError> {
+    verify_signature_v3(bytes, signature, keys)?;
+    Index::parse_bytes_for_schema(bytes, SCHEMA_V3)
 }
 
 fn parse_public_key(text: &str) -> Result<minisign_verify::PublicKey, minisign_verify::Error> {
@@ -703,7 +536,7 @@ fn parse_public_key(text: &str) -> Result<minisign_verify::PublicKey, minisign_v
 
 /// Resolves a relative image path (`pages/<project>/...`) against the directory of `index_url`.
 pub fn image_url(index_url: &str, relative_path: &str) -> Option<String> {
-    if !is_safe_relative_url_path(relative_path) || !relative_path.starts_with("pages/") {
+    if !validate::is_safe_relative_url_path(relative_path) || !relative_path.starts_with("pages/") {
         return None;
     }
     let without_query = index_url.split(['?', '#']).next()?;
@@ -711,8 +544,7 @@ pub fn image_url(index_url: &str, relative_path: &str) -> Option<String> {
     Some(format!("{base}/{relative_path}"))
 }
 
-/// Extracts the expected lowercase 64-hex SHA-256 digest from a content-addressed image path
-/// (`pages/<project id>/<sha256>.<png|jpg>`).
+/// Extracts the expected lowercase 64-hex SHA-256 digest from a content-addressed image path.
 pub fn content_addressed_image_sha256<'a>(
     project_id: &str,
     relative_path: &'a str,
@@ -737,12 +569,12 @@ pub fn content_addressed_image_sha256<'a>(
         .ok_or_else(|| {
             format!("expected a .png or .jpg content-addressed image path, got {relative_path:?}")
         })?;
-    check_hex64(digest).map_err(|e| format!("image path {relative_path:?}: {e}"))?;
+    validate::check_hex64(digest)
+        .map_err(|e| format!("image path {relative_path:?}: {}", malformed_reason(e)))?;
     Ok(digest)
 }
 
-/// Verifies that fetched `bytes` match the SHA-256 embedded in a content-addressed image path
-/// (`pages/<project id>/<sha256>.<png|jpg>`).
+/// Verifies that fetched `bytes` match the SHA-256 embedded in a content-addressed image path.
 pub fn verify_image_bytes(
     project_id: &str,
     relative_path: &str,
@@ -756,431 +588,6 @@ pub fn verify_image_bytes(
         ));
     }
     Ok(())
-}
-
-/// True for an 8-character ASCII base62 project ID (`0-9`, `A-Z`, `a-z`).
-pub fn valid_project_id(id: &str) -> bool {
-    id.len() == 8 && id.bytes().all(|b| b.is_ascii_alphanumeric())
-}
-
-/// True for a valid project slug (`a-z`, `0-9`, `-`, `_`, non-empty).
-pub fn valid_slug(slug: &str) -> bool {
-    !slug.is_empty()
-        && slug
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
-}
-
-/// True for an exact Sunrise build ID: a stable tag (`<game>-<semver>`, e.g. `26.3-0.1.0`) or
-/// an exact Nightly/Dev build ID (`<channel>-<YYYY-MM-DD>-<7..=40 lowercase hex>`).
-/// Rolling channel aliases like `nightly` or `dev` are rejected.
-pub fn valid_build_id(id: &str) -> bool {
-    is_channel_build(id, "nightly") || is_channel_build(id, "dev") || is_stable_build(id)
-}
-
-fn is_channel_build(id: &str, channel: &str) -> bool {
-    let Some(rest) = id
-        .strip_prefix(channel)
-        .and_then(|rest| rest.strip_prefix('-'))
-    else {
-        return false;
-    };
-    let bytes = rest.as_bytes();
-    if bytes.len() < 12 || bytes[10] != b'-' {
-        return false;
-    }
-    let date = &bytes[..10];
-    let commit = &bytes[11..];
-    check_date_bytes(date).is_ok()
-        && (7..=40).contains(&commit.len())
-        && commit
-            .iter()
-            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-}
-
-/// A stable tag: two or three numeric game-version parts without leading zeros, then a full
-/// Sunrise semver with no pre-release or build metadata (the publisher's `stable_tag`).
-fn is_stable_build(id: &str) -> bool {
-    let Some((game, version)) = id.split_once('-') else {
-        return false;
-    };
-    let parts: Vec<&str> = game.split('.').collect();
-    let canonical_number = |part: &&str| {
-        !part.is_empty()
-            && part.bytes().all(|b| b.is_ascii_digit())
-            && (*part == "0" || !part.starts_with('0'))
-            && part.parse::<u64>().is_ok()
-    };
-    (2..=3).contains(&parts.len())
-        && parts.iter().all(canonical_number)
-        && semver::Version::parse(version)
-            .is_ok_and(|semver| semver.pre.is_empty() && semver.build.is_empty())
-}
-
-/// Parses an RFC 3339 timestamp into UTC Unix seconds.
-pub fn parse_rfc3339_utc(text: &str) -> Result<i64, String> {
-    let bytes = text.as_bytes();
-    if bytes.len() < 20 {
-        return Err(format!("invalid RFC 3339 timestamp {text:?}"));
-    }
-    if bytes[4] != b'-'
-        || bytes[7] != b'-'
-        || !matches!(bytes[10], b'T' | b't')
-        || bytes[13] != b':'
-        || bytes[16] != b':'
-    {
-        return Err(format!("invalid RFC 3339 timestamp {text:?}"));
-    }
-    let year = i64::from(parse_ascii_digits(&bytes[0..4])?);
-    let month: u32 = parse_ascii_digits(&bytes[5..7])?;
-    let day: u32 = parse_ascii_digits(&bytes[8..10])?;
-    let hour: u32 = parse_ascii_digits(&bytes[11..13])?;
-    let minute: u32 = parse_ascii_digits(&bytes[14..16])?;
-    let second: u32 = parse_ascii_digits(&bytes[17..19])?;
-
-    validate_calendar_date(year, month, day)?;
-    if hour > 23 || minute > 59 || second > 60 {
-        return Err(format!("invalid time in timestamp {text:?}"));
-    }
-
-    let mut rest = &bytes[19..];
-    if let Some(after_dot) = rest.strip_prefix(b".") {
-        let frac_len = after_dot.iter().take_while(|b| b.is_ascii_digit()).count();
-        if frac_len == 0 {
-            return Err(format!("empty fractional seconds in timestamp {text:?}"));
-        }
-        rest = &after_dot[frac_len..];
-    }
-
-    let offset_secs: i64 = match rest {
-        b"Z" | b"z" => 0,
-        r if r.len() == 6 && matches!(r[0], b'+' | b'-') && r[3] == b':' => {
-            let off_h = i64::from(parse_ascii_digits(&r[1..3])?);
-            let off_m = i64::from(parse_ascii_digits(&r[4..6])?);
-            if off_h > 23 || off_m > 59 {
-                return Err(format!(
-                    "out-of-range timezone offset in timestamp {text:?}"
-                ));
-            }
-            let total = off_h * 3600 + off_m * 60;
-            if r[0] == b'+' { total } else { -total }
-        }
-        _ => return Err(format!("invalid timezone offset in timestamp {text:?}")),
-    };
-
-    let days = days_from_civil(year, month, day);
-    let secs = days
-        .checked_mul(86_400)
-        .and_then(|d| {
-            d.checked_add(
-                i64::from(hour) * 3600 + i64::from(minute) * 60 + i64::from(second.min(59)),
-            )
-        })
-        .and_then(|t| t.checked_sub(offset_secs))
-        .ok_or_else(|| format!("timestamp out of range: {text:?}"))?;
-    Ok(secs)
-}
-
-fn check_release(
-    project_id: &str,
-    project_workflow: &str,
-    release: &Release,
-) -> Result<(), String> {
-    let at = |msg: String| format!("{project_id} {}: {msg}", release.version);
-    semver::Version::parse(&release.version).map_err(|e| {
-        format!(
-            "{project_id}: invalid release version {:?}: {e}",
-            release.version
-        )
-    })?;
-    check_date(&release.published).map_err(|e| at(format!("published: {e}")))?;
-    if !valid_build_id(&release.sunrise) {
-        return Err(at(format!("invalid sunrise build {:?}", release.sunrise)));
-    }
-    check_release_workflow(project_workflow, &release.workflow)
-        .map_err(|e| at(format!("workflow: {e}")))?;
-    if release.repository == Some(0) {
-        return Err(at("repository must be positive".into()));
-    }
-
-    let mut seen_verdicts = HashSet::new();
-    for build in &release.fits {
-        if !valid_build_id(build) {
-            return Err(at(format!("invalid fits entry {build:?}")));
-        }
-        if !seen_verdicts.insert(build.as_str()) {
-            return Err(at(format!("duplicate fits entry {build:?}")));
-        }
-    }
-    for build in &release.does_not_fit {
-        if !valid_build_id(build) {
-            return Err(at(format!("invalid does_not_fit entry {build:?}")));
-        }
-        if !seen_verdicts.insert(build.as_str()) {
-            return Err(at(format!("duplicate or conflicting fit entry {build:?}")));
-        }
-    }
-
-    for entry in &release.dependency_unavailable {
-        if !valid_build_id(&entry.build) {
-            return Err(at(format!(
-                "invalid dependency_unavailable build {:?}",
-                entry.build
-            )));
-        }
-        if !valid_mod_id(&entry.mod_id) {
-            return Err(at(format!(
-                "dependency_unavailable: invalid mod id {:?}",
-                entry.mod_id
-            )));
-        }
-    }
-
-    check_https_url(&release.file.url).map_err(|e| at(format!("file.url: {e}")))?;
-    if release.file.size == 0 {
-        return Err(at("file.size must be positive".into()));
-    }
-    check_hex64(&release.file.sha256).map_err(|e| at(format!("file.sha256: {e}")))?;
-    check_https_url(&release.file.attestation).map_err(|e| at(format!("file.attestation: {e}")))?;
-    for dep in &release.dependencies {
-        if !valid_mod_id(&dep.mod_id) {
-            return Err(at(format!("dependency: invalid mod id {:?}", dep.mod_id)));
-        }
-        if let Some(provider) = &dep.project
-            && !valid_project_id(provider)
-        {
-            return Err(at(format!("dependency: invalid project id {provider:?}")));
-        }
-    }
-    Ok(())
-}
-
-fn check_release_workflow(project_workflow: &str, release_workflow: &str) -> Result<(), String> {
-    let Some((path, reference)) = release_workflow.split_once('@') else {
-        return Err(format!(
-            "expected {project_workflow:?} at refs/tags/release-v<number>, got {release_workflow:?}"
-        ));
-    };
-    if path != project_workflow {
-        return Err(format!(
-            "workflow path {path:?} does not match project workflow {project_workflow:?}"
-        ));
-    }
-    let Some(version_num) = reference.strip_prefix("refs/tags/release-v") else {
-        return Err(format!(
-            "expected refs/tags/release-v<number>, got {reference:?}"
-        ));
-    };
-    if version_num.is_empty() || !version_num.bytes().all(|b| b.is_ascii_digit()) {
-        return Err(format!(
-            "expected numeric release-v<number> tag, got {reference:?}"
-        ));
-    }
-    Ok(())
-}
-
-fn valid_token(s: &str) -> bool {
-    !s.is_empty()
-        && !s
-            .bytes()
-            .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
-}
-
-fn check_https_url(url: &str) -> Result<(), String> {
-    parse_web_url(url, true)
-}
-
-fn check_http_url(url: &str) -> Result<(), String> {
-    parse_web_url(url, false)
-}
-
-fn parse_web_url(text: &str, https_only: bool) -> Result<(), String> {
-    if text.contains('\\') || text.chars().any(|c| c.is_control() || c.is_whitespace()) {
-        return Err(format!("invalid characters in URL {text:?}"));
-    }
-    // The web parser forgives an empty authority (`https:///path` reads `path` as the host),
-    // an empty user (`https://@host`) and an empty port (`host:`); the written URL has none.
-    let authority = text
-        .split_once("://")
-        .map(|(_, rest)| rest.split(['/', '?', '#']).next().unwrap_or(""))
-        .unwrap_or("");
-    if authority.is_empty() {
-        return Err(format!("URL {text:?} is missing a host"));
-    }
-    if authority.contains('@') {
-        return Err(format!("URL {text:?} must not contain credentials"));
-    }
-    if authority.ends_with(':') {
-        return Err(format!("URL {text:?} has an invalid port"));
-    }
-    let url = url::Url::parse(text).map_err(|e| format!("invalid URL {text:?}: {e}"))?;
-    match url.scheme() {
-        "https" => (),
-        "http" if !https_only => (),
-        _ if https_only => return Err(format!("expected an https:// URL, got {text:?}")),
-        _ => return Err(format!("expected an http(s):// URL, got {text:?}")),
-    }
-    if url.host_str().is_none_or(str::is_empty) {
-        return Err(format!("URL {text:?} is missing a host"));
-    }
-    if !url.username().is_empty() || url.password().is_some() {
-        return Err(format!("URL {text:?} must not contain credentials"));
-    }
-    Ok(())
-}
-
-fn check_hex64(value: &str) -> Result<(), String> {
-    if value.len() != 64
-        || !value
-            .bytes()
-            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-    {
-        return Err(format!(
-            "expected 64 lowercase hex characters, got {value:?}"
-        ));
-    }
-    Ok(())
-}
-
-fn check_repo_name(name: &str) -> Result<(), String> {
-    let Some((owner, repo)) = name.split_once('/') else {
-        return Err(format!("expected owner/repo, got {name:?}"));
-    };
-    if owner.is_empty()
-        || repo.is_empty()
-        || repo.contains('/')
-        || owner == "."
-        || owner == ".."
-        || repo == "."
-        || repo == ".."
-        || !valid_token(name)
-    {
-        return Err(format!("invalid owner/repo {name:?}"));
-    }
-    Ok(())
-}
-
-fn check_package_path(path: &str) -> Result<(), String> {
-    if path == "." {
-        return Ok(());
-    }
-    if path.is_empty()
-        || path.starts_with('/')
-        || path.contains('\\')
-        || path.contains(':')
-        || path.bytes().any(|b| b.is_ascii_control())
-    {
-        return Err(format!("invalid package path {path:?}"));
-    }
-    for segment in path.split('/') {
-        if segment.is_empty() || segment == "." || segment == ".." {
-            return Err(format!("invalid package path {path:?}"));
-        }
-    }
-    Ok(())
-}
-
-fn is_safe_relative_url_path(path: &str) -> bool {
-    if path.is_empty()
-        || path.starts_with('/')
-        || path.contains('\\')
-        || path.contains('?')
-        || path.contains('#')
-        || path.contains("://")
-        || path
-            .bytes()
-            .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
-    {
-        return false;
-    }
-    for segment in path.split('/') {
-        if segment.is_empty() || segment == "." || segment == ".." {
-            return false;
-        }
-        let lower = segment.to_ascii_lowercase();
-        if lower.contains("%2f")
-            || lower.contains("%5c")
-            || matches!(lower.as_str(), "%2e" | "%2e%2e" | ".%2e" | "%2e.")
-        {
-            return false;
-        }
-    }
-    true
-}
-
-fn check_page_path(project_id: &str, path: &str) -> Result<(), String> {
-    let expected_prefix = format!("pages/{project_id}/");
-    if !path.starts_with(&expected_prefix) || !is_safe_relative_url_path(path) {
-        return Err(format!(
-            "expected a relative path under {expected_prefix:?}, got {path:?}"
-        ));
-    }
-    Ok(())
-}
-
-fn check_date(text: &str) -> Result<(), String> {
-    check_date_bytes(text.as_bytes()).map_err(|e| format!("{e} in {text:?}"))
-}
-
-fn check_date_bytes(bytes: &[u8]) -> Result<(), String> {
-    if bytes.len() != 10 || bytes[4] != b'-' || bytes[7] != b'-' {
-        return Err("expected YYYY-MM-DD date".into());
-    }
-    let year = i64::from(parse_ascii_digits(&bytes[0..4])?);
-    let month = parse_ascii_digits(&bytes[5..7])?;
-    let day = parse_ascii_digits(&bytes[8..10])?;
-    validate_calendar_date(year, month, day)
-}
-
-fn parse_ascii_digits(bytes: &[u8]) -> Result<u32, String> {
-    if bytes.is_empty() || !bytes.iter().all(u8::is_ascii_digit) {
-        return Err("expected ASCII digits".into());
-    }
-    let mut value = 0u32;
-    for &b in bytes {
-        value = value
-            .checked_mul(10)
-            .and_then(|v| v.checked_add(u32::from(b - b'0')))
-            .ok_or_else(|| "integer overflow".to_string())?;
-    }
-    Ok(value)
-}
-
-fn validate_calendar_date(year: i64, month: u32, day: u32) -> Result<(), String> {
-    if !(1..=12).contains(&month) {
-        return Err(format!("month {month} out of range"));
-    }
-    let max_day = match month {
-        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
-        4 | 6 | 9 | 11 => 30,
-        2 => {
-            if is_leap_year(year) {
-                29
-            } else {
-                28
-            }
-        }
-        _ => unreachable!(),
-    };
-    if day == 0 || day > max_day {
-        return Err(format!("day {day} out of range for {year:04}-{month:02}"));
-    }
-    Ok(())
-}
-
-fn is_leap_year(year: i64) -> bool {
-    (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
-}
-
-fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
-    let y = year - i64::from(month <= 2);
-    let era = if y >= 0 { y } else { y - 399 } / 400;
-    let yoe = (y - era * 400) as u64;
-    let m = u64::from(month);
-    let d = u64::from(day);
-    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    era * 146_097 + doe as i64 - 719_468
 }
 
 #[cfg(test)]

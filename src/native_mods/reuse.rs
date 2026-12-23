@@ -552,6 +552,35 @@ fn kept_revision(base: &str, built_on: Option<&About>, developer: bool) -> Optio
     }
 }
 
+fn kept_sdk_inputs(
+    origin: &str,
+    developer: bool,
+    revision: &str,
+    mods: &[Bundle],
+    local_sdk: Option<&Path>,
+) -> Option<(Vec<String>, mixins::Read, Chosen)> {
+    let expected_line = expected_game_line(origin, developer);
+    let sdk = match developer {
+        true if mismatch(mods, revision).is_some() => return None,
+        true => None,
+        false => Some(sdk_cache::kept_for_line(
+            revision,
+            expected_line.as_deref(),
+        )?),
+    };
+    let (pins, mut read) = kept_pins(mods, sdk.as_ref(), local_sdk)?;
+    if let Some(sdk) = &sdk {
+        read.sdk
+            .insert(revision.to_owned(), sdk.signed().to_owned());
+    }
+    let chosen = Chosen::select(local_sdk, sdk, || {
+        sdk_cache::kept_for_line(revision, expected_line.as_deref())
+            .ok_or_else(|| Failed::Other(String::new()))
+    })
+    .ok()?;
+    Some((pins, read, chosen))
+}
+
 /// `request`'s version and plan inputs, as `pipeline` works them out, from `requested` (the
 /// mods' private copies, which take their pins as planning gives them). None when planning
 /// would need anything not on disk, or would stop.
@@ -585,19 +614,7 @@ fn derive(request: &Request<'_>, requested: &[Bundle]) -> Option<Derived> {
     let origin = built_on.map_or(base, |about| about.base.as_str());
     let developer = crate::developer_install::is_developer(origin);
     let revision = kept_revision(base, built_on, developer)?;
-    let sdk = match developer {
-        true if mismatch(&mods, &revision).is_some() => return None,
-        true => None,
-        false => Some(sdk_cache::kept(&revision)?),
-    };
-    let (pins, mut read) = kept_pins(&mods, sdk.as_ref(), local_sdk)?;
-    if let Some(sdk) = &sdk {
-        read.sdk.insert(revision.clone(), sdk.signed().to_owned());
-    }
-    let chosen = Chosen::select(local_sdk, sdk, || {
-        sdk_cache::kept(&revision).ok_or_else(|| Failed::Other(String::new()))
-    })
-    .ok()?;
+    let (pins, read, chosen) = kept_sdk_inputs(origin, developer, &revision, &mods, local_sdk)?;
     for (bundle, pin) in mods.iter().zip(&pins) {
         mixins::materialize(bundle, &bundle.dir, pin).ok()?;
     }
@@ -897,3 +914,79 @@ pub(super) fn reused(
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod line_check_tests {
+    use super::*;
+    use std::process::Command;
+
+    #[test]
+    fn reuse_refuses_derived_image_when_paired_sdk_game_line_disagrees() {
+        const CHILD: &str = "SUNRISE_TEST_REUSE_SDK_GAME_LINE";
+        const TEST: &str = "native_mods::reuse::line_check_tests::reuse_refuses_derived_image_when_paired_sdk_game_line_disagrees";
+        if std::env::var_os(CHILD).is_none() {
+            let root = tempfile::tempdir().unwrap();
+            let output = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", TEST, "--nocapture"])
+                .env(CHILD, "1")
+                .env("SUNRISE_LAUNCHER_HOME", root.path().join("launcher"))
+                .env("SUNRISE_HOME", root.path().join("game"))
+                .env("SUNRISE_NO_KEYCHAIN", "1")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("test result: ok. 1 passed;"),
+                "{stdout}\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+        let commit = "1a2b3c4000000000000000000000000000000002";
+        let sdk_dir = sdk_cache::build_folder(commit);
+        fs::create_dir_all(&sdk_dir).unwrap();
+        let mut index = sdk_cache::tests::index_of(&[], crate::rust_toolchain::VERSION);
+        index.build.commit = commit.into();
+        index.build.game = "26.3".into();
+        fs::write(sdk_dir.join(sunrise_launcher_sdk::INDEX), index.to_json()).unwrap();
+
+        let scratch = tempfile::tempdir().unwrap();
+        let mod_dir = scratch.path().join("demo");
+        fs::create_dir_all(mod_dir.join("src")).unwrap();
+        let manifest = format!(
+            "id='demo'\nname='Demo'\nversion='1.0.0'\napi='{}'\nside='both'\ncapabilities=['registries']\n[native]\ngame='26.4'\nsunrise='{commit}'\nmixins='{}'\n",
+            sunrise_launcher_smod::manifest::API,
+            "b".repeat(40),
+        );
+        fs::write(mod_dir.join("mod.toml"), &manifest).unwrap();
+        fs::write(
+            mod_dir.join("Cargo.toml"),
+            "[package]\nname='demo'\nversion='1.0.0'\n[dependencies]\nsunrise-client='0.1'\n",
+        )
+        .unwrap();
+        fs::write(mod_dir.join("src/lib.rs"), "").unwrap();
+        let requested = scan_bundles(scratch.path()).unwrap();
+        let built_on = About {
+            base: "26.4-0.1.0".into(),
+            sunrise: commit.into(),
+            target: Target::Client,
+            left_out: Vec::new(),
+        };
+        let options = BuildOptions::default();
+        let request = Request {
+            base: "native-1a2b3c4-000000000000",
+            folder: scratch.path(),
+            built_on: Some(&built_on),
+            platform: BuildPlatform::default(),
+            profile: Profile::Optimized,
+            target: Target::Client,
+            options: &options,
+            local_sdk: None,
+        };
+        assert!(derive(&request, &requested).is_none());
+        assert!(kept_sdk_inputs("26.4-0.1.0", false, commit, &requested, None).is_none());
+        index.build.game = "26.4".into();
+        fs::write(sdk_dir.join(sunrise_launcher_sdk::INDEX), index.to_json()).unwrap();
+        assert!(kept_sdk_inputs("26.4-0.1.0", false, commit, &requested, None).is_some());
+    }
+}

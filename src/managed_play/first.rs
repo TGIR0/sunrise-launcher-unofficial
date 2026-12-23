@@ -30,11 +30,69 @@ pub struct FirstBuild {
     base: String,
     image: String,
     selection: Selection,
+    expected_commit: Option<String>,
+}
+
+/// Resolves an installed build's Minecraft game line from its base tag and local metadata.
+pub(crate) fn installed_base_game_line(tag: &str) -> Option<sunrise_launcher_domain::GameLine> {
+    if native_mods::is_derived(tag) {
+        let base = native_mods::base_of(tag)?;
+        let base_dir = backend::version_dir(&base);
+        let dir = if base_dir.is_dir() {
+            base_dir
+        } else {
+            backend::version_dir(tag)
+        };
+        return installed_base_game_line_in(&dir, &base);
+    }
+    installed_base_game_line_in(&backend::version_dir(tag), tag)
+}
+
+pub(super) fn installed_base_game_line_in(
+    dir: &Path,
+    base: &str,
+) -> Option<sunrise_launcher_domain::GameLine> {
+    use sunrise_launcher_domain::GameLine;
+    let from_facts = std::fs::read_to_string(dir.join("sunrise-release.json"))
+        .ok()
+        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+        .and_then(|json| json["version_id"].as_str().and_then(GameLine::parse));
+    let from_lock = std::fs::read_to_string(dir.join("research-lock.json"))
+        .ok()
+        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+        .and_then(|lock| crate::sources::Pins::version_in(&lock).and_then(GameLine::parse));
+    if let (Some(facts), Some(lock)) = (&from_facts, &from_lock) {
+        if facts != lock {
+            return None;
+        }
+    }
+    if let Some(tag_line) = GameLine::of_tag(base) {
+        if from_facts
+            .as_ref()
+            .is_some_and(|actual| actual != &tag_line)
+            || from_lock.as_ref().is_some_and(|actual| actual != &tag_line)
+        {
+            return None;
+        }
+        return Some(tag_line);
+    }
+    Some(from_facts.or(from_lock).unwrap_or_else(GameLine::legacy))
 }
 
 impl FirstBuild {
+    pub(crate) fn installed_game_line(tag: &str) -> Option<sunrise_launcher_domain::GameLine> {
+        installed_base_game_line(tag)
+    }
+
     pub(crate) fn base_tag(&self) -> &str {
         &self.base
+    }
+
+    pub fn base_game_line(&self) -> Option<sunrise_launcher_domain::GameLine> {
+        match &self.selection {
+            Selection::Cached { .. } => installed_base_game_line(&self.base),
+            Selection::Download { .. } => sunrise_launcher_domain::GameLine::of_tag(&self.base),
+        }
     }
 
     /// Two cached choices prove the same exact base bytes, not merely the same tag.
@@ -54,6 +112,9 @@ impl FirstBuild {
         } else {
             image.to_owned()
         };
+        if installed_base_game_line(&base).is_none() {
+            return Err(unsettled!());
+        }
         let primary = Artifact::capture(&base)?;
         let preferred = if base == image {
             primary.clone()
@@ -67,7 +128,25 @@ impl FirstBuild {
                 base: primary,
                 preferred,
             },
+            expected_commit: None,
         })
+    }
+
+    /// Admits an installed or native build only when its underlying base matches `expected`.
+    pub fn installed_for_line(
+        image: &str,
+        expected: &sunrise_launcher_domain::GameLine,
+    ) -> Result<Self, String> {
+        let build = Self::installed(image)?;
+        match build.base_game_line() {
+            Some(actual) => sunrise_launcher_release_verify::check_game_version(
+                &build.base,
+                expected.as_str(),
+                actual.as_str(),
+            )?,
+            None => return Err(unsettled!()),
+        }
+        Ok(build)
     }
 
     pub fn download(release: &backend::Release) -> Result<Self, String> {
@@ -76,6 +155,7 @@ impl FirstBuild {
             base: release.tag.clone(),
             image: release.tag.clone(),
             selection: Selection::Download { archive },
+            expected_commit: release.target_commitish.clone(),
         })
     }
 }
@@ -561,6 +641,7 @@ impl Profile {
     ) -> Result<FirstAttempt<'_>, String> {
         let home = self.home().to_path_buf();
         let mut admitted = None;
+        let mut expected_commit = None;
         let initial = {
             let _manifest = game_lock(&home)?;
             scan_packages(&home)?;
@@ -568,6 +649,7 @@ impl Profile {
             let initial = self.0.bind_bootstrap(
                 || {
                     let choice = choose()?;
+                    expected_commit = choice.expected_commit;
                     let profile = profile_identity()?;
                     let selection =
                         serde_json::to_value(&choice.selection).map_err(|e| e.to_string())?;
@@ -595,20 +677,8 @@ impl Profile {
             initial
         };
         let mut bound = admitted.map_or_else(|| Bound::from_record(initial), Ok)?;
-        if let Selection::Download { archive } = &bound.selection {
-            if bound.proof.is_none() {
-                let proof = archive.prove(&bound.base)?;
-                let _references = ReferencePublication::begin(&home)?;
-                self.0
-                    .prove_bootstrap(|_| serde_json::to_value(&proof).map_err(|e| e.to_string()))?;
-                bound.proof = Some(proof);
-            }
-            archive.install(
-                &bound.base,
-                bound.proof.as_ref().expect("saved download proof"),
-                progress,
-            )?;
-        }
+        self.prove_and_install_download(&home, &mut bound, expected_commit, progress)
+            .map_err(String::from)?;
         let stage = {
             let _manifest = game_lock(&home)?;
             let _references = ReferencePublication::begin(&home)?;
@@ -620,6 +690,72 @@ impl Profile {
         };
         Ok(FirstAttempt { home, bound, stage })
     }
+
+    fn prove_and_install_download(
+        &mut self,
+        home: &Path,
+        bound: &mut Bound,
+        mut expected_commit: Option<String>,
+        progress: impl Fn(f32),
+    ) -> Result<(), super::StartError> {
+        let Selection::Download { archive } = &bound.selection else {
+            return Ok(());
+        };
+        let mut recovered = None;
+        if bound.proof.is_none() {
+            if expected_commit.is_none()
+                && sunrise_launcher_release_verify::requires_release_file(
+                    archive.source(),
+                    &bound.base,
+                )
+            {
+                expected_commit = backend::exact_commit_for(archive.source(), &bound.base);
+            }
+            let proof =
+                match archive.prove_cancellable(&bound.base, expected_commit.as_deref(), None) {
+                    Ok(proof) => proof,
+                    Err(error) => {
+                        let Some((dated, dated_commit)) =
+                            dated_nightly_recovery(archive, &bound.base)
+                        else {
+                            return Err(error.into());
+                        };
+                        let commit = expected_commit.as_deref().or(dated_commit.as_deref());
+                        let proof = dated.prove_cancellable(&bound.base, commit, None)?;
+                        recovered = Some(dated);
+                        proof
+                    }
+                };
+            let _references = ReferencePublication::begin(home)?;
+            self.0
+                .prove_bootstrap(|_| serde_json::to_value(&proof).map_err(|e| e.to_string()))?;
+            bound.proof = Some(proof);
+        }
+        let proof = bound.proof.as_ref().expect("saved download proof");
+        let installer = recovered.as_ref().unwrap_or(archive);
+        if let Err(error) = installer.install(&bound.base, proof, &progress) {
+            if recovered.is_none() {
+                if let Some((dated, _)) = dated_nightly_recovery(archive, &bound.base) {
+                    dated.install(&bound.base, proof, &progress)?;
+                    return Ok(());
+                }
+            }
+            return Err(error.into());
+        }
+        Ok(())
+    }
+}
+
+fn dated_nightly_recovery(
+    archive: &GameDownload,
+    tag: &str,
+) -> Option<(GameDownload, Option<String>)> {
+    let release =
+        backend::exact_dated_nightly(archive.source(), tag, archive.file(), archive.requested())?;
+    let dated_source = release.nightly.as_deref()?;
+    let commit = release.target_commitish.clone();
+    let download = archive.with_dated_source(dated_source, tag).ok()?;
+    Some((download, commit))
 }
 
 fn profile_identity() -> Result<[u8; 16], String> {

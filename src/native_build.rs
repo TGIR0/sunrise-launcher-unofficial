@@ -112,7 +112,7 @@ impl Launcher {
         let instance = instances::selected();
         self.native_for = Some(instance.id.clone());
         let plays = self.version_of(&instance).cloned();
-        let base = base.or_else(|| native_mods::base_for(plays.as_deref(), &self.installed, false));
+        let base = base.or_else(|| native_build_base(&instance, plays.as_deref(), &self.installed));
         let Some(base) = base else {
             let error = tr("Install Sunrise first.").to_string();
             self.native_log_preflight(&error);
@@ -180,6 +180,21 @@ impl Launcher {
     }
 }
 
+fn native_build_base(
+    instance: &instances::Instance,
+    plays: Option<&str>,
+    installed: &[String],
+) -> Option<String> {
+    let line = plays
+        .and_then(|tag| {
+            native_mods::base_of(tag)
+                .and_then(|base| instances::GameLine::of_tag(&base))
+                .or_else(|| instances::GameLine::of_tag(tag))
+        })
+        .unwrap_or_else(|| instance.game_line.clone());
+    native_mods::base_for_line(&line, plays, installed, false)
+}
+
 /// What a failed build says, and the mods that stopped it: a mod's own compile failure, or the
 /// features the prebuilt game refuses, in plain words naming it, read against
 /// `built`, the mods the build was given (never the instance selected when it ends); any other
@@ -228,5 +243,50 @@ mod tests {
         let (text, failed) = failure_message(error, &built);
         assert_eq!(text, refusal.plain());
         assert_eq!(failed, ["fast-ore"]);
+    }
+
+    #[test]
+    fn native_build_base_never_falls_back_to_another_game_line() {
+        let mut instance = instances::Instance {
+            id: "p263".into(),
+            name: "p263".into(),
+            kind: instances::Kind::Own,
+            work: "p263".into(),
+            home: "p263".into(),
+            incarnation: None,
+            icon: None,
+            group: None,
+            version: None,
+            channel: instances::Channel::Nightly,
+            game_line: instances::GameLine::parse("26.3").unwrap(),
+            native_profile: Default::default(),
+            played: Duration::ZERO,
+            last_played: None,
+            launch: Default::default(),
+        };
+        let only_264 = [
+            "nightly-26.4-2026-12-20-1a2b3c4".to_owned(),
+            "26.4-0.1.0".to_owned(),
+        ];
+        assert_eq!(native_build_base(&instance, None, &only_264), None);
+        assert_eq!(
+            native_build_base(&instance, Some("26.3-0.1.0"), &only_264),
+            None
+        );
+
+        let mixed = [
+            "nightly-26.4-2026-12-20-1a2b3c4".to_owned(),
+            "nightly-2026-12-19-0c02067".to_owned(),
+        ];
+        assert_eq!(
+            native_build_base(&instance, None, &mixed).as_deref(),
+            Some("nightly-2026-12-19-0c02067")
+        );
+
+        instance.game_line = instances::GameLine::parse("26.4").unwrap();
+        assert_eq!(
+            native_build_base(&instance, None, &mixed).as_deref(),
+            Some("nightly-26.4-2026-12-20-1a2b3c4")
+        );
     }
 }

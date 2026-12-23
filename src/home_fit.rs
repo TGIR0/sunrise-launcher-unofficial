@@ -45,6 +45,7 @@ struct Key {
     home: PathBuf,
     pin: Option<String>,
     channel: instances::Channel,
+    game_line: instances::GameLine,
     /// The inventory Home last read (mods, archives, pins and holds change it).
     inventory: u64,
     mods_off: usize,
@@ -53,8 +54,8 @@ struct Key {
     /// Every release's tag and whether it has a build for this computer: a new, withdrawn or
     /// re-uploaded build asks again.
     releases: u64,
-    /// The verified index in memory, by serial: a newer one asks again.
-    index: Option<u64>,
+    /// The verified index in memory, by `(schema, serial)`: a schema upgrade or newer serial asks again.
+    index: Option<(u32, u64)>,
 }
 
 /// [`Key::releases`]: the candidates the picker can offer, without keeping a copy of them.
@@ -111,6 +112,10 @@ impl ModsFit {
                 })
             })
     }
+
+    fn needs_refresh(&self, key: &Key, now: Instant) -> bool {
+        self.key.as_ref() != Some(key) || self.is_stale(now)
+    }
 }
 
 /// One line in launcher.log about Home's suggestion, so a report shows why it was or wasn't made.
@@ -155,8 +160,7 @@ pub(crate) fn names<'a>(mods: impl IntoIterator<Item = &'a str>) -> String {
     )
 }
 
-/// Each build's name, with its short commit when two of `tags` would read the same
-/// ("Nightly · Nov 20 · 0c02067"), so a suggestion and a blocker row can't be confused.
+/// Each build's name, adding a short commit (or raw tag if commitless) when two labels match.
 pub(crate) fn distinct_names(tags: &[&str]) -> Vec<String> {
     let plain: Vec<String> = tags
         .iter()
@@ -166,12 +170,12 @@ pub(crate) fn distinct_names(tags: &[&str]) -> Vec<String> {
         .zip(&plain)
         .map(|(tag, name)| {
             let twins = plain.iter().filter(|other| *other == name).count() > 1;
-            match tag.rsplit('-').next().filter(|_| twins) {
-                Some(commit) if commit != *tag => format!(
-                    "{name} · {}",
-                    sunrise_launcher::nightly::short_commit(commit)
-                ),
-                _ => name.clone(),
+            if !twins {
+                return name.clone();
+            }
+            match crate::sheets::build_commit(tag) {
+                Some(commit) => format!("{name} · {}", commit.get(..7).unwrap_or(commit)),
+                None => (*tag).to_owned(),
             }
         })
         .collect()
@@ -265,23 +269,27 @@ impl Launcher {
             home: instance.home.clone(),
             pin: instance.version.clone(),
             channel: instance.channel,
+            game_line: instance.game_line.clone(),
             inventory: self.ui.home.mods.revision(),
             mods_off,
             held_on,
             installed: self.installed.clone(),
             releases: releases_digest(releases),
-            index: sunrise_launcher::browser::sunrise::v2::loaded_serial(),
+            index: sunrise_launcher::browser::sunrise::v2::loaded_revision(),
         };
         let now = Instant::now();
         let state = &self.ui.home.fit;
-        let stale = state.is_stale(now);
-        if state.key.as_ref() != Some(&key) || stale {
+        if state.needs_refresh(&key, now) {
             // Only now, not on every frame: the candidates are the picker's list, in the
             // order Home prefers. The build the profile is on is dropped on the check's thread,
             // which reads its pointer: the channel's newest (`fallback`) can be another build
             // than the one it plays, and is a candidate then (review of #616).
             let fallback = self
-                .target_version(instance.version.as_ref(), instance.channel)
+                .target_version_for_line(
+                    &instance.game_line,
+                    instance.version.as_ref(),
+                    instance.channel,
+                )
                 .cloned();
             let builds = self.switch_candidates(&instance, fallback.as_deref());
             let state = &mut self.ui.home.fit;
@@ -319,7 +327,7 @@ impl Launcher {
                         return (failed, None);
                     }
                 };
-                let serial = catalog.index.serial;
+                let revision = (catalog.index.schema, catalog.index.serial);
                 let Some(checked) = sunrise_launcher::browser::sunrise::mods_fit_by_build_v2(
                     &catalog.index,
                     &home,
@@ -341,11 +349,11 @@ impl Launcher {
                         fit: fit.map(Arc::new),
                         failed: false,
                     },
-                    Some(serial),
+                    Some(revision),
                 )
             });
             cx.spawn(async move |this, cx| {
-                let (result, used_serial) = work.await;
+                let (result, used_revision) = work.await;
                 let delay = refresh_delay(result.failed);
                 let _ = answer.set(result);
                 let finished = Instant::now();
@@ -355,8 +363,9 @@ impl Launcher {
                         let current = Arc::ptr_eq(&state.answer, &answer);
                         if current {
                             state.completed = Some(finished);
-                            if let (Some(serial), Some(key)) = (used_serial, state.key.as_mut()) {
-                                key.index = Some(serial);
+                            if let (Some(revision), Some(key)) = (used_revision, state.key.as_mut())
+                            {
+                                key.index = Some(revision);
                             }
                             cx.notify();
                         }
@@ -468,6 +477,35 @@ mod tests {
     }
 
     #[test]
+    fn stable_builds_across_lines_stay_plain_and_versioned_twins_use_commit() {
+        assert_eq!(
+            distinct_names(&["26.3-0.1.0", "26.4-0.1.0", "26.4.1-0.1.0"]),
+            [
+                "26.3 · Stable 0.1.0",
+                "26.4 · Stable 0.1.0",
+                "26.4.1 · Stable 0.1.0",
+            ]
+        );
+        assert_eq!(
+            distinct_names(&[
+                "nightly-26.4-2026-12-20-1a2b3c4",
+                "nightly-26.4-2026-12-20-2b3c4d5",
+            ]),
+            [
+                "26.4 · Nightly Dec 20 · 1a2b3c4",
+                "26.4 · Nightly Dec 20 · 2b3c4d5",
+            ]
+        );
+        assert_eq!(
+            distinct_names(&[
+                "nightly-26.4-2026-12-20",
+                "nightly-26.4-2026-12-20-1a2b3c4567890",
+            ]),
+            ["nightly-26.4-2026-12-20", "26.4 · Nightly Dec 20 · 1a2b3c4",]
+        );
+    }
+
+    #[test]
     fn the_channels_newest_is_a_candidate_when_the_profile_plays_another_build() {
         let a = "nightly-2026-11-22-aaaaaaa".to_owned();
         let b = "nightly-2026-11-20-bbbbbbb".to_owned();
@@ -520,5 +558,39 @@ mod tests {
         };
         assert!(!state.is_stale(completed + RECHECK - Duration::from_millis(1)));
         assert!(state.is_stale(completed + RECHECK));
+    }
+
+    #[test]
+    fn equal_serial_v3_upgrade_and_game_line_change_bust_home_fit_cache() {
+        let now = Instant::now();
+        let make_key = |line: &str, index: Option<(u32, u64)>| Key {
+            home: PathBuf::from("profile"),
+            pin: None,
+            channel: instances::Channel::Nightly,
+            game_line: instances::GameLine::parse(line).unwrap(),
+            inventory: 1,
+            mods_off: 1,
+            held_on: 0,
+            installed: Vec::new(),
+            releases: 7,
+            index,
+        };
+        let v2_263 = make_key("26.3", Some((2, 42)));
+        let v3_263_same_serial = make_key("26.3", Some((3, 42)));
+        let v2_264 = make_key("26.4", Some((2, 42)));
+        let ok = Arc::new(OnceLock::new());
+        let _ = ok.set(Answer {
+            fit: None,
+            failed: false,
+        });
+        let state = ModsFit {
+            key: Some(v2_263.clone()),
+            completed: Some(now),
+            answer: ok,
+            ..Default::default()
+        };
+        assert!(!state.needs_refresh(&v2_263, now));
+        assert!(state.needs_refresh(&v3_263_same_serial, now));
+        assert!(state.needs_refresh(&v2_264, now));
     }
 }

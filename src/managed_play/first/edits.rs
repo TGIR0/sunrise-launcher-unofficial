@@ -14,6 +14,8 @@ pub(crate) struct Edit<'a> {
     basis: Basis<'a>,
     home: PathBuf,
     before: [u8; 32],
+    initial_fence: Option<crate::worlds::switch::Fence>,
+    first_resources: Option<Resources>,
 }
 
 enum Basis<'a> {
@@ -71,7 +73,11 @@ impl Profile {
                     // Reserve the images before transfer without creating a resumable Play selection.
                     let choice = choose()?;
                     let proof = match &choice.selection {
-                        Selection::Download { archive } => Some(archive.prove(&choice.base)?),
+                        Selection::Download { archive } => Some(archive.prove_cancellable(
+                            &choice.base,
+                            choice.expected_commit.as_deref(),
+                            None,
+                        )?),
                         Selection::Cached { .. } => None,
                     };
                     let bound = Bound {
@@ -117,6 +123,8 @@ impl Profile {
             basis,
             home,
             before,
+            initial_fence: None,
+            first_resources: None,
         })
     }
 
@@ -147,6 +155,8 @@ impl Profile {
             basis,
             home,
             before,
+            initial_fence: None,
+            first_resources: None,
         })
     }
 
@@ -213,6 +223,8 @@ impl Profile {
             },
             home,
             before,
+            initial_fence: None,
+            first_resources: None,
         }))
     }
 }
@@ -297,6 +309,37 @@ impl Edit<'_> {
             first.prepare(log)?;
         }
         Ok(())
+    }
+
+    /// Authorizes saved worlds with the shared initial-build fence before publishing `Active`.
+    pub(crate) fn authorize_initial_worlds(
+        &mut self,
+        current_line: &sunrise_launcher_domain::GameLine,
+    ) -> Result<(), super::super::StartError> {
+        let Basis::First(first) = &self.basis else {
+            return Ok(());
+        };
+        if self.initial_fence.is_some() {
+            return Ok(());
+        }
+        let resources = match &self.first_resources {
+            Some(captured) => captured,
+            None => self
+                .first_resources
+                .insert(Resources::capture(first.base(), &first.stage)?),
+        };
+        let fence = super::super::client::hold_initial_build_world_fence(
+            &self.home,
+            current_line,
+            first.base(),
+            &resources.path(first.base()),
+        )?;
+        self.initial_fence = Some(fence);
+        Ok(())
+    }
+
+    pub(crate) fn holds_world_locks_on_publish(&self) -> bool {
+        self.initial_fence.is_some() || matches!(self.basis, Basis::First(_))
     }
 
     pub(crate) fn publish_pending<G>(
@@ -458,9 +501,30 @@ impl Edit<'_> {
         at_cutoff: impl FnOnce() -> Result<(), String>,
         observe: impl FnMut(usize, profile_txn::Boundary) -> Result<(), String>,
     ) -> Result<Active, String> {
-        let resources = match &self.basis {
-            Basis::First(first) => Some(Resources::capture(first.base(), &first.stage)?),
-            Basis::Active(..) | Basis::Pending(_) | Basis::Switch { .. } => None,
+        let resources = match (&self.basis, self.first_resources) {
+            (Basis::First(_), Some(captured)) => Some(captured),
+            (Basis::First(first), None) => Some(Resources::capture(first.base(), &first.stage)?),
+            _ => None,
+        };
+        let initial_fence = match (&self.basis, self.initial_fence) {
+            (Basis::First(_), Some(fence)) => Some(fence),
+            (Basis::First(first), None) => {
+                let current_line = profile_game_line(&self.home);
+                let resources_path = resources
+                    .as_ref()
+                    .expect("first resources captured")
+                    .path(first.base());
+                Some(
+                    super::super::client::hold_initial_build_world_fence(
+                        &self.home,
+                        &current_line,
+                        first.base(),
+                        &resources_path,
+                    )
+                    .map_err(String::from)?,
+                )
+            }
+            (_, fence) => fence,
         };
         // An edit on the live build keeps its resources snapshot, which `begin_edit` hashed
         // under this profile's reservation, and Play hashes it again at the handoff. Hashing
@@ -567,6 +631,9 @@ impl Edit<'_> {
         let mut authorization = None;
         let result = stage.seal(pointer, &files)?.publish_observed(
             || {
+                if let Some(fence) = &initial_fence {
+                    fence.revalidate(&self.home)?;
+                }
                 authorization = Some(authorize()?);
                 if keeps_resources {
                     active.verify_binaries()?;
@@ -582,10 +649,19 @@ impl Edit<'_> {
             observe,
         );
         drop(authorization);
+        drop(initial_fence);
         result?;
 
         Ok(active)
     }
+}
+
+fn profile_game_line(home: &Path) -> sunrise_launcher_domain::GameLine {
+    crate::instances::list()
+        .into_iter()
+        .find(|instance| instance.home == home)
+        .map(|instance| instance.game_line)
+        .unwrap_or_else(sunrise_launcher_domain::GameLine::legacy)
 }
 
 /// Changes only to journal-approved leaves can be published. A directory and its opaque local
@@ -635,3 +711,107 @@ pub(crate) fn changed_files(
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod s3_binding_tests {
+    use super::*;
+    use sunrise_launcher_release_verify::{
+        sha256_hex, sums_file, SigningKey, RELEASE_FILE, SIGNATURE_V2, SUMS,
+    };
+
+    #[test]
+    fn first_build_download_enforces_target_commitish_against_signed_facts() {
+        let Some(asset) = backend::ASSET else { return };
+        let commit_ok = "1a2b3c4000000000000000000000000000000002";
+        let commit_wrong = "1a2b3c4000000000000000000000000000009999";
+        let tag = "nightly-26.4-2026-12-20-1a2b3c4";
+        let source = "nightly-26.4";
+        let mut release = backend::Release {
+            tag: tag.into(),
+            name: "Nightly 26.4 2026-12-20 · 1a2b3c4".into(),
+            body: String::new(),
+            date: "2026-12-20".into(),
+            time: String::new(),
+            published_at: String::new(),
+            asset: Some((crate::signed::asset_url(source, asset), 12)),
+            prerelease: false,
+            nightly: Some(source.into()),
+            target_commitish: None,
+        };
+        assert!(FirstBuild::download(&release).is_err());
+        release.target_commitish = Some(commit_ok.into());
+        let first = FirstBuild::download(&release).unwrap();
+        assert_eq!(first.expected_commit.as_deref(), Some(commit_ok));
+        let Selection::Download { archive } = &first.selection else {
+            panic!("expected download selection");
+        };
+        let (key, _) = SigningKey::generate().unwrap();
+        let keys = [key.public()];
+        let prove_for = |facts_commit: &str| {
+            let facts = serde_json::to_vec(&serde_json::json!({
+                "contract": 1,
+                "launcher_min": "1.0.0",
+                "channel": "nightly",
+                "build": tag,
+                "commit": facts_commit,
+                "version_id": "26.4",
+                "branch": "nightly/26.4"
+            }))
+            .unwrap();
+            let sums = sums_file(&[
+                (asset.into(), sha256_hex(b"archive")),
+                (RELEASE_FILE.into(), sha256_hex(&facts)),
+            ]);
+            let sig = key.sign(tag, sums.as_bytes());
+            archive.prove_with_commit(&first.base, first.expected_commit.as_deref(), &keys, |n| {
+                Ok(match n {
+                    SUMS => Some(sums.as_bytes().to_vec()),
+                    SIGNATURE_V2 => Some(sig.as_bytes().to_vec()),
+                    RELEASE_FILE => Some(facts.clone()),
+                    _ => None,
+                })
+            })
+        };
+        assert!(prove_for(commit_wrong).is_err());
+        assert!(prove_for(commit_ok).is_ok());
+    }
+
+    #[test]
+    fn installed_base_game_line_validates_imported_and_contradictory_metadata() {
+        use sunrise_launcher_domain::GameLine;
+        let root = tempfile::tempdir().unwrap();
+        let l263 = GameLine::parse("26.3").unwrap();
+        let l264 = GameLine::parse("26.4").unwrap();
+        assert_eq!(
+            installed_base_game_line_in(root.path(), "26.4-0.1.0"),
+            Some(l264.clone())
+        );
+        assert_eq!(
+            installed_base_game_line_in(root.path(), "v0.1.7"),
+            Some(l263)
+        );
+        let imported = root.path().join("imported-264");
+        fs::create_dir(&imported).unwrap();
+        fs::write(
+            imported.join("sunrise-release.json"),
+            br#"{"version_id":"26.4"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            installed_base_game_line_in(&imported, "imported-264"),
+            Some(l264.clone())
+        );
+        assert_eq!(installed_base_game_line_in(&imported, "26.3-0.1.0"), None);
+        let locked = root.path().join("locked-264");
+        fs::create_dir(&locked).unwrap();
+        fs::write(
+            locked.join("research-lock.json"),
+            br#"{"minecraft":{"version":"26.4"}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            installed_base_game_line_in(&locked, "locked-264"),
+            Some(l264)
+        );
+    }
+}

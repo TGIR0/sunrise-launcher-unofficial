@@ -5,6 +5,7 @@ crates/theme/tokens.css text eol=lf
 crates/release-verify/tests/signed/** -text
 crates/smod/tests/index/** -text
 crates/smod/tests/index_v2/** -text
+crates/smod/tests/index_v3/** -text
 # Read line by line by packaging scripts on every OS: LF, also where core.autocrlf would give CRLF.
 packaging/notices.txt text eol=lf
 *.sh text eol=lf

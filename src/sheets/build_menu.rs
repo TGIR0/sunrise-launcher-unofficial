@@ -2,25 +2,85 @@
 
 use super::*;
 
+/// The latest published build on `line`, or the latest installed one when offline.
+fn channel_switch_target_for_line<'a>(
+    line: &instances::GameLine,
+    channel: instances::Channel,
+    releases: &'a [Release],
+    installed: &'a [String],
+    known_nightly: Option<&'a String>,
+) -> Option<&'a String> {
+    channel
+        .builds_for_line(line, releases)
+        .next()
+        .map(|release| &release.tag)
+        .or_else(|| match channel {
+            instances::Channel::Nightly => {
+                known_nightly.filter(|tag| instances::GameLine::of_tag(tag).as_ref() == Some(line))
+            }
+            _ => instances::newest_installed_for_line(line, channel, installed),
+        })
+}
+
+fn channel_switch_request(
+    line: &instances::GameLine,
+    channel: instances::Channel,
+    releases: &[Release],
+    installed: &[String],
+    known_nightly: Option<&String>,
+) -> Option<(String, sunrise_launcher::browser::sunrise::BuildChoice)> {
+    let target = channel_switch_target_for_line(line, channel, releases, installed, known_nightly)?;
+    Some((
+        target.clone(),
+        sunrise_launcher::browser::sunrise::BuildChoice::Follow(channel),
+    ))
+}
+
 impl Launcher {
-    /// The latest published build, or the latest installed one when the channel is offline.
-    fn channel_switch_target(&self, channel: instances::Channel) -> Option<&String> {
-        channel
-            .builds(self.game_releases())
-            .next()
-            .map(|release| &release.tag)
-            .or_else(|| match channel {
-                instances::Channel::Nightly => self.known_nightly.as_ref(),
-                _ => instances::newest_installed(channel, &self.installed),
-            })
+    pub(super) fn channel_switch_target_for_line(
+        &self,
+        line: &instances::GameLine,
+        channel: instances::Channel,
+    ) -> Option<String> {
+        channel_switch_target_for_line(
+            line,
+            channel,
+            self.game_releases(),
+            &self.installed,
+            self.known_nightly_for_line(line),
+        )
+        .cloned()
     }
 
     pub(super) fn switch_channel(&mut self, channel: instances::Channel) {
-        use sunrise_launcher::browser::sunrise::BuildChoice;
-        let Some(target) = self.channel_switch_target(channel).cloned() else {
+        let line = self
+            .selected_instance()
+            .map(|profile| profile.game_line.clone())
+            .unwrap_or_else(instances::GameLine::legacy);
+        self.begin_channel_switch(&line, channel);
+    }
+
+    pub(super) fn switch_channel_for_line(
+        &mut self,
+        line: instances::GameLine,
+        channel: instances::Channel,
+        cx: &mut Context<Self>,
+    ) {
+        self.begin_channel_switch(&line, channel);
+        cx.notify();
+    }
+
+    fn begin_channel_switch(&mut self, line: &instances::GameLine, channel: instances::Channel) {
+        let Some((target, choice)) = channel_switch_request(
+            line,
+            channel,
+            self.game_releases(),
+            &self.installed,
+            self.known_nightly_for_line(line),
+        ) else {
             return;
         };
-        self.begin_switch(target, Some(BuildChoice::Follow(channel)));
+        self.begin_switch(target, Some(choice));
     }
 
     pub(super) fn build_sheet(&mut self, cx: &mut Context<Self>) -> Stateful<Div> {
@@ -42,14 +102,29 @@ impl Launcher {
         } else {
             None
         };
+        let profile_line = instance.game_line.clone();
+        let lines = backend::available_game_lines_with(
+            self.game_releases(),
+            &self.installed,
+            &self.installed_lines,
+            Some(&profile_line),
+        );
+        let browsed_line = self
+            .ui
+            .sheets
+            .build_menu_line
+            .clone()
+            .filter(|line| lines.contains(line))
+            .unwrap_or_else(|| profile_line.clone());
+        let on_profile_line = browsed_line == profile_line;
         let playing_target = self.profile_target(instance);
         let active_channel = playing_target
             .as_deref()
             .and_then(instances::Channel::of_build);
-        let waits_for_stable =
-            instance.channel == instances::Channel::Stable && !self.stable_available();
-        let follows = pinned
-            .is_none()
+        let waits_for_stable = on_profile_line
+            && instance.channel == instances::Channel::Stable
+            && !self.stable_available_for_line(&browsed_line);
+        let follows = (on_profile_line && pinned.is_none())
             .then_some(following_now(instance.channel, waits_for_stable));
         let is_pack = instance.kind == instances::Kind::Pack;
         let option = |id: &'static str, on: bool, head: String, sub: String| {
@@ -111,12 +186,12 @@ impl Launcher {
             // Updating a channel already in use is the job of Update game, not this row.
             let current = selected && active_channel == Some(channel) && plays.is_some();
             let tag = if current {
-                playing_target.as_ref()
+                playing_target.clone()
             } else {
-                self.channel_switch_target(channel)
+                self.channel_switch_target_for_line(&browsed_line, channel)
             };
             // Stable says its version; every row says when its build came out.
-            let version = tag.and_then(|tag| {
+            let version = tag.as_deref().and_then(|tag| {
                 let (_, version) = channel_build(tag)?;
                 Some(match (channel, self.build_when(tag)) {
                     (Channel::Stable, Some(when)) => trf(
@@ -136,6 +211,7 @@ impl Launcher {
             } else {
                 unavailable
             };
+            let click_line = browsed_line.clone();
             list = list.child(
                 option(
                     id,
@@ -149,12 +225,12 @@ impl Launcher {
                 })
                 .when(!unavailable_row && !current, |d| {
                     d.on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        this.switch_channel(channel);
-                        cx.notify();
+                        this.switch_channel_for_line(click_line.clone(), channel, cx);
                     }))
                 }),
             );
         }
+        let open_line = browsed_line.clone();
         list = list.child(
             option(
                 "alt-build-keep",
@@ -165,9 +241,8 @@ impl Launcher {
                     None => tr("Pick one build and keep it until you change this.").into(),
                 },
             )
-            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                this.open_versions();
-                cx.notify();
+            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                this.open_versions_for_line(Some(open_line.clone()), cx);
             })),
         );
         // Only the choices scroll when the window is short: the heading and an error stay in
@@ -186,6 +261,7 @@ impl Launcher {
             .flex()
             .flex_col()
             .gap(px(10.))
+            .child(build_line_picker(&lines, &browsed_line, cx))
             .child(
                 div()
                     .flex_none()
@@ -324,6 +400,74 @@ impl Launcher {
                     }),
             )
     }
+}
+
+pub(super) fn line_chip(
+    id: ElementId,
+    label: impl Into<SharedString>,
+    active: bool,
+) -> Stateful<Div> {
+    let p = palette();
+    div()
+        .id(id)
+        .reach_edge()
+        .flex_none()
+        .px(px(10.))
+        .h(px(26.))
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(crate::tokens::r(crate::tokens::R_CONTROL))
+        .border_1()
+        .border_color(if active {
+            crate::frame::c(p.text)
+        } else {
+            p.input_edge()
+        })
+        .bg(rgb(if active { p.text } else { p.field }))
+        .text_color(rgb(if active { p.background } else { p.text }))
+        .text_size(px(tokens::SMALL))
+        .font_weight(if active {
+            FontWeight::SEMIBOLD
+        } else {
+            FontWeight::NORMAL
+        })
+        .cursor_pointer()
+        .when(!active, |d| d.hover(|s| s.bg(rgb(p.hover))))
+        .child(label.into())
+}
+
+fn build_line_picker(
+    lines: &[instances::GameLine],
+    browsed: &instances::GameLine,
+    cx: &mut Context<Launcher>,
+) -> Div {
+    let mut row = div().flex().flex_wrap().gap(px(6.));
+    for line in lines {
+        let active = line == browsed;
+        let pick = line.clone();
+        let id = ElementId::Name(format!("alt-build-line-{}", line.as_str()).into());
+        row = row.child(
+            line_chip(id, line.as_str().to_owned(), active).on_click(cx.listener(
+                move |this, _: &ClickEvent, _, cx| {
+                    this.ui.sheets.build_menu_line = Some(pick.clone());
+                    cx.notify();
+                },
+            )),
+        );
+    }
+    div()
+        .flex_none()
+        .flex()
+        .flex_col()
+        .gap(px(6.))
+        .child(
+            div()
+                .text_size(px(tokens::CAPTION))
+                .text_color(rgb(palette().muted))
+                .child(tr("MINECRAFT VERSION")),
+        )
+        .child(row)
 }
 
 /// Sunrise Extras' switch, shown off and dim when the selected build has no staged built-ins.
@@ -490,4 +634,158 @@ pub(super) fn build_menu_error(
                 .child(error.clone()),
         )
         .child(details(error))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn release(tag: &str, prerelease: bool, nightly: Option<&str>) -> Release {
+        Release {
+            tag: tag.into(),
+            name: String::new(),
+            body: String::new(),
+            date: String::new(),
+            time: String::new(),
+            published_at: String::new(),
+            asset: Some(("sunrise.tar.gz".into(), 1)),
+            prerelease,
+            nightly: nightly.map(str::to_owned),
+            target_commitish: None,
+        }
+    }
+
+    #[test]
+    fn channel_switch_target_stays_on_profile_game_line_online_and_offline() {
+        let l263 = instances::GameLine::parse("26.3").unwrap();
+        let l264 = instances::GameLine::parse("26.4").unwrap();
+        let releases = [
+            release("26.4-0.1.0", false, None),
+            release(
+                "nightly-26.4-2026-12-20-1a2b3c4",
+                false,
+                Some("nightly-26.4"),
+            ),
+            release(
+                "dev-26.4-2026-12-20-1a2b3c4",
+                true,
+                Some("dev-26.4-2026-12-20-1a2b3c4"),
+            ),
+        ];
+        let installed: Vec<String> = releases.iter().map(|r| r.tag.clone()).collect();
+        let nightly_264 = "nightly-26.4-2026-12-20-1a2b3c4".to_owned();
+        let nightly_263 = "nightly-2026-12-19-0c02067".to_owned();
+
+        for ch in [
+            instances::Channel::Stable,
+            instances::Channel::Nightly,
+            instances::Channel::Dev,
+        ] {
+            assert_eq!(
+                channel_switch_target_for_line(
+                    &l263,
+                    ch,
+                    &releases,
+                    &installed,
+                    Some(&nightly_264)
+                ),
+                None
+            );
+            assert_eq!(
+                channel_switch_target_for_line(&l263, ch, &[], &installed, Some(&nightly_264)),
+                None
+            );
+            assert!(channel_switch_target_for_line(
+                &l264,
+                ch,
+                &releases,
+                &installed,
+                Some(&nightly_264),
+            )
+            .is_some());
+        }
+        assert_eq!(
+            channel_switch_target_for_line(
+                &l263,
+                instances::Channel::Nightly,
+                &[],
+                &installed,
+                Some(&nightly_263),
+            ),
+            Some(&nightly_263)
+        );
+    }
+
+    #[test]
+    fn dynamic_lines_and_cross_line_channel_targets_cover_each_game_line() {
+        use instances::{Channel, GameLine};
+        use sunrise_launcher::browser::sunrise::BuildChoice;
+        let l263 = GameLine::parse("26.3").unwrap();
+        let l264 = GameLine::parse("26.4").unwrap();
+        let l2641 = GameLine::parse("26.4.1").unwrap();
+        let releases = [
+            release("26.4.1-0.1.0", false, None),
+            release(
+                "nightly-26.4.1-2026-12-21-3c4d5e6",
+                false,
+                Some("nightly-26.4.1"),
+            ),
+            release(
+                "dev-26.4.1-2026-12-21-4d5e6f7",
+                true,
+                Some("dev-26.4.1-2026-12-21-4d5e6f7"),
+            ),
+            release("26.4-0.1.0", false, None),
+            release(
+                "nightly-26.4-2026-12-20-1a2b3c4",
+                false,
+                Some("nightly-26.4"),
+            ),
+            release(
+                "dev-26.4-2026-12-20-2b3c4d5",
+                true,
+                Some("dev-26.4-2026-12-20-2b3c4d5"),
+            ),
+            release("26.3-0.1.0", false, None),
+            release("nightly-2026-12-19-0c02067", false, Some("nightly")),
+            release(
+                "dev-2026-12-19-7cfdf81",
+                true,
+                Some("dev-2026-12-19-7cfdf81"),
+            ),
+        ];
+
+        assert_eq!(
+            backend::available_game_lines(&releases, &[], Some(&l263)),
+            vec![l2641.clone(), l264.clone(), l263.clone()]
+        );
+
+        for (line, ch, expected) in [
+            (&l263, Channel::Stable, "26.3-0.1.0"),
+            (&l263, Channel::Nightly, "nightly-2026-12-19-0c02067"),
+            (&l263, Channel::Dev, "dev-2026-12-19-7cfdf81"),
+            (&l264, Channel::Stable, "26.4-0.1.0"),
+            (&l264, Channel::Nightly, "nightly-26.4-2026-12-20-1a2b3c4"),
+            (&l264, Channel::Dev, "dev-26.4-2026-12-20-2b3c4d5"),
+            (&l2641, Channel::Stable, "26.4.1-0.1.0"),
+            (
+                &l2641,
+                Channel::Nightly,
+                "nightly-26.4.1-2026-12-21-3c4d5e6",
+            ),
+            (&l2641, Channel::Dev, "dev-26.4.1-2026-12-21-4d5e6f7"),
+        ] {
+            assert_eq!(
+                channel_switch_target_for_line(line, ch, &releases, &[], None).map(String::as_str),
+                Some(expected)
+            );
+            assert!(matches!(
+                channel_switch_request(line, ch, &releases, &[], None),
+                Some((tag, BuildChoice::Follow(got))) if tag == expected && got == ch
+            ));
+        }
+
+        let no_dev_2641 = &releases[..2];
+        assert!(channel_switch_request(&l2641, Channel::Dev, no_dev_2641, &[], None).is_none());
+    }
 }

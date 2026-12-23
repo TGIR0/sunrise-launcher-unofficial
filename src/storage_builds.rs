@@ -83,6 +83,89 @@ fn build_size(build: &Build) -> String {
     }
 }
 
+fn group_storage_builds_with<'a>(
+    rows: &'a [Build],
+    line_of: impl Fn(&str) -> Option<instances::GameLine>,
+) -> Vec<(Option<instances::GameLine>, Vec<&'a Build>)> {
+    let mut named: std::collections::BTreeMap<instances::GameLine, Vec<&'a Build>> =
+        std::collections::BTreeMap::new();
+    let mut other: Vec<&'a Build> = Vec::new();
+    for build in rows {
+        match line_of(&build.tag) {
+            Some(line) => named.entry(line).or_default().push(build),
+            None => other.push(build),
+        }
+    }
+    let mut groups: Vec<(Option<instances::GameLine>, Vec<&'a Build>)> = named
+        .into_iter()
+        .rev()
+        .map(|(line, builds)| (Some(line), builds))
+        .collect();
+    if !other.is_empty() {
+        groups.push((None, other));
+    }
+    groups
+}
+
+fn group_storage_builds<'a>(
+    rows: &'a [Build],
+    installed_lines: &std::collections::BTreeMap<String, instances::GameLine>,
+) -> Vec<(Option<instances::GameLine>, Vec<&'a Build>)> {
+    group_storage_builds_with(rows, |tag| {
+        backend::installed_tag_line(tag, installed_lines)
+    })
+}
+
+fn storage_group_heading(line: Option<&instances::GameLine>) -> Div {
+    let label = match line {
+        Some(line) => trf("Minecraft {version}", &[("version", line.as_str())]),
+        None => tr("Other").to_owned(),
+    };
+    div()
+        .text_size(px(tokens::SMALL))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(gpui::rgb(crate::paint::palette().muted))
+        .child(label)
+}
+
+fn storage_on_disk_summary(rows: Option<&[Build]>, location_unavailable: bool) -> String {
+    let Some(rows) = rows else {
+        return tr(if location_unavailable {
+            "Game storage is unavailable"
+        } else {
+            "Counting…"
+        })
+        .to_string();
+    };
+    if rows.is_empty() {
+        tr("No game builds installed").to_string()
+    } else if let Some(bytes) = rows.iter().map(|b| b.bytes).sum::<Option<u64>>() {
+        trf("{size} on disk", &[("size", &storage::format_bytes(bytes))])
+    } else if rows.iter().any(|b| b.size_unavailable.is_some()) {
+        tr("Not counted").to_string()
+    } else {
+        tr("Counting…").to_string()
+    }
+}
+
+fn storage_build_detail(build: &Build, removing: &[String]) -> String {
+    match &build.in_use {
+        Some(InUse::Profile(name)) => trf("Used by {profile}", &[("profile", name)]),
+        Some(InUse::Current) => tr("Current build").into(),
+        Some(InUse::Running) => tr("Running").into(),
+        Some(InUse::NativeBuild) => tr("Used by a build with mods").into(),
+        Some(InUse::ProfileReference) => tr("Kept for a profile").into(),
+        None if removing.contains(&build.tag) => tr("Removing…").into(),
+        None if build_import::is_imported(&build.tag) => tr("Unsigned import").into(),
+        None if sunrise_launcher::developer_install::is_developer(&build.tag) => {
+            tr("Unsigned developer build").into()
+        }
+        None if sunrise_launcher::nightly::date_of(&build.tag).is_some() => tr("Nightly").into(),
+        None if backend::dev_date(&build.tag).is_some() => tr("Dev").into(),
+        None => String::new(),
+    }
+}
+
 /// Total bytes for the confirmed old-build tags only when every confirmed tag is present in
 /// `rows` and has a measured size. Missing or unmeasured tags return `None` so the confirmation
 /// never quotes a partial or zero total as complete.
@@ -386,6 +469,69 @@ impl Launcher {
         )
     }
 
+    fn push_storage_build_card(
+        &self,
+        card: &mut Vec<Div>,
+        build: &Build,
+        available: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let name = self.version_label(&build.tag);
+        let confirming =
+            matches!(&self.storage_builds.confirm, Some(Confirm::One(tag)) if tag == &build.tag);
+        let detail = storage_build_detail(build, &self.removing);
+        let counted = build_size(build);
+        let subtitle = if detail.is_empty() {
+            counted
+        } else {
+            trf(
+                "{size} · {detail}",
+                &[("size", &counted), ("detail", &detail)],
+            )
+        };
+        let remove = (build.in_use.is_none() && !confirming && !self.removing.contains(&build.tag))
+            .then(|| {
+                let tag = build.tag.clone();
+                let remove = button(
+                    gpui::SharedString::from(format!("storage-remove-{tag}")),
+                    tr("Remove…"),
+                );
+                if available {
+                    remove.on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        this.storage_builds.confirm = Some(Confirm::One(tag.clone()));
+                        this.storage_builds.remove_error = None;
+                        cx.notify();
+                    }))
+                } else {
+                    off(remove)
+                }
+            });
+        let line = row(name.clone(), subtitle, div().children(remove));
+        card.push(match self.nightly_receipt_notice(&build.tag, cx) {
+            Some(notice) => div()
+                .flex()
+                .flex_col()
+                .gap(px(8.))
+                .child(line)
+                .child(notice),
+            None => line,
+        });
+        if confirming {
+            card.push(self.storage_confirmation(
+                trf("Remove {build}?", &[("build", &name)]),
+                match build.bytes {
+                    Some(bytes) => trf(
+                        "Frees up to {size}. Your worlds and mods stay.",
+                        &[("size", &storage::format_bytes(bytes))],
+                    ),
+                    None => tr("Frees space. Your worlds and mods stay.").to_string(),
+                },
+                tr("Remove build"),
+                cx,
+            ));
+        }
+    }
+
     pub(super) fn storage_build_rows(&self, cx: &mut Context<Self>) -> Div {
         let rows = self.storage_builds.rows.as_deref().unwrap_or_default();
         let old: Vec<String> = rows
@@ -396,22 +542,10 @@ impl Launcher {
         let bulk = matches!(self.storage_builds.confirm, Some(Confirm::Old(_)));
         let available = self.can_change_builds();
         let size = |bytes| storage::format_bytes(bytes);
-        let on_disk = if self.storage_builds.rows.is_none() {
-            tr(if self.location_unavailable {
-                "Game storage is unavailable"
-            } else {
-                "Counting…"
-            })
-            .to_string()
-        } else if rows.is_empty() {
-            tr("No game builds installed").to_string()
-        } else if let Some(bytes) = rows.iter().map(|b| b.bytes).sum::<Option<u64>>() {
-            trf("{size} on disk", &[("size", &size(bytes))])
-        } else if rows.iter().any(|b| b.size_unavailable.is_some()) {
-            tr("Not counted").to_string()
-        } else {
-            tr("Counting…").to_string()
-        };
+        let on_disk = storage_on_disk_summary(
+            self.storage_builds.rows.as_deref(),
+            self.location_unavailable,
+        );
         let cleanup = (!bulk && !old.is_empty()).then(|| {
             let clean = button("storage-build-clean", tr("Clean up old builds…"));
             if available {
@@ -435,8 +569,6 @@ impl Launcher {
             )));
         }
         if let Some(Confirm::Old(tags)) = &self.storage_builds.confirm {
-            // The sizes are offered once every confirmed tag is present and counted; Remove never
-            // waits for them.
             let bytes = bulk_remove_bytes(tags, rows);
             card.push(self.storage_confirmation(
                 if tags.len() == 1 {
@@ -464,76 +596,10 @@ impl Launcher {
                 cx,
             ));
         }
-        for build in rows {
-            let name = self.version_label(&build.tag);
-            let confirming = matches!(&self.storage_builds.confirm, Some(Confirm::One(tag)) if tag == &build.tag);
-            let detail = match &build.in_use {
-                Some(InUse::Profile(name)) => trf("Used by {profile}", &[("profile", name)]),
-                Some(InUse::Current) => tr("Current build").into(),
-                Some(InUse::Running) => tr("Running").into(),
-                Some(InUse::NativeBuild) => tr("Used by a build with mods").into(),
-                Some(InUse::ProfileReference) => tr("Kept for a profile").into(),
-                None if self.removing.contains(&build.tag) => tr("Removing…").into(),
-                None if build_import::is_imported(&build.tag) => tr("Unsigned import").into(),
-                None if sunrise_launcher::developer_install::is_developer(&build.tag) => {
-                    tr("Unsigned developer build").into()
-                }
-                None if sunrise_launcher::nightly::date_of(&build.tag).is_some() => {
-                    tr("Nightly").into()
-                }
-                None if backend::dev_date(&build.tag).is_some() => tr("Dev").into(),
-                None => String::new(),
-            };
-            let counted = build_size(build);
-            let subtitle = if detail.is_empty() {
-                counted
-            } else {
-                trf(
-                    "{size} · {detail}",
-                    &[("size", &counted), ("detail", &detail)],
-                )
-            };
-            let remove =
-                (build.in_use.is_none() && !confirming && !self.removing.contains(&build.tag))
-                    .then(|| {
-                        let tag = build.tag.clone();
-                        let remove = button(
-                            gpui::SharedString::from(format!("storage-remove-{tag}")),
-                            tr("Remove…"),
-                        );
-                        if available {
-                            remove.on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                this.storage_builds.confirm = Some(Confirm::One(tag.clone()));
-                                this.storage_builds.remove_error = None;
-                                cx.notify();
-                            }))
-                        } else {
-                            off(remove)
-                        }
-                    });
-            let line = row(name.clone(), subtitle, div().children(remove));
-            card.push(match self.nightly_receipt_notice(&build.tag, cx) {
-                Some(notice) => div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(8.))
-                    .child(line)
-                    .child(notice),
-                None => line,
-            });
-            if confirming {
-                card.push(self.storage_confirmation(
-                    trf("Remove {build}?", &[("build", &name)]),
-                    match build.bytes {
-                        Some(bytes) => trf(
-                            "Frees up to {size}. Your worlds and mods stay.",
-                            &[("size", &size(bytes))],
-                        ),
-                        None => tr("Frees space. Your worlds and mods stay.").to_string(),
-                    },
-                    tr("Remove build"),
-                    cx,
-                ));
+        for (line, builds) in group_storage_builds(rows, &self.installed_lines) {
+            card.push(storage_group_heading(line.as_ref()));
+            for build in builds {
+                self.push_storage_build_card(&mut card, build, available, cx);
             }
         }
         card.extend(self.storage_builds.remove_error.clone().map(warning));
@@ -696,6 +762,80 @@ mod tests {
                 ]
             ),
             Some(350)
+        );
+    }
+
+    #[test]
+    fn storage_builds_group_newest_minecraft_line_first_with_native_and_other() {
+        let row = |tag: &str| Build {
+            tag: tag.into(),
+            bytes: None,
+            size_unavailable: None,
+            in_use: None,
+            old_download: false,
+        };
+        let rows = vec![
+            row("v1.0.0"),
+            row("26.3-0.1.0"),
+            row("nightly-26.4-2026-12-20-1a2b3c4"),
+            row("dev-26.4.1-2026-12-20-2b3c4d5"),
+            row("nightly-2026-11-17-aaaaaaa"),
+            row("native-unknown"),
+        ];
+        fn summary(
+            groups: Vec<(Option<instances::GameLine>, Vec<&Build>)>,
+        ) -> Vec<(Option<String>, Vec<&str>)> {
+            groups
+                .into_iter()
+                .map(|(line, builds)| {
+                    (
+                        line.map(|l| l.as_str().to_owned()),
+                        builds
+                            .into_iter()
+                            .map(|b| b.tag.as_str())
+                            .collect::<Vec<_>>(),
+                    )
+                })
+                .collect()
+        }
+        let empty = std::collections::BTreeMap::new();
+        assert_eq!(
+            summary(group_storage_builds(&rows, &empty)),
+            vec![
+                (Some("26.4.1".into()), vec!["dev-26.4.1-2026-12-20-2b3c4d5"]),
+                (Some("26.4".into()), vec!["nightly-26.4-2026-12-20-1a2b3c4"]),
+                (
+                    Some("26.3".into()),
+                    vec!["26.3-0.1.0", "nightly-2026-11-17-aaaaaaa"],
+                ),
+                (None, vec!["v1.0.0", "native-unknown"]),
+            ]
+        );
+        let mut with_imported = rows.clone();
+        with_imported.push(row("imported-2026-12-20-1a2b3c4"));
+        let l264 = instances::GameLine::parse("26.4").unwrap();
+        let cached = std::collections::BTreeMap::from([
+            ("native-unknown".to_owned(), l264.clone()),
+            ("imported-2026-12-20-1a2b3c4".to_owned(), l264),
+        ]);
+        assert_eq!(
+            summary(group_storage_builds(&with_imported, &cached)),
+            vec![
+                (Some("26.4.1".into()), vec!["dev-26.4.1-2026-12-20-2b3c4d5"]),
+                (
+                    Some("26.4".into()),
+                    vec![
+                        "nightly-26.4-2026-12-20-1a2b3c4",
+                        "native-unknown",
+                        "imported-2026-12-20-1a2b3c4",
+                    ],
+                ),
+                (
+                    Some("26.3".into()),
+                    vec!["26.3-0.1.0", "nightly-2026-11-17-aaaaaaa"],
+                ),
+                (None, vec!["v1.0.0"]),
+            ]
         );
     }
 }

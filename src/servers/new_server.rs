@@ -134,10 +134,38 @@ pub fn settings_args(spec: &NewServer, panel_port: u16) -> Vec<String> {
 }
 
 /// Why no server can be created yet, known before the form is filled in: no server programs are
-/// set up, and no installed version (`tag`) to set them up from.
+/// set up for the selected build's Minecraft line, or no installed version (`tag`) can set them up.
 pub fn create_blocked(tag: Option<&str>) -> Option<Problem> {
-    let set_up = program().is_some() && game_files_ready();
-    (!set_up && tag.is_none()).then(|| Problem::plain(tr(NEEDS_VERSION)))
+    match tag {
+        Some(tag) => match tag_game_version(tag) {
+            Ok(game_version) if game_files_ready_for(&game_version) => None,
+            Ok(_) => check_host_resources(tag).err().map(set_up_problem),
+            Err(err) => Some(set_up_problem(err)),
+        },
+        None => {
+            let set_up = program().is_some() && game_files_ready();
+            (!set_up).then(|| Problem::plain(tr(NEEDS_VERSION)))
+        }
+    }
+}
+
+fn prepare_create_runtime(tag: Option<&str>, log: &dyn Fn(String)) -> Result<String, Problem> {
+    if let Some(tag) = tag {
+        let game_version = tag_game_version(tag).map_err(set_up_problem)?;
+        if !game_files_ready_for(&game_version) {
+            log(trf(
+                "Setting up the server programs from Sunrise {tag}",
+                &[("tag", tag)],
+            ));
+            set_up(tag).map_err(set_up_problem)?;
+        }
+        return Ok(game_version);
+    }
+    if program().is_some() && game_files_ready() {
+        return backend::hosting_game_version(&runtime_root().join("current"))
+            .map_err(Problem::plain);
+    }
+    Err(Problem::plain(tr(NEEDS_VERSION)))
 }
 
 /// What the Create dialog says when the programs can't be set up: Prepare only when preparing
@@ -164,14 +192,7 @@ pub fn create(spec: &NewServer, tag: Option<&str>, log: &dyn Fn(String)) -> Resu
             fix: Some(Fix::AgreeEula),
         });
     }
-    if program().is_none() || !game_files_ready() {
-        let tag = tag.ok_or_else(|| Problem::plain(tr(NEEDS_VERSION)))?;
-        log(trf(
-            "Setting up the server programs from Sunrise {tag}",
-            &[("tag", tag)],
-        ));
-        set_up(tag).map_err(set_up_problem)?;
-    }
+    let game_version = prepare_create_runtime(tag, log)?;
     let name = if spec.name.trim().is_empty() {
         "My server".to_string()
     } else {
@@ -180,6 +201,12 @@ pub fn create(spec: &NewServer, tag: Option<&str>, log: &dyn Fn(String)) -> Resu
     let folder = new_folder(&name);
     let dir = backend::server_root(&folder).map_err(Problem::plain)?;
     fs::create_dir_all(&dir).map_err(|e| Problem::plain(e.to_string()))?;
+    let undo = |p: Problem| {
+        let _ = fs::remove_dir_all(&dir);
+        p
+    };
+    write_server_game_version(&dir, &game_version)
+        .map_err(|e| undo(Problem::plain(e.to_string())))?;
     let world = match &spec.world {
         World::New { .. } => "world".to_string(),
         World::Copy(from) => {
@@ -192,11 +219,10 @@ pub fn create(spec: &NewServer, tag: Option<&str>, log: &dyn Fn(String)) -> Resu
                 &[("folder", &from.display().to_string())],
             ));
             copy_world(from, &dir.join(&world)).map_err(|e| {
-                let _ = fs::remove_dir_all(&dir);
-                Problem::plain(trf(
+                undo(Problem::plain(trf(
                     "Couldn't copy the world: {error}",
                     &[("error", &e.to_string())],
-                ))
+                )))
             })?;
             world
         }
@@ -204,10 +230,6 @@ pub fn create(spec: &NewServer, tag: Option<&str>, log: &dyn Fn(String)) -> Resu
     let taken = ports_taken();
     let port = free_port(25565, &taken);
     let panel = free_port(8130, &taken);
-    let undo = |p: Problem| {
-        let _ = fs::remove_dir_all(&dir);
-        p
-    };
     let init = init_args(spec, &world, port);
     log(tr("Writing the server's settings").into());
     run(&dir, &init.iter().map(String::as_str).collect::<Vec<_>>()).map_err(undo)?;

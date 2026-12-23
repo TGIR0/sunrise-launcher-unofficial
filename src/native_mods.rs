@@ -740,6 +740,19 @@ fn mismatch(mods: &[Bundle], revision: &str) -> Option<String> {
     })
 }
 
+pub(super) fn expected_game_line(origin: &str, developer: bool) -> Option<String> {
+    if developer {
+        return None;
+    }
+    let origin_base = crate::build_import::about(origin).map(|a| a.base);
+    let tagged_origin = origin_base.as_deref().unwrap_or(origin);
+    crate::managed_play::FirstBuild::installed_game_line(tagged_origin)
+        .map(|line| line.as_str().to_owned())
+        .or_else(|| {
+            sunrise_launcher_release_verify::tag_game_line(tagged_origin).map(str::to_owned)
+        })
+}
+
 fn build_revision(base: &str, built_on: Option<&About>) -> Result<String, Failed> {
     built_on.map_or_else(
         || revision_evidence(base),
@@ -829,12 +842,84 @@ pub(crate) fn resource_dependent(tag: &str) -> Option<String> {
         .find(|version| about(version).is_some_and(|about| about.base.eq_ignore_ascii_case(tag)))
 }
 
+/// Whether `version` is a native or imported build whose line comes from its recorded base.
+pub fn is_derived(version: &str) -> bool {
+    is_native(version) || crate::build_import::is_imported(version)
+}
+
+/// The underlying base release or Nightly of a native or imported build, if readable.
+pub fn base_of(version: &str) -> Option<String> {
+    if is_native(version) {
+        let base = about(version)?.base;
+        if crate::build_import::is_imported(&base) {
+            return crate::build_import::about(&base).map(|a| a.base);
+        }
+        return Some(base);
+    }
+    if crate::build_import::is_imported(version) {
+        return crate::build_import::about(version).map(|a| a.base);
+    }
+    None
+}
+
+/// The newest installed release or Nightly on `line` in the launcher's newest-first build list.
+pub fn newest_installed_for_line<'a>(
+    line: &crate::instances::GameLine,
+    installed: &'a [String],
+) -> Option<&'a String> {
+    installed.iter().find(|t| {
+        crate::instances::Channel::of_build(t).is_some()
+            && crate::instances::GameLine::of_tag(t).as_ref() == Some(line)
+            && !crate::draft_releases::is_test_build(t)
+    })
+}
+
 /// The newest installed release or Nightly in the launcher's newest-first build list (a test
 /// build from a draft's files only by its exact tag).
 pub fn newest_installed(installed: &[String]) -> Option<&String> {
     installed.iter().find(|t| {
         crate::instances::Channel::of_build(t).is_some() && !crate::draft_releases::is_test_build(t)
     })
+}
+
+/// Like [`base_for`], scoped to `line` so an absent or removed build never crosses game lines.
+pub fn base_for_line(
+    line: &crate::instances::GameLine,
+    current: Option<&str>,
+    installed: &[String],
+    update: bool,
+) -> Option<String> {
+    let imported = current.and_then(crate::build_import::about).map(|a| a.base);
+    match (update, imported.as_deref().or(current)) {
+        (true, Some(current)) => {
+            let native = about(current);
+            let base = native.as_ref().map_or(current, |build| build.base.as_str());
+            let channel = crate::instances::Channel::of_build(base)?;
+            let base_line = crate::instances::GameLine::of_tag(base)?;
+            (base_line == *line)
+                .then(|| {
+                    crate::instances::newest_installed_for_line(line, channel, installed).cloned()
+                })
+                .flatten()
+        }
+        (false, Some(v)) if installed.iter().any(|t| t == v) => {
+            let matches_line = if is_native(v) {
+                about(v).is_some_and(|a| {
+                    crate::instances::GameLine::of_tag(&a.base)
+                        .map_or(*line == crate::instances::GameLine::legacy(), |l| {
+                            l == *line
+                        })
+                })
+            } else {
+                crate::instances::GameLine::of_tag(v)
+                    .map_or(*line == crate::instances::GameLine::legacy(), |l| {
+                        l == *line
+                    })
+            };
+            matches_line.then(|| v.to_owned())
+        }
+        _ => newest_installed_for_line(line, installed).cloned(),
+    }
 }
 
 /// The installed version a build for an instance that plays `current` starts from: `current`
@@ -847,11 +932,9 @@ pub fn base_for(current: Option<&str>, installed: &[String], update: bool) -> Op
         (true, Some(current)) => {
             let native = about(current);
             let base = native.as_ref().map_or(current, |build| build.base.as_str());
-            crate::instances::newest_installed(
-                crate::instances::Channel::of_build(base)?,
-                installed,
-            )
-            .cloned()
+            let channel = crate::instances::Channel::of_build(base)?;
+            let line = crate::instances::GameLine::of_tag(base)?;
+            crate::instances::newest_installed_for_line(&line, channel, installed).cloned()
         }
         (false, Some(v)) if installed.iter().any(|t| t == v) => Some(v.to_owned()),
         _ => newest_installed(installed).cloned(),
@@ -859,13 +942,16 @@ pub fn base_for(current: Option<&str>, installed: &[String], update: bool) -> Op
 }
 
 /// The newer Sunrise a build with `update` would move native build `version` to: the newest
-/// installed build on its channel, when it is newer than the one the build started from.
+/// installed build on its channel and game line, when it is newer than the one the build
+/// started from.
 pub fn update_for(version: &str, installed: &[String]) -> Option<String> {
     newer_than(&about(version)?.base, installed)
 }
 
 pub fn newer_than(base: &str, installed: &[String]) -> Option<String> {
-    crate::instances::newest_installed(crate::instances::Channel::of_build(base)?, installed)
+    let channel = crate::instances::Channel::of_build(base)?;
+    let line = crate::instances::GameLine::of_tag(base)?;
+    crate::instances::newest_installed_for_line(&line, channel, installed)
         .filter(|n| backend::compare_game_versions(n, base).is_gt())
         .cloned()
 }
@@ -1853,6 +1939,7 @@ fn build_stages(
     let revision = build_revision(base, built_on.as_ref())?;
     let sdk_base = sdk_cache::Base::from_env();
     let keys = sunrise_launcher_release_verify::sdk_keys_for(backend::GAME_REPO);
+    let expected_line = expected_game_line(origin, developer);
     // A developer install's checkout has no published surface to test against: its mods are
     // made for it exactly. Any other build tests each mod made for another build (SDK design §10).
     let sdk = if developer {
@@ -1886,7 +1973,7 @@ fn build_stages(
         None
     } else {
         let reading = std::time::Instant::now();
-        let sdk = sdk_cache::index(&sdk_base, &revision, &keys)?;
+        let sdk = sdk_cache::index_for_line(&sdk_base, &revision, expected_line.as_deref(), &keys)?;
         timed(tr("Reading the SDK index"), reading)?;
         Some(sdk)
     };
@@ -1902,7 +1989,12 @@ fn build_stages(
     // proved by, and this selection is what builds it. A developer base's own prebuilt game, else
     // the signed SDK (the commit's release for a developer base without one).
     let chosen = reuse::Chosen::select(local_sdk.as_deref(), sdk.clone(), || {
-        Ok(sdk_cache::index(&sdk_base, &revision, &keys)?)
+        Ok(sdk_cache::index_for_line(
+            &sdk_base,
+            &revision,
+            expected_line.as_deref(),
+            &keys,
+        )?)
     })?;
     // Give older SDK tools the exact pin they require, and hash the same inputs we build.
     // Only the incoming copies change; the recorded source digests still name the originals.
@@ -2852,13 +2944,22 @@ fn finish_profile_build(
     if let Err(Failed::Mods { left, .. }) = &built {
         let plain = checked_about(base)?.map_or_else(|| base.to_owned(), |about| about.base);
         let selected = backend::Settings::load().selected;
-        let (installed, nightly) = backend::play_installations(selected.as_deref());
+        let installed = backend::installed();
+        let chosen = selected
+            .as_deref()
+            .and_then(|s| installed.iter().find(|t| t.as_str() == s));
+        let nightly = crate::nightly::known_install_for_line(
+            &backend::versions_dir(),
+            &instance.game_line,
+            &installed,
+            chosen,
+        );
         let pin = plain_pin(
-            instance.channel,
+            (&instance.game_line, instance.channel),
             &plain,
             selected.as_deref(),
             &installed,
-            nightly.as_ref(),
+            nightly,
             catalogue,
             || cancellation.check(),
         )?;
@@ -2906,7 +3007,7 @@ fn finish_profile_build(
 /// Clear the pin only if the checked base will play both in the window and from the CLI.
 /// The catalogue affects Stable fallback and the choice between same-day Dev builds.
 fn plain_pin(
-    channel: instances::Channel,
+    (line, channel): (&instances::GameLine, instances::Channel),
     plain: &str,
     selected: Option<&str>,
     installed: &[String],
@@ -2916,8 +3017,10 @@ fn plain_pin(
 ) -> Result<Option<String>, String> {
     let selected = installed.iter().find(|tag| Some(tag.as_str()) == selected);
     let target = |releases: &[backend::Release]| {
-        crate::instances::play_target(channel, releases, installed, nightly, selected)
-            .map(String::as_str)
+        crate::instances::play_target_for_line(
+            line, channel, releases, installed, nightly, selected,
+        )
+        .map(String::as_str)
             == Some(plain)
     };
     let follows = target(&[])
@@ -3355,6 +3458,7 @@ mod tests {
             group: None,
             version: None,
             channel: Default::default(),
+            game_line: instances::GameLine::legacy(),
             native_profile: Default::default(),
             played: Default::default(),
             last_played: None,
@@ -3480,6 +3584,7 @@ mod tests {
                 asset: Some((url, archive.len() as u64)),
                 prerelease: false,
                 nightly: None,
+                target_commitish: None,
             };
             if intent == InstallIntent::Repair {
                 let result = install_as(&release, tag, &sha256, None, None, intent, |_| {});
@@ -3910,8 +4015,9 @@ mod tests {
         use instances::Channel::Stable;
         let installed = ["26.3-0.1.0".to_owned()];
         let cancelled = std::cell::Cell::new(false);
+        let line = instances::GameLine::legacy();
         let pin = plain_pin(
-            Stable,
+            (&line, Stable),
             "26.3-0.1.0",
             Some("26.3-0.1.0"),
             &installed,
@@ -3931,7 +4037,7 @@ mod tests {
         );
         assert_eq!(pin, Err("Cancelled".to_owned()));
         let pin = plain_pin(
-            Stable,
+            (&line, Stable),
             "26.3-0.1.0",
             Some("26.3-0.1.0"),
             &installed,
@@ -3955,12 +4061,14 @@ mod tests {
             asset: Some((String::new(), 1)),
             prerelease: false,
             nightly: None,
+            target_commitish: None,
         };
         let installed = ["26.3-0.1.0".to_owned()];
+        let line = instances::GameLine::legacy();
         let mut asked = 0;
         // The newest installed Stable build of the caller's list is 26.3-0.1.0: the pin clears.
         let pin = plain_pin(
-            Stable,
+            (&line, Stable),
             "26.3-0.1.0",
             Some("26.3-0.1.0"),
             &installed,
@@ -3974,7 +4082,7 @@ mod tests {
         assert_eq!((pin, asked), (Ok(None), 1));
         // The window has no list yet: the pin stays, and the build asks nobody for one.
         let pin = plain_pin(
-            Stable,
+            (&line, Stable),
             "26.3-0.1.0",
             Some("26.3-0.1.0"),
             &installed,
@@ -4000,10 +4108,12 @@ mod tests {
             asset: Some((String::new(), 1)),
             prerelease: true,
             nightly: Some(published.into()),
+            target_commitish: None,
         };
+        let line = instances::GameLine::legacy();
         let pin = |releases| {
             plain_pin(
-                instances::Channel::Dev,
+                (&line, instances::Channel::Dev),
                 checked,
                 Some(checked),
                 &installed,
@@ -4029,11 +4139,13 @@ mod tests {
             asset: Some((String::new(), 1)),
             prerelease: true,
             nightly: None,
+            target_commitish: None,
         }];
         let installed = [nightly.to_owned()];
+        let line = instances::GameLine::legacy();
         let pin = |releases| {
             plain_pin(
-                instances::Channel::Stable,
+                (&line, instances::Channel::Stable),
                 nightly,
                 Some(nightly),
                 &installed,
@@ -5605,6 +5717,89 @@ printf ']}}\n'
         );
         assert_eq!(newer_than("nightly-2026-10-29-4baa571", &installed), None);
         assert_eq!(newer_than("26.3-0.1.1", &installed), None);
+    }
+
+    #[test]
+    fn base_for_and_newer_than_never_cross_game_lines() {
+        let installed: Vec<String> = [
+            "nightly-26.4.1-2026-12-21-3c4d5e6",
+            "nightly-26.4-2026-12-21-2b3c4d5",
+            "nightly-26.3-2026-12-20-1a2b3c4",
+            "nightly-2026-12-19-0c02067",
+            "dev-26.4.1-2026-12-21-3c4d5e6",
+            "dev-26.4-2026-12-21-2b3c4d5",
+            "dev-2026-12-19-0c02067",
+            "26.4.1-0.2.0",
+            "26.4-0.2.0",
+            "26.4-0.1.0",
+            "26.3-0.2.0",
+            "26.3-0.1.0",
+        ]
+        .map(String::from)
+        .to_vec();
+
+        // 26.3 stays on 26.3 and never jumps to 26.4 or 26.4.1.
+        assert_eq!(
+            base_for(Some("26.3-0.1.0"), &installed, true).as_deref(),
+            Some("26.3-0.2.0")
+        );
+        assert_eq!(
+            newer_than("26.3-0.1.0", &installed).as_deref(),
+            Some("26.3-0.2.0")
+        );
+        assert_eq!(newer_than("26.3-0.2.0", &installed), None);
+        assert_eq!(
+            base_for(Some("nightly-2026-12-19-0c02067"), &installed, true).as_deref(),
+            Some("nightly-26.3-2026-12-20-1a2b3c4")
+        );
+        assert_eq!(
+            newer_than("nightly-26.3-2026-12-20-1a2b3c4", &installed),
+            None
+        );
+        assert_eq!(
+            base_for(Some("dev-2026-12-19-0c02067"), &installed, true).as_deref(),
+            Some("dev-2026-12-19-0c02067")
+        );
+        assert_eq!(newer_than("dev-2026-12-19-0c02067", &installed), None);
+
+        // 26.4 updates within 26.4 and never jumps to 26.4.1.
+        assert_eq!(
+            base_for(Some("26.4-0.1.0"), &installed, true).as_deref(),
+            Some("26.4-0.2.0")
+        );
+        assert_eq!(
+            newer_than("26.4-0.1.0", &installed).as_deref(),
+            Some("26.4-0.2.0")
+        );
+        assert_eq!(newer_than("26.4-0.2.0", &installed), None);
+        assert_eq!(
+            newer_than("nightly-26.4-2026-12-21-2b3c4d5", &installed),
+            None
+        );
+        assert_eq!(newer_than("dev-26.4-2026-12-21-2b3c4d5", &installed), None);
+
+        let l263 = crate::instances::GameLine::parse("26.3").unwrap();
+        let l264 = crate::instances::GameLine::parse("26.4").unwrap();
+        let only_264: Vec<String> = ["nightly-26.4-2026-12-21-2b3c4d5", "26.4-0.2.0"]
+            .map(String::from)
+            .to_vec();
+        assert_eq!(base_for_line(&l263, None, &only_264, false), None);
+        assert_eq!(
+            base_for_line(&l263, Some("26.3-0.1.0"), &only_264, false),
+            None
+        );
+        assert_eq!(
+            base_for_line(&l263, Some("26.4-0.2.0"), &only_264, false),
+            None
+        );
+        assert_eq!(
+            base_for_line(&l263, None, &installed, false).as_deref(),
+            Some("nightly-26.3-2026-12-20-1a2b3c4")
+        );
+        assert_eq!(
+            base_for_line(&l264, None, &only_264, false).as_deref(),
+            Some("nightly-26.4-2026-12-21-2b3c4d5")
+        );
     }
 
     #[test]

@@ -48,6 +48,28 @@ pub(super) fn bind_worlds(
     Ok(locks)
 }
 
+pub(super) fn authorize_worlds(
+    home: &Path,
+    initial_fence_held: bool,
+    suspect: &worlds::SuspectMods,
+    reviewed: &[worlds::WorldRisk],
+) -> Result<Option<worlds::ReviewedWorldLocks>, worlds::switch::FenceError> {
+    if initial_fence_held {
+        if world_evidence(home, suspect)? != reviewed {
+            return Err(tr(
+                "The affected worlds changed after review. Nothing was changed; try again.",
+            )
+            .to_owned()
+            .into());
+        }
+        Ok(None)
+    } else {
+        bind_worlds(home, suspect, reviewed)
+            .map(Some)
+            .map_err(Into::into)
+    }
+}
+
 /// Inspect only replaced packages on Update. An opaque package warrants a note, not consent;
 /// only a known drop contributes namespaces to the saved-world review and cutoff fence.
 pub(super) fn update_worlds<'a>(
@@ -595,7 +617,7 @@ pub fn remove_mods(
     (hooks.progress)(InstallProgress::Checking);
     let mut profile =
         Profile::open_for(target.home(), None, Some(identity)).map_err(String::from)?;
-    let edit = profile.begin_edit(choose, |f| {
+    let mut edit = profile.begin_edit(choose, |f| {
         (hooks.progress)(InstallProgress::Downloading(f))
     })?;
     // The game build is in: say the checks that follow, not its last percentage.
@@ -670,8 +692,11 @@ pub fn remove_mods(
         .filter_map(|id| present.get(id))
         .flat_map(|item| item.package.manifest.jar.iter().cloned())
         .collect();
+    edit.authorize_initial_worlds(target.game_line())
+        .map_err(|error| InstallError::Refused(error.into()))?;
     (hooks.progress)(InstallProgress::Publishing);
     let reviewed = impact.into_evidence();
+    let initial_fence_held = edit.holds_world_locks_on_publish();
     edit.publish_install(proof, cancellation, &staged.retired, || {
         if managed_play::inputs(home)? != reviewed_image {
             return Err(tr(
@@ -680,7 +705,8 @@ pub fn remove_mods(
             .into());
         }
         staged.revalidate(target.home())?;
-        bind_worlds(target.home(), &suspect, &reviewed)
+        authorize_worlds(target.home(), initial_fence_held, &suspect, &reviewed)
+            .map_err(String::from)
     })?;
     // The removal is published. A jar goes from this profile's cache (the game reads
     // `<home>/jars`) unless a mod still in the profile lists it; when the profile can't be read,

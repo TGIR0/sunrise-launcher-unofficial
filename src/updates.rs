@@ -382,6 +382,7 @@ impl Launcher {
                 self.updates.sunrise = updates.sunrise;
                 self.updates.sunrise_error = updates.sunrise_error;
                 self.note_launcher_check(updates.launcher_error.map_or(Ok(updates.launcher), Err));
+                self.refresh_installed();
             }
             Msg::LauncherChecked(result) => {
                 self.checking_updates = false;
@@ -675,6 +676,7 @@ mod tests {
             asset: None,
             prerelease: false,
             nightly: None,
+            target_commitish: None,
         }
     }
 

@@ -117,6 +117,7 @@ mod tests {
             group: None,
             version: None,
             channel: Channel::Stable,
+            game_line: sunrise_launcher::instances::GameLine::legacy(),
             native_profile: Default::default(),
             played: Default::default(),
             last_played: None,

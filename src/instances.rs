@@ -123,7 +123,7 @@ pub fn adopt_icon(home: &Path, url: &str) {
     }
 }
 
-pub use sunrise_launcher_domain::{Channel, Icon, Kind, Meta};
+pub use sunrise_launcher_domain::{Channel, GameLine, Icon, Kind, Meta};
 
 /// The texture's file in prepared resources, if it is a texture they hold. Only a name
 /// [`Icon::parse`] takes is looked for, and only a file that really is inside the resources'
@@ -156,6 +156,20 @@ pub fn icon_texture(icon: &Icon, resources: &Path) -> Option<PathBuf> {
 pub fn newest_installed(channel: Channel, installed: &[String]) -> Option<&String> {
     installed.iter().find(|tag| {
         Channel::of_build(tag) == Some(channel) && !crate::draft_releases::is_test_build(tag)
+    })
+}
+
+/// The installed build on this channel and game line, from the newest-first on-disk list. A test
+/// build from a draft's files is chosen only by its exact tag, never as the newest.
+pub fn newest_installed_for_line<'a>(
+    line: &GameLine,
+    channel: Channel,
+    installed: &'a [String],
+) -> Option<&'a String> {
+    installed.iter().find(|tag| {
+        Channel::of_build(tag) == Some(channel)
+            && GameLine::of_tag(tag).as_ref() == Some(line)
+            && !crate::draft_releases::is_test_build(tag)
     })
 }
 
@@ -195,6 +209,59 @@ pub fn play_target<'a>(
         }
         (None, None) => None,
     }
+}
+
+/// The target of an unpinned profile on `line`: stay on an installed build on that line until the
+/// player updates. A Stable install on `line` keeps working without the catalogue; before there is
+/// one, Stable follows `line`'s Nightly when `line` has no downloadable Stable.
+pub fn play_target_for_line<'a>(
+    line: &GameLine,
+    channel: Channel,
+    releases: &'a [backend::Release],
+    installed: &'a [String],
+    nightly: Option<&'a String>,
+    selected: Option<&'a String>,
+) -> Option<&'a String> {
+    let line_matches = |tag: &&String| GameLine::of_tag(tag).as_ref() == Some(line);
+    let nightly = nightly.filter(line_matches);
+    let has_stable_install = channel == Channel::Stable
+        && newest_installed_for_line(line, Channel::Stable, installed).is_some();
+    let effective = if has_stable_install {
+        Channel::Stable
+    } else {
+        channel.following_for_line(line, releases)
+    };
+    let latest = effective
+        .builds_for_line(line, releases)
+        .next()
+        .map(|release| &release.tag);
+    let have = match effective {
+        Channel::Stable | Channel::Dev => newest_installed_for_line(line, effective, installed),
+        Channel::Nightly => nightly,
+    };
+    match (have, latest) {
+        // The newest published build wins a same-day tie once it is actually on disk.
+        (Some(have), Some(latest))
+            if installed.contains(latest)
+                && backend::compare_game_versions(latest, have).is_ge() =>
+        {
+            Some(latest)
+        }
+        (Some(have), _) => Some(have),
+        (None, Some(latest)) => Some(latest),
+        (None, None) if effective == Channel::Nightly => {
+            selected.filter(|tag| fallback_matches_line(tag, line))
+        }
+        (None, None) => None,
+    }
+}
+
+fn fallback_matches_line(tag: &str, line: &GameLine) -> bool {
+    if Channel::of_build(tag).is_some() {
+        return false;
+    }
+    crate::managed_play::FirstBuild::installed_game_line(tag)
+        .is_some_and(|resolved| resolved == *line)
 }
 
 impl Instance {
@@ -395,6 +462,8 @@ pub struct Instance {
     pub version: Option<String>,
     /// Which builds it follows when it keeps no version.
     pub channel: Channel,
+    /// The Minecraft game line this profile follows (`26.3`, `26.4`, `26.4.1`).
+    pub game_line: GameLine,
     /// Its saved native build choice, or Optimized before the player chooses one.
     pub native_profile: crate::native_mods::Profile,
     pub played: Duration,
@@ -441,17 +510,26 @@ impl Instance {
             (Some(tag), _) => backend::resolve_version(Some(tag)),
             (None, None) => {
                 let selected = backend::Settings::load().selected;
-                let (installed, nightly) = backend::play_installations(selected.as_deref());
-                let selected = selected.filter(|tag| installed.contains(tag));
-                play_target(
+                let installed = backend::installed();
+                let selected = selected
+                    .as_deref()
+                    .and_then(|s| installed.iter().find(|t| t.as_str() == s));
+                let nightly = crate::nightly::known_install_for_line(
+                    &backend::versions_dir(),
+                    &self.game_line,
+                    &installed,
+                    selected,
+                );
+                play_target_for_line(
+                    &self.game_line,
                     self.channel,
                     &[],
-                        &installed,
-                        nightly.as_ref(),
-                        selected.as_ref().or(installed.first()),
-                    )
-                    .cloned()
-                    .ok_or_else(backend::no_version_installed)
+                    &installed,
+                    nightly,
+                    selected.or(installed.first()),
+                )
+                .cloned()
+                .ok_or_else(backend::no_version_installed)
             }
         }
     }
@@ -471,3 +549,119 @@ pub fn calendar_time(since_epoch: Duration) -> Option<SystemTime> {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod fallback_tests {
+    use super::*;
+
+    #[test]
+    fn play_target_for_line_validates_derived_native_and_imported_bases() {
+        const CHILD: &str = "SUNRISE_TEST_FALLBACK_DERIVED_LINE";
+        if std::env::var_os(CHILD).is_none() {
+            let root = tempfile::tempdir().unwrap();
+            let status = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "instances::fallback_tests::play_target_for_line_validates_derived_native_and_imported_bases",
+                ])
+                .env(CHILD, "1")
+                .env("SUNRISE_LAUNCHER_HOME", root.path().join("launcher"))
+                .env("SUNRISE_HOME", root.path().join("game"))
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+        let l263 = GameLine::parse("26.3").unwrap();
+        let l264 = GameLine::parse("26.4").unwrap();
+        let native_264 = "native-1a2b3c4-0123456789ab".to_owned();
+        let native_263 = "native-0c02067-0123456789ab".to_owned();
+        let native_unreadable = "native-deadbee-0123456789ab".to_owned();
+        let imported_264 = "imported-2026-12-20-1a2b3c4".to_owned();
+        let imported_unreadable = "imported-2026-12-20-deadbee".to_owned();
+        let legacy = "v2026.10.13".to_owned();
+
+        let write_native = |tag: &str, base: &str| {
+            let dir = backend::version_dir(tag);
+            fs::create_dir_all(&dir).unwrap();
+            let record = serde_json::json!({
+                "base": base,
+                "sunrise": "1a2b3c4000000000000000000000000000000001",
+                "target": "client",
+                "left_out": [],
+            });
+            fs::write(dir.join(crate::native_mods::RECORD), record.to_string()).unwrap();
+        };
+        write_native(&native_264, "26.4-0.1.0");
+        write_native(&native_263, "nightly-2026-12-19-0c02067");
+        let imp_dir = backend::version_dir(&imported_264);
+        fs::create_dir_all(&imp_dir).unwrap();
+        fs::write(
+            imp_dir.join(crate::build_import::RECORD),
+            r#"{"base": "26.4-0.1.0", "file": "sunrise-client"}"#,
+        )
+        .unwrap();
+
+        let pick = |line: &GameLine, tag: &String| {
+            play_target_for_line(
+                line,
+                Channel::Nightly,
+                &[],
+                std::slice::from_ref(tag),
+                None,
+                Some(tag),
+            )
+            .cloned()
+        };
+        assert_eq!(pick(&l263, &native_264), None);
+        assert_eq!(pick(&l264, &native_264), Some(native_264.clone()));
+        assert_eq!(pick(&l263, &native_263), Some(native_263.clone()));
+        assert_eq!(pick(&l264, &native_263), None);
+        assert_eq!(pick(&l263, &native_unreadable), None);
+        assert_eq!(pick(&l264, &native_unreadable), None);
+        assert_eq!(pick(&l263, &imported_264), None);
+        assert_eq!(pick(&l264, &imported_264), Some(imported_264.clone()));
+        assert_eq!(pick(&l263, &imported_unreadable), None);
+        assert_eq!(pick(&l264, &imported_unreadable), None);
+        assert_eq!(pick(&l263, &legacy), Some(legacy.clone()));
+        assert_eq!(pick(&l264, &legacy), None);
+
+        let custom_facts = "v2026.10.13-facts264".to_owned();
+        let facts_dir = backend::version_dir(&custom_facts);
+        fs::create_dir_all(&facts_dir).unwrap();
+        fs::write(
+            facts_dir.join("sunrise-release.json"),
+            br#"{"version_id":"26.4"}"#,
+        )
+        .unwrap();
+        assert_eq!(pick(&l263, &custom_facts), None);
+        assert_eq!(pick(&l264, &custom_facts), Some(custom_facts.clone()));
+
+        let custom_lock = "v2026.10.13-lock264".to_owned();
+        let lock_dir = backend::version_dir(&custom_lock);
+        fs::create_dir_all(&lock_dir).unwrap();
+        fs::write(
+            lock_dir.join("research-lock.json"),
+            br#"{"minecraft":{"version":"26.4"}}"#,
+        )
+        .unwrap();
+        assert_eq!(pick(&l263, &custom_lock), None);
+        assert_eq!(pick(&l264, &custom_lock), Some(custom_lock.clone()));
+
+        let custom_conflict = "v2026.10.13-conflict".to_owned();
+        let conflict_dir = backend::version_dir(&custom_conflict);
+        fs::create_dir_all(&conflict_dir).unwrap();
+        fs::write(
+            conflict_dir.join("sunrise-release.json"),
+            br#"{"version_id":"26.4"}"#,
+        )
+        .unwrap();
+        fs::write(
+            conflict_dir.join("research-lock.json"),
+            br#"{"minecraft":{"version":"26.3"}}"#,
+        )
+        .unwrap();
+        assert_eq!(pick(&l263, &custom_conflict), None);
+        assert_eq!(pick(&l264, &custom_conflict), None);
+    }
+}

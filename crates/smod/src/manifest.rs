@@ -113,6 +113,9 @@ pub struct Manifest {
     /// The content API line; the tool writes it into the packed package. Absent, it is [`API`].
     #[serde(default = "api")]
     pub api: String,
+    /// Optional Minecraft game line (`"26.3"`, `"26.4"`, `"26.4.1"`); absent on legacy packages.
+    #[serde(default)]
+    pub game: Option<String>,
     #[serde(default)]
     pub side: Side,
     /// Absent, this carries the same label as a manifest written by the mod tool.
@@ -419,6 +422,11 @@ pub fn revision(value: &str) -> bool {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
+/// Whether `value` is a canonical 2- or 3-part game line (`"26.3"`, `"26.4"`, `"26.4.1"`).
+pub fn game_line(value: &str) -> bool {
+    crate::index_v2::is_game_version(value)
+}
+
 /// The grammar shared by manifest IDs and source listings, including portable file names.
 pub fn valid_mod_id(id: &str) -> bool {
     (1..=64).contains(&id.len())
@@ -545,6 +553,21 @@ impl Manifest {
             return Err(format!(
                 "{MANIFEST}: a content mod has no code, so no [runtime]"
             ));
+        }
+        if let Some(line) = &m.game {
+            if !game_line(line) {
+                return Err(format!(
+                    "{MANIFEST}: game {line:?} is not a game line; write the game version the mod is built for, such as game = \"26.3\""
+                ));
+            }
+            if let Some(native) = &m.native
+                && native.game != *line
+            {
+                return Err(format!(
+                    "{MANIFEST}: game = {line:?} disagrees with [native] game = {:?}; a mod is built for one game line, make them the same",
+                    native.game
+                ));
+            }
         }
         if let Some(host) = &m.served_by {
             if m.native.is_some() {
@@ -2775,5 +2798,42 @@ issues = \"http://example.org/issues\"
 
         let bad_key = ok.replace("mouseTweaks", "bad:key");
         assert!(Manifest::parse(&bad_key).unwrap_err().contains("non-empty"));
+    }
+
+    #[test]
+    fn game_line_accepts_valid_and_legacy_untagged_manifests() {
+        let untagged = Manifest::parse(EXAMPLE).unwrap();
+        assert_eq!(untagged.game, None);
+
+        for good in ["26.3", "26.4", "26.4.1"] {
+            assert!(game_line(good), "{good:?} should be valid");
+            let content = Manifest::parse(&format!("{EXAMPLE}game = \"{good}\"\n")).unwrap();
+            assert_eq!(content.game.as_deref(), Some(good));
+            let native = format!(
+                "[native]\ngame = '{good}'\nsunrise = '{}'\n",
+                "a".repeat(40)
+            );
+            let tagged = Manifest::parse(&format!("{EXAMPLE}game = \"{good}\"\n{native}")).unwrap();
+            assert_eq!(tagged.game.as_deref(), Some(good));
+        }
+    }
+
+    #[test]
+    fn game_line_rejects_malformed_and_disagreeing_values() {
+        for bad in [
+            "", " ", "26", "026.3", "26.03", "26.3.01", "26.3-rc1", "26.4.1.0", "26.3 ", " 26.3",
+            ".26",
+        ] {
+            assert!(!game_line(bad), "{bad:?} should be invalid");
+            let error = Manifest::parse(&format!("{EXAMPLE}game = {bad:?}\n")).unwrap_err();
+            assert!(error.contains("not a game line"), "{bad:?}: {error}");
+        }
+
+        let native = format!("[native]\ngame = '26.3'\nsunrise = '{}'\n", "a".repeat(40));
+        let error = Manifest::parse(&format!("{EXAMPLE}game = \"26.4\"\n{native}")).unwrap_err();
+        assert!(
+            error.contains("26.4") && error.contains("26.3") && error.contains("disagrees"),
+            "{error}"
+        );
     }
 }

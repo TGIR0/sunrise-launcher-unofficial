@@ -62,24 +62,47 @@ jobs:
           # trigger false conflicts or GITHUB_TOKEN workflow-permission rejections.
           git rm -rf --ignore-unmatch .github/workflows >/dev/null 2>&1 || true
           git checkout HEAD -- .github/workflows
+
+          # Safely auto-resolve additive-only conflicts in lang/en.json (both sides appending keys).
+          if git diff --name-only --diff-filter=U | grep -qx 'lang/en.json'; then
+            python3 - <<'PY' || true
+          import json, pathlib, subprocess, sys
+          head_json = json.loads(subprocess.check_output(["git", "show", ":2:lang/en.json"]).decode("utf-8"))
+          up_json = json.loads(subprocess.check_output(["git", "show", ":3:lang/en.json"]).decode("utf-8"))
+          merged = dict(up_json)
+          for k, v in head_json.items():
+              if k not in merged:
+                  merged[k] = v
+              elif merged[k] != v:
+                  print(f"Non-additive conflict on lang/en.json key: {k!r}", file=sys.stderr)
+                  sys.exit(1)
+          pathlib.Path("lang/en.json").write_text(
+              json.dumps(merged, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+          )
+          subprocess.check_call(["git", "add", "lang/en.json"])
+          print(f"Auto-merged lang/en.json ({len(merged)} keys).")
+          PY
+          fi
+
           CONFLICTS=$(git diff --name-only --diff-filter=U || true)
+          ISSUES_ENABLED=$(gh repo view --json hasIssuesEnabled --jq .hasIssuesEnabled 2>/dev/null || echo "false")
           if [ -z "$CONFLICTS" ]; then
             git commit -s -m "chore(sync): merge upstream sunrise-launcher main ($SHORT_UP)"
             git push origin main
             NEW_SHA=$(git rev-parse HEAD)
             echo "synced=true" >> "$GITHUB_OUTPUT"
             echo "sha=$NEW_SHA" >> "$GITHUB_OUTPUT"
-            # Close any stale open upstream-conflict issue once a sync succeeds cleanly.
-            for num in $(gh issue list --state open --label upstream-conflict --json number --jq '.[].number'); do
-              gh issue close "$num" --comment "Resolved automatically by clean merge commit \`$NEW_SHA\` (upstream \`$SHORT_UP\`)." || true
-            done
+            if [ "$ISSUES_ENABLED" = "true" ]; then
+              for num in $(gh issue list --state open --label upstream-conflict --json number --jq '.[].number' 2>/dev/null || true); do
+                gh issue close "$num" --comment "Resolved automatically by clean merge commit \`$NEW_SHA\` (upstream \`$SHORT_UP\`)." || true
+              done
+            fi
           else
             LOG=$(git log --oneline -n 20 HEAD..FETCH_HEAD || true)
             git merge --abort || true
             echo "synced=false" >> "$GITHUB_OUTPUT"
             echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
 
-            gh label create upstream-conflict --color "D93F0B" --description "Daily upstream merge conflict" 2>/dev/null || true
             BODY=$(cat <<EOF
           Daily merge from \`sunrise-org/sunrise-launcher@main\` (\`$UPSTREAM_SHA\`) hit merge conflict(s).
 
@@ -103,13 +126,25 @@ jobs:
           \`\`\`
           EOF
           )
-            EXISTING=$(gh issue list --state open --label upstream-conflict --json number --jq '.[0].number // empty')
-            if [ -n "$EXISTING" ]; then
-              gh issue edit "$EXISTING" --title "Upstream sync conflict at $SHORT_UP" --body "$BODY"
+            {
+              echo "## Upstream sync conflict at \`$SHORT_UP\`"
+              echo
+              echo "$BODY"
+            } >> "$GITHUB_STEP_SUMMARY"
+
+            if [ "$ISSUES_ENABLED" = "true" ]; then
+              gh label create upstream-conflict --color "D93F0B" --description "Daily upstream merge conflict" 2>/dev/null || true
+              EXISTING=$(gh issue list --state open --label upstream-conflict --json number --jq '.[0].number // empty' 2>/dev/null || true)
+              if [ -n "$EXISTING" ]; then
+                gh issue edit "$EXISTING" --title "Upstream sync conflict at $SHORT_UP" --body "$BODY" || true
+              else
+                gh issue create --title "Upstream sync conflict at $SHORT_UP" --label upstream-conflict --body "$BODY" || true
+              fi
             else
-              gh issue create --title "Upstream sync conflict at $SHORT_UP" --label upstream-conflict --body "$BODY"
+              echo "Repository issues are disabled; conflict summary written to GitHub Step Summary."
             fi
-            echo "::warning::Merge conflict while syncing upstream/main ($SHORT_UP). See the upstream-conflict issue."
+            echo "::error::Merge conflict while syncing upstream/main ($SHORT_UP): $CONFLICTS"
+            exit 1
           fi
 
   release-windows:

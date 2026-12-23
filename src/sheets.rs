@@ -97,6 +97,7 @@ pub(crate) struct SheetsState {
     notice_title: Option<String>,
     way_out: Option<WayOut>,
     versions: versions::State,
+    pub(super) build_menu_line: Option<instances::GameLine>,
     pub(super) switching: switching::State,
     publisher_change: Option<publisher_change::PendingPublisherChange>,
     provider_choice: Option<provider_choice::PendingProviderChoice>,
@@ -135,15 +136,46 @@ fn dated_game_builds_share_the_button_and_picker_labels() {
     use instances::Channel;
     let dev = "dev-2026-11-22-7cfdf81";
     let nightly = "nightly-2026-11-20-aaaaaaa";
-    assert_eq!(build_name(dev), "Dev · Nov 22");
-    assert_eq!(build_name(nightly), "Nightly · Nov 20");
-    assert_eq!(build_name("26.3-0.1.0"), "Stable · 0.1.0");
-    assert_eq!(build_name_with_commit(dev), "Dev · Nov 22 (7cfdf81)");
-    assert_eq!(build_name_with_commit("26.3-0.1.0"), "Stable · 0.1.0");
+    let nightly_264 = "nightly-26.4-2026-12-20-1a2b3c4";
+    let dev_2641 = "dev-26.4.1-2026-12-20-2b3c4d5";
+    let commitless = "nightly-26.4-2026-12-20";
+    let short_suffix = "nightly-2026-11-17-abc";
+    assert_eq!(build_name(dev), "26.3 · Dev Nov 22");
+    assert_eq!(build_name(nightly), "26.3 · Nightly Nov 20");
+    assert_eq!(build_name(nightly_264), "26.4 · Nightly Dec 20");
+    assert_eq!(build_name(dev_2641), "26.4.1 · Dev Dec 20");
+    assert_eq!(build_name("26.3-0.1.0"), "26.3 · Stable 0.1.0");
+    assert_eq!(build_name("26.4-0.1.0"), "26.4 · Stable 0.1.0");
+    assert_eq!(build_name("26.4.1-0.1.0"), "26.4.1 · Stable 0.1.0");
+    assert_eq!(build_commit(dev), Some("7cfdf81"));
+    assert_eq!(build_commit(nightly_264), Some("1a2b3c4"));
+    assert_eq!(build_commit(dev_2641), Some("2b3c4d5"));
+    assert_eq!(build_commit(commitless), None);
+    assert_eq!(build_commit(short_suffix), Some("abc"));
+    assert_eq!(build_commit("26.3-0.1.0"), None);
+    assert_eq!(build_name_with_commit(dev), "26.3 · Dev Nov 22 (7cfdf81)");
+    assert_eq!(
+        build_name_with_commit(nightly_264),
+        "26.4 · Nightly Dec 20 (1a2b3c4)"
+    );
+    assert_eq!(
+        build_name_with_commit(dev_2641),
+        "26.4.1 · Dev Dec 20 (2b3c4d5)"
+    );
+    assert_eq!(build_name_with_commit(commitless), "26.4 · Nightly Dec 20");
+    assert_eq!(build_name_with_commit("26.3-0.1.0"), "26.3 · Stable 0.1.0");
     assert_eq!(channel_build(dev), Some((Channel::Dev, "Nov 22".into())));
     assert_eq!(
         channel_build(nightly),
         Some((Channel::Nightly, "Nov 20".into()))
+    );
+    assert_eq!(
+        channel_build(nightly_264),
+        Some((Channel::Nightly, "Dec 20".into()))
+    );
+    assert_eq!(
+        channel_build(dev_2641),
+        Some((Channel::Dev, "Dec 20".into()))
     );
     assert_eq!(
         channel_build("26.3-0.1.0"),
@@ -524,6 +556,7 @@ mod tests {
             asset: Some(("sunrise.tar.gz".into(), 1)),
             prerelease: false,
             nightly: nightly.then(|| "nightly".into()),
+            target_commitish: None,
         };
         let mut releases = vec![release("nightly-2026-11-20-aaaaaaa", true)];
         let marked = |releases: &[backend::Release]| {
@@ -601,9 +634,23 @@ mod tests {
 
     #[test]
     fn build_labels_name_the_channel_and_date_or_version() {
-        assert_eq!(build_name("nightly-2026-11-17-abcdef0"), "Nightly · Nov 17");
-        assert_eq!(build_name("26.3-0.1.0"), "Stable · 0.1.0");
-        assert_eq!(build_name("dev-2026-11-17-abcdef0"), "Dev · Nov 17");
+        assert_eq!(
+            build_name("nightly-2026-11-17-abcdef0"),
+            "26.3 · Nightly Nov 17"
+        );
+        assert_eq!(
+            build_name("nightly-26.4-2026-12-20-1a2b3c4"),
+            "26.4 · Nightly Dec 20"
+        );
+        assert_eq!(build_name("26.3-0.1.0"), "26.3 · Stable 0.1.0");
+        assert_eq!(build_name("26.4-0.1.0"), "26.4 · Stable 0.1.0");
+        assert_eq!(build_name("26.4.1-0.1.0"), "26.4.1 · Stable 0.1.0");
+        assert_eq!(build_name("dev-2026-11-17-abcdef0"), "26.3 · Dev Nov 17");
+        assert_eq!(
+            build_name("dev-26.4.1-2026-12-20-2b3c4d5"),
+            "26.4.1 · Dev Dec 20"
+        );
         assert_eq!(build_name("v1.0.0"), "v1.0.0");
+        assert_eq!(build_commit("v1.0.0"), None);
     }
 }

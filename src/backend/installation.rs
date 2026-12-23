@@ -15,9 +15,10 @@ use sunrise_launcher_smod::{
 };
 
 mod bound;
+pub(crate) use super::release_selection::VerifiedReleaseFacts;
 pub(super) use bound::sdk_target;
 pub use bound::NightlyReceiptWarning;
-pub(crate) use bound::{prove_release_files, BoundVariant, GameDownload, GameProof};
+pub(crate) use bound::{prove_release_files_verified, BoundVariant, GameDownload, GameProof};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum InstallPhase {
@@ -193,13 +194,14 @@ pub(crate) struct ReceiptFailure {
 }
 
 fn save_nightly_receipt(root: &Path, tag: &str) -> Option<ReceiptFailure> {
+    let line = sunrise_launcher_domain::GameLine::of_tag(tag).unwrap_or_default();
     crate::nightly::record_current(root, tag)
         .err()
         .map(|error| {
             crate::nightly::remember_install_receipt_failure(root, tag);
             ReceiptFailure {
                 error,
-                previous: crate::nightly::current_receipt(root),
+                previous: crate::nightly::current_receipt_for_line(root, &line),
             }
         })
 }
@@ -406,12 +408,14 @@ fn install_image(
         }
         // The tree is already committed. Failure of this independent receipt must not
         // undo it, stop someone from playing it, or turn success into an install error.
-        let warning =
-            if release.nightly.as_deref() == Some(sunrise_launcher_release_verify::NIGHTLY) {
-                save_nightly_receipt(&root, tag)
-            } else {
-                None
-            };
+        let warning = if release.nightly.as_deref().is_some_and(|source| {
+            sunrise_launcher_release_verify::parse_nightly_tag(source)
+                .is_some_and(|nightly| nightly.date.is_none())
+        }) {
+            save_nightly_receipt(&root, tag)
+        } else {
+            None
+        };
         Ok((warning, ""))
     })();
     match &published {

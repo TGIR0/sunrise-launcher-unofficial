@@ -205,6 +205,7 @@ pub(super) fn list_snapshot_until(
         let home = registry_pack::home(&p.work);
         found.push((format!("pack:{}", p.id), p.name, Kind::Pack, p.work, home));
     }
+    let mut active_bases = BTreeMap::new();
     let mut recovered_choices = false;
     for (id, _, kind, _, home) in &found {
         if cancelled() {
@@ -213,7 +214,13 @@ pub(super) fn list_snapshot_until(
         if *kind == Kind::Pack {
             continue;
         }
-        let Some(choice) = pending_build_choice(data, home) else {
+        let Some(active) = active_at(data, home) else {
+            continue;
+        };
+        let base_tag = active.base().to_owned();
+        let choice = active.build_choice().cloned();
+        active_bases.insert(id.clone(), base_tag.clone());
+        let Some(choice) = choice else {
             continue;
         };
         if store
@@ -227,7 +234,7 @@ pub(super) fn list_snapshot_until(
             .instances
             .entry(id.clone())
             .or_insert_with(|| initial_choices(home).unwrap_or_default());
-        if apply_committed_choice(meta, &choice) {
+        if apply_committed_choice(data, meta, &choice, Some(&base_tag)) {
             recovered_choices = true;
         }
     }
@@ -240,12 +247,15 @@ pub(super) fn list_snapshot_until(
         .into_iter()
         .map(|(id, name, kind, work, home)| {
             let meta = store.instances.get(&id).cloned().unwrap_or_default();
+            let game_line =
+                resolved_game_line(data, &meta, active_bases.get(&id).map(String::as_str));
             Instance {
                 name: meta.name.unwrap_or(name),
                 icon: meta.icon,
                 group: meta.group,
                 version: meta.version,
                 channel: meta.channel.unwrap_or_default(),
+                game_line,
                 native_profile: meta
                     .native_profile
                     .unwrap_or(crate::native_mods::Profile::Optimized),
@@ -266,6 +276,20 @@ pub(super) fn list_snapshot_until(
         .collect();
     out[1..].sort_by_key(|i| (i.group.clone(), i.name.to_lowercase()));
     Some(out)
+}
+
+fn resolved_game_line(data: &Path, meta: &Meta, active_base: Option<&str>) -> GameLine {
+    meta.game_line
+        .clone()
+        .or_else(|| {
+            active_base.and_then(|base| crate::managed_play::installed_game_line_at(data, base))
+        })
+        .or_else(|| {
+            meta.version
+                .as_deref()
+                .and_then(|ver| crate::managed_play::installed_game_line_at(data, ver))
+        })
+        .unwrap_or_else(|| meta.effective_game_line(active_base))
 }
 
 /// The instance an id, a name (any case) or a pack's folder name names.

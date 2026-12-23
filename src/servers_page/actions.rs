@@ -32,6 +32,7 @@ impl Launcher {
         let s = &mut self.servers;
         s.statuses.remove(&dir);
         s.open = Some(dir);
+        s.invalidate_faces();
         s.internet_address = false;
         s.reset_public_lookup();
         // Its settings may have changed while it was open.
@@ -143,31 +144,34 @@ impl Launcher {
                     &[("port", &port.to_string())],
                 ));
             }
-            Fix::Prepare => match self.selected().cloned() {
-                Some(tag) if backend::is_prepared(&tag) => {
-                    self.servers.start_job(
-                        crate::i18n::tr_key("Copying the game files"),
-                        move |log| {
-                            log(trf(
-                                "Copying the game files prepared for Sunrise {tag}",
-                                &[("tag", &tag)],
-                            ));
-                            servers::set_up(&tag)
-                                .map(|_| {
-                                    tr("The game files are ready. Press Start again.").to_string()
-                                })
-                                .map_err(Problem::plain)
-                        },
-                    );
-                }
-                _ => {
-                    self.servers.create = None;
-                    self.go(Page::Play);
-                    if !self.preparing {
-                        self.prepare();
+            Fix::Prepare => {
+                self.servers.invalidate_faces();
+                match self.prepare_fix_plan() {
+                    PreparePlan::CopyFrom { tag, required } => {
+                        self.servers
+                            .start_job(crate::i18n::tr_key("Copying the game files"), move |log| {
+                                copy_server_runtime(&tag, required.as_deref(), log)
+                            });
+                    }
+                    PreparePlan::PrepareInstalled { tag } => {
+                        self.servers.create = None;
+                        self.go(Page::Play);
+                        if !self.preparing {
+                            self.prepare_version(tag);
+                        }
+                    }
+                    PreparePlan::PrepareSelected => {
+                        self.servers.create = None;
+                        self.go(Page::Play);
+                        if !self.preparing {
+                            self.prepare();
+                        }
+                    }
+                    PreparePlan::Unavailable(problem) => {
+                        self.servers.problem = Some(problem);
                     }
                 }
-            },
+            }
             Fix::AgreeEula => {
                 if let Some(c) = &mut self.servers.create {
                     c.eula = true;
@@ -284,6 +288,7 @@ impl Launcher {
         let tag = self.selected().cloned();
         let tx = self.servers.tx.clone();
         self.servers.creating = true;
+        self.servers.invalidate_faces();
         self.servers.problem = None;
         self.servers.job_log.clear();
         std::thread::spawn(move || {
@@ -315,6 +320,25 @@ impl Launcher {
         .detach();
     }
 
+    pub(super) fn prepare_fix_plan(&self) -> PreparePlan {
+        let required = self
+            .servers
+            .create
+            .is_none()
+            .then(|| {
+                self.servers
+                    .open
+                    .as_deref()
+                    .and_then(servers::server_game_version)
+            })
+            .flatten();
+        plan_prepare_fix(
+            required.as_deref(),
+            self.selected().map(String::as_str),
+            &self.installed,
+        )
+    }
+
     /// A folder with a server.toml joins the list; a vanilla server folder is set up first (its
     /// server.properties becomes server.toml; its world, lists and EULA stay).
     fn add_existing(&mut self, dir: PathBuf) {
@@ -323,19 +347,14 @@ impl Launcher {
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| "Server".into());
         let tag = self.selected().cloned();
+        let installed = self.installed.clone();
         let tx = self.servers.tx.clone();
         self.servers.creating = true;
+        self.servers.invalidate_faces();
         self.servers.problem = None;
         std::thread::spawn(move || {
             let result = (|| {
-                if servers::program().is_none() {
-                    let tag =
-                        tag.ok_or_else(|| Problem::plain(tr("Install a Sunrise version first.")))?;
-                    servers::set_up(&tag).map_err(Problem::plain)?;
-                }
-                if !dir.join("server.toml").is_file() {
-                    servers::run(&dir, &["init", "--yes"])?;
-                }
+                prepare_existing_server(&dir, tag.as_deref(), &installed)?;
                 let entry = Entry {
                     name,
                     dir,
@@ -346,5 +365,329 @@ impl Launcher {
             })();
             let _ = tx.send(Event::Created(result));
         });
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(super) enum PreparePlan {
+    CopyFrom {
+        tag: String,
+        required: Option<String>,
+    },
+    PrepareInstalled {
+        tag: String,
+    },
+    PrepareSelected,
+    Unavailable(Problem),
+}
+
+fn missing_mc_line_problem(version: &str) -> Problem {
+    Problem::plain(trf(
+        "This server uses Minecraft {version}. Install and prepare a Sunrise build for Minecraft {version} first.",
+        &[("version", version)],
+    ))
+}
+
+fn runtime_ready(required: Option<&str>) -> bool {
+    match required {
+        Some(req) => servers::program_for(req).is_some() && servers::game_files_ready_for(req),
+        None => servers::program().is_some() && servers::game_files_ready(),
+    }
+}
+
+fn verify_runtime_ready(required: Option<&str>) -> Result<(), Problem> {
+    if runtime_ready(required) {
+        return Ok(());
+    }
+    Err(match required {
+        Some(req) => missing_mc_line_problem(req),
+        None => Problem::plain(tr("The server's game files are still not prepared.")),
+    })
+}
+
+fn candidate_tags<'a>(preferred: Option<&'a str>, installed: &'a [String]) -> Vec<&'a str> {
+    let mut out = Vec::with_capacity(installed.len() + usize::from(preferred.is_some()));
+    if let Some(tag) = preferred {
+        out.push(tag);
+    }
+    for tag in installed {
+        if preferred != Some(tag.as_str()) {
+            out.push(tag.as_str());
+        }
+    }
+    out
+}
+
+fn best_matching_tag(matches: &[&str], ready_only: bool) -> Option<String> {
+    let picked = matches
+        .iter()
+        .copied()
+        .find(|tag| backend::is_prepared(tag) && servers::can_host(tag).is_ok())
+        .or_else(|| {
+            matches
+                .iter()
+                .copied()
+                .find(|tag| servers::can_host(tag).is_ok())
+        })
+        .or_else(|| {
+            matches
+                .iter()
+                .copied()
+                .find(|tag| backend::is_prepared(tag))
+        });
+    if picked.is_some() || ready_only {
+        return picked.map(str::to_owned);
+    }
+    matches
+        .iter()
+        .copied()
+        .find(|tag| servers::has_server_program(tag))
+        .or_else(|| matches.first().copied())
+        .map(str::to_owned)
+}
+
+fn matching_server_tag(
+    required: Option<&str>,
+    preferred: Option<&str>,
+    installed: &[String],
+) -> Result<String, Problem> {
+    let Some(req) = required else {
+        return preferred
+            .map(str::to_owned)
+            .ok_or_else(|| Problem::plain(tr("Install a Sunrise version first.")));
+    };
+    let matches: Vec<&str> = candidate_tags(preferred, installed)
+        .into_iter()
+        .filter(|tag| servers::tag_game_version(tag).ok().as_deref() == Some(req))
+        .collect();
+    best_matching_tag(&matches, false).ok_or_else(|| missing_mc_line_problem(req))
+}
+
+fn plan_prepare_fix(
+    required: Option<&str>,
+    preferred: Option<&str>,
+    installed: &[String],
+) -> PreparePlan {
+    let Some(req) = required else {
+        return match preferred {
+            Some(tag) if backend::is_prepared(tag) || servers::can_host(tag).is_ok() => {
+                PreparePlan::CopyFrom {
+                    tag: tag.to_owned(),
+                    required: None,
+                }
+            }
+            _ => PreparePlan::PrepareSelected,
+        };
+    };
+    let matches: Vec<&str> = candidate_tags(preferred, installed)
+        .into_iter()
+        .filter(|tag| servers::tag_game_version(tag).ok().as_deref() == Some(req))
+        .collect();
+    if let Some(tag) = best_matching_tag(&matches, true) {
+        return PreparePlan::CopyFrom {
+            tag,
+            required: Some(req.to_owned()),
+        };
+    }
+    if let Some(tag) = matches
+        .iter()
+        .find(|tag| servers::has_server_program(tag))
+        .copied()
+    {
+        return PreparePlan::PrepareInstalled {
+            tag: tag.to_owned(),
+        };
+    }
+    PreparePlan::Unavailable(missing_mc_line_problem(req))
+}
+
+fn copy_server_runtime(
+    tag: &str,
+    required: Option<&str>,
+    log: &dyn Fn(String),
+) -> Result<String, Problem> {
+    log(trf(
+        "Copying the game files prepared for Sunrise {tag}",
+        &[("tag", tag)],
+    ));
+    servers::set_up(tag).map_err(Problem::plain)?;
+    verify_runtime_ready(required)?;
+    Ok(tr("The game files are ready. Press Start again.").to_string())
+}
+
+fn prepare_existing_server(
+    dir: &Path,
+    tag: Option<&str>,
+    installed: &[String],
+) -> Result<(), Problem> {
+    let need_init = !dir.join("server.toml").is_file();
+    let persisted = servers::server_game_version(dir);
+    if need_init && persisted.is_none() {
+        if let Some(tag) = tag {
+            let game_version = servers::tag_game_version(tag).map_err(Problem::plain)?;
+            if !runtime_ready(Some(&game_version)) {
+                servers::set_up(tag).map_err(Problem::plain)?;
+                verify_runtime_ready(Some(&game_version))?;
+            }
+            servers::write_server_game_version(dir, &game_version)
+                .map_err(|e| Problem::plain(e.to_string()))?;
+            servers::run(dir, &["init", "--yes"])?;
+            return Ok(());
+        }
+    }
+    if !runtime_ready(persisted.as_deref()) {
+        let matching_tag = matching_server_tag(persisted.as_deref(), tag, installed)?;
+        servers::set_up(&matching_tag).map_err(Problem::plain)?;
+        verify_runtime_ready(persisted.as_deref())?;
+    }
+    if need_init {
+        servers::run(dir, &["init", "--yes"])?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SERVER_BIN: &str = if cfg!(windows) {
+        "sunrise-server.exe"
+    } else {
+        "sunrise-server"
+    };
+
+    fn install_test_build(tag: &str, mc: &str, prepared: bool, has_server: bool) {
+        let version = backend::version_dir(tag);
+        std::fs::create_dir_all(&version).unwrap();
+        std::fs::write(version.join(".installed"), "").unwrap();
+        std::fs::write(
+            version.join("research-lock.json"),
+            serde_json::json!({"minecraft": {"version": mc}}).to_string(),
+        )
+        .unwrap();
+        if has_server {
+            std::fs::write(version.join(SERVER_BIN), format!("server-{tag}")).unwrap();
+        }
+        if prepared {
+            let resources = version.join(".local/sunrise-client").join(mc);
+            std::fs::create_dir_all(&resources).unwrap();
+            std::fs::write(resources.join("sunrise-resources.json"), "{}").unwrap();
+        }
+    }
+
+    #[test]
+    fn server_recovery_resolves_and_verifies_persisted_minecraft_line() {
+        const CHILD: &str = "SUNRISE_TEST_SERVER_RECOVERY_MC_LINE";
+        if std::env::var_os(CHILD).is_none() {
+            let root = tempfile::tempdir().unwrap();
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "servers_page::actions::tests::server_recovery_resolves_and_verifies_persisted_minecraft_line",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .env("SUNRISE_LAUNCHER_HOME", root.path().join("data"))
+                .env("SUNRISE_HOME", root.path().join("game"))
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+
+        install_test_build("26.3-0.1.0", "26.3", true, true);
+        let dir_264 = backend::data_dir().join("servers/mc264");
+        std::fs::create_dir_all(&dir_264).unwrap();
+        std::fs::write(dir_264.join("server.toml"), "[server]\nport = 25565\n").unwrap();
+        servers::write_server_game_version(&dir_264, "26.4").unwrap();
+
+        let only_263 = vec!["26.3-0.1.0".to_string()];
+        let err = prepare_existing_server(&dir_264, Some("26.3-0.1.0"), &only_263).unwrap_err();
+        assert!(err.message.contains("26.4"), "got: {}", err.message);
+        assert!(!servers::runtime_root().join("current-26.3").exists());
+        assert!(!servers::runtime_root().join("current").exists());
+        assert!(!servers::game_files_ready_for("26.4"));
+
+        match plan_prepare_fix(Some("26.4"), Some("26.3-0.1.0"), &only_263) {
+            PreparePlan::Unavailable(problem) => {
+                assert!(problem.message.contains("26.4"), "got: {}", problem.message);
+            }
+            other => panic!("expected Unavailable for missing 26.4 build, got {other:?}"),
+        }
+
+        // Even when 26.3 runtime exists, recovery for 26.4 must still fail instead of succeeding.
+        servers::set_up("26.3-0.1.0").unwrap();
+        let err = prepare_existing_server(&dir_264, Some("26.3-0.1.0"), &only_263).unwrap_err();
+        assert!(err.message.contains("26.4"), "got: {}", err.message);
+        let err = copy_server_runtime("26.3-0.1.0", Some("26.4"), &|_| {}).unwrap_err();
+        assert!(err.message.contains("26.4"), "got: {}", err.message);
+
+        // An unprepared 26.4 build is selected for preparation rather than preparing 26.3.
+        install_test_build("26.4-0.1.0", "26.4", false, true);
+        let with_unprepared_264 = vec!["26.4-0.1.0".to_string(), "26.3-0.1.0".to_string()];
+        assert_eq!(
+            plan_prepare_fix(Some("26.4"), Some("26.3-0.1.0"), &with_unprepared_264),
+            PreparePlan::PrepareInstalled {
+                tag: "26.4-0.1.0".into(),
+            }
+        );
+        let err = prepare_existing_server(&dir_264, Some("26.3-0.1.0"), &with_unprepared_264)
+            .unwrap_err();
+        assert!(err.message.contains("26.4"), "got: {}", err.message);
+        assert!(!servers::game_files_ready_for("26.4"));
+
+        // A prepared hostable 26.4 build is picked over selected 26.3 and serverless/unprepared 26.4 builds.
+        install_test_build("26.4-noserver", "26.4", true, false);
+        install_test_build("26.4-0.2.0", "26.4", true, true);
+        install_test_build("26.4-0.3.0", "26.4", true, true);
+        let installed = vec![
+            "26.4-noserver".to_string(),
+            "26.4-0.1.0".to_string(),
+            "26.4-0.3.0".to_string(),
+            "26.4-0.2.0".to_string(),
+            "26.3-0.1.0".to_string(),
+        ];
+        assert_eq!(
+            matching_server_tag(Some("26.4"), Some("26.3-0.1.0"), &installed).unwrap(),
+            "26.4-0.3.0"
+        );
+        assert_eq!(
+            matching_server_tag(Some("26.4"), Some("26.4-0.2.0"), &installed).unwrap(),
+            "26.4-0.2.0"
+        );
+        assert_eq!(
+            plan_prepare_fix(Some("26.4"), Some("26.3-0.1.0"), &installed),
+            PreparePlan::CopyFrom {
+                tag: "26.4-0.3.0".into(),
+                required: Some("26.4".into()),
+            }
+        );
+
+        prepare_existing_server(&dir_264, Some("26.3-0.1.0"), &installed).unwrap();
+        assert!(servers::program_for("26.4").is_some());
+        assert!(servers::game_files_ready_for("26.4"));
+        assert_eq!(
+            servers::runtime_release_for("26.4").as_deref(),
+            Some("26.4-0.3.0")
+        );
+        copy_server_runtime("26.4-0.3.0", Some("26.4"), &|_| {}).unwrap();
+
+        // Legacy servers without `.sunrise-game-version` continue using the preferred build.
+        assert!(matching_server_tag(None, None, &installed).is_err());
+        assert_eq!(
+            matching_server_tag(None, Some("26.3-0.1.0"), &installed).unwrap(),
+            "26.3-0.1.0"
+        );
+        assert_eq!(
+            plan_prepare_fix(None, Some("26.3-0.1.0"), &installed),
+            PreparePlan::CopyFrom {
+                tag: "26.3-0.1.0".into(),
+                required: None,
+            }
+        );
+        assert_eq!(
+            plan_prepare_fix(None, Some("26.4-0.1.0"), &installed),
+            PreparePlan::PrepareSelected
+        );
     }
 }

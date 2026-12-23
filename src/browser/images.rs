@@ -243,7 +243,7 @@ pub fn fetch_v2_from(
     store_v2(home, project_id, relative_path, size, &bytes)
 }
 
-/// Loads a content-addressed v2 image relative to the active v2 registry index location.
+/// Loads a content-addressed registry image relative to the active loaded index location.
 pub fn fetch_v2(
     home: &Path,
     project_id: &str,
@@ -252,7 +252,7 @@ pub fn fetch_v2(
 ) -> Result<PathBuf, String> {
     fetch_v2_from(
         home,
-        &super::sunrise::v2::location(),
+        &super::sunrise::v2::active_location(),
         project_id,
         relative_path,
         size,
