@@ -320,8 +320,18 @@ macOS keeps its native traffic-light controls.
 
 The launcher checks for updates when it starts and every 30 minutes while it is open.
 
-Release lists and commits come from GitHub's API, which allows 60 anonymous calls an hour per
-address: players behind a shared one (a school, a dorm, a carrier's NAT) spend them together.
+Builds and launcher releases come from Sunrise's signed release index, one file attached to the
+game repository's `release-index` release. It is checked against the release keys built into the
+launcher and spends no API calls. The last good copy is kept in `release-index/` in the data folder,
+outside the caches, and an index older than one already accepted is refused. When a new one can't be
+read or verified, the launcher asks GitHub's API, and uses the saved copy if that fails too. While
+the index is only out of reach, the list of builds uses a saved copy less than a day old without
+asking. The log says which was used. A manual launcher check never relies on the saved copy. Builds the index no longer lists still install by
+their exact tag.
+
+GitHub's API, also used for release notes and commits, allows 60 anonymous calls an hour per
+address: players behind a shared one (a school, a dorm, a carrier's NAT) spend them together. A
+release list read from it stops after 4 pages, and at most 4 of its SDK-only builds are checked.
 Each answer, including each release-list page and its pagination link, is kept in `cache/github/`
 in the data folder and used again for 5 minutes without asking, then revalidated with its ETag.
 When GitHub answers with its rate limit, or not at all, Sunrise's own releases are read through

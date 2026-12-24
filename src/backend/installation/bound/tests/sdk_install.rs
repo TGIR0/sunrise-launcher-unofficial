@@ -211,9 +211,13 @@ fn first_play_proves_and_installs_the_two_sdk_slices() {
                     fs::write(mirror.join(&sdk_tag).join(&names[0]), damaged).unwrap();
                 }
                 let proof = download
-                    .prove_with(DEV, &keys, |name| {
-                        base.release_file(DEV, DEV, name).map_err(|e| e.to_string())
-                    })
+                    .prove_pinned(
+                        DEV,
+                        &ReleasePins::default(),
+                        &keys,
+                        |name| base.release_file(DEV, DEV, name).map_err(|e| e.to_string()),
+                        || None,
+                    )
                     .unwrap();
                 let proof = GameProof::saved(serde_json::to_value(proof).unwrap()).unwrap();
                 let outcome = download.publish_with(
@@ -474,9 +478,13 @@ fn signed_player_archive(content_length: bool) {
         &[(asset, &bytes)],
     );
     let proof = download
-        .prove_with(TAG, &keys, |name| {
-            base.release_file(TAG, TAG, name).map_err(|e| e.to_string())
-        })
+        .prove_pinned(
+            TAG,
+            &ReleasePins::default(),
+            &keys,
+            |name| base.release_file(TAG, TAG, name).map_err(|e| e.to_string()),
+            || None,
+        )
         .unwrap();
     if !content_length {
         assert_eq!(download.size, 0);
@@ -562,6 +570,47 @@ fn explicit_install_preserves_sdk_lookup_errors_instead_of_saying_no_build() {
         !lookup_err.contains("has no build for this platform"),
         "lookup error should be preserved rather than reported as no build, got: {lookup_err}"
     );
+}
+
+#[test]
+fn explicit_install_says_which_launcher_a_build_needs() {
+    const TAG: &str = "26.3-0.1.10";
+    let settings = Settings::default();
+    let Some(triple) = sdk_target(selected_game_architecture(&settings)) else {
+        return;
+    };
+    let mirror = tempfile::tempdir().unwrap();
+    let base = Base::Folder(mirror.path().to_owned());
+    let (key, _) = SigningKey::generate().unwrap();
+    let names = [Kind::Runtime, Kind::Programs].map(|kind| Asset::name(kind, triple, Side::Client));
+    let slices = [
+        (names[0].as_str(), SLICES[0]),
+        (names[1].as_str(), SLICES[1]),
+    ];
+    let mut facts: serde_json::Value = serde_json::from_slice(&stable_facts(TAG)).unwrap();
+    facts["launcher_min"] = "99.0.0".into();
+    publish(
+        mirror.path(),
+        TAG,
+        TAG,
+        &key,
+        index_of(&slices, "1.0.0").to_json().as_bytes(),
+        &[(RELEASE_FILE, facts.to_string().as_bytes())],
+    );
+    let mut indexed = row(TAG, &[INDEX]);
+    indexed["indexed"] = serde_json::json!({"sums": "", "sdk": "needs_newer_launcher"});
+    // The same answer whether the index or GitHub listed it.
+    for list in [[indexed], [row(TAG, &[INDEX])]] {
+        let keys = [key.public()];
+        let refused = install_explicit_tag_from(&list, TAG, false, &settings, &base, &keys, |_| {
+            panic!("should not install a build this launcher is too old for")
+        })
+        .unwrap_err();
+        assert!(
+            refused.contains("requires Sunrise Launcher 99.0.0 or newer"),
+            "{refused}"
+        );
+    }
 }
 
 #[test]

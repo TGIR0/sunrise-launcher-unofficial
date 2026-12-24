@@ -683,6 +683,7 @@ mod candidate_tests {
             prerelease: false,
             nightly: nightly.map(str::to_owned),
             target_commitish: None,
+            indexed: None,
         }
     }
 

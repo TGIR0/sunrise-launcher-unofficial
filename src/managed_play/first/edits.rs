@@ -73,11 +73,9 @@ impl Profile {
                     // Reserve the images before transfer without creating a resumable Play selection.
                     let choice = choose()?;
                     let proof = match &choice.selection {
-                        Selection::Download { archive } => Some(archive.prove_cancellable(
-                            &choice.base,
-                            choice.expected_commit.as_deref(),
-                            None,
-                        )?),
+                        Selection::Download { archive } => {
+                            Some(archive.prove_cancellable(&choice.base, &choice.pins, None)?)
+                        }
                         Selection::Cached { .. } => None,
                     };
                     let bound = Bound {
@@ -737,11 +735,12 @@ mod s3_binding_tests {
             prerelease: false,
             nightly: Some(source.into()),
             target_commitish: None,
+            indexed: None,
         };
         assert!(FirstBuild::download(&release).is_err());
         release.target_commitish = Some(commit_ok.into());
         let first = FirstBuild::download(&release).unwrap();
-        assert_eq!(first.expected_commit.as_deref(), Some(commit_ok));
+        assert_eq!(first.pins.commit.as_deref(), Some(commit_ok));
         let Selection::Download { archive } = &first.selection else {
             panic!("expected download selection");
         };
@@ -763,14 +762,15 @@ mod s3_binding_tests {
                 (RELEASE_FILE.into(), sha256_hex(&facts)),
             ]);
             let sig = key.sign(tag, sums.as_bytes());
-            archive.prove_with_commit(&first.base, first.expected_commit.as_deref(), &keys, |n| {
-                Ok(match n {
+            let fetch = |name: &str| {
+                Ok::<_, String>(match name {
                     SUMS => Some(sums.as_bytes().to_vec()),
                     SIGNATURE_V2 => Some(sig.as_bytes().to_vec()),
                     RELEASE_FILE => Some(facts.clone()),
                     _ => None,
                 })
-            })
+            };
+            archive.prove_pinned(&first.base, &first.pins, &keys, fetch, || None)
         };
         assert!(prove_for(commit_wrong).is_err());
         assert!(prove_for(commit_ok).is_ok());

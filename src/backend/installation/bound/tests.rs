@@ -1,6 +1,7 @@
 use super::*;
 
 mod sdk_install;
+mod stable_commit;
 
 const TAG: &str = "26.3-0.1.7";
 
@@ -348,6 +349,7 @@ fn install_nightly_selects_the_current_build_cached_by_the_picker() {
                 prerelease: true,
                 nightly: Some(NIGHTLY.into()),
                 target_commitish: None,
+                indexed: None,
             };
 
             // Exercise both an already-current receipt and a stale receipt without a

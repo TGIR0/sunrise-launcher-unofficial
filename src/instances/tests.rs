@@ -1795,6 +1795,7 @@ fn play_target_for_line_isolates_26_3_26_4_and_26_4_1_across_channels() {
         prerelease,
         nightly: nightly.map(str::to_owned),
         target_commitish: None,
+        indexed: None,
     };
     let only_264_and_2641_releases = vec![
         make("26.4.1-0.1.0", false, None),

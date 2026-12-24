@@ -758,6 +758,7 @@ fn resolve_cross_line_target_handles_installed_remote_and_offline_targets() {
         prerelease,
         nightly: nightly.map(str::to_owned),
         target_commitish: None,
+        indexed: None,
     };
     let l264 = GameLine::parse("26.4").unwrap();
     let catalogue = vec![

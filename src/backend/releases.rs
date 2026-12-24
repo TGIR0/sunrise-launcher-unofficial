@@ -3,10 +3,15 @@ use super::{
     asset_installed, compare_game_versions, dev_date, fetch_small, game_assets_for, installation,
     installed, is_game_tag, launcher_asset, native_windows_architecture,
     selected_game_architecture, LauncherCheckError, Release, Settings, ASSET, GAME_FALLBACK,
-    GAME_REPO, LAUNCHER_REPO, LAUNCHER_TAG_PREFIX,
+    GAME_REPO, LAUNCHER_TAG_PREFIX,
 };
+use sunrise_launcher_domain::{IndexedBuild, IndexedSdk};
 
-/// The launcher version in a `vX.Y.Z` tag of [`LAUNCHER_REPO`], or None for any other tag: the verifier's own grammar, so discovery never takes a tag it would refuse.
+mod feeds;
+pub(crate) use feeds::release_rows_for;
+pub(super) use feeds::{find_build, release_list, release_row, release_rows_for_build, with_notes};
+
+/// The launcher version in a `vX.Y.Z` tag of [`LAUNCHER_REPO`](super::LAUNCHER_REPO), or None for any other tag: the verifier's own grammar, so discovery never takes a tag it would refuse.
 pub fn launcher_version(tag: &str) -> Option<&str> {
     sunrise_launcher_release_verify::launcher_version(tag)
 }
@@ -121,11 +126,6 @@ pub fn compare_versions(a: &str, b: &str) -> std::cmp::Ordering {
     release_order(a).cmp(&release_order(b))
 }
 
-/// Every published release of the game, from GitHub or its configured mirror.
-pub(super) fn release_list() -> Result<Vec<serde_json::Value>, String> {
-    crate::github::release_list(GAME_REPO, crate::github::CachePolicy::PreferCache)
-}
-
 /// The game's releases in `list` whose tag passes `keep`, with assets in preference order.
 pub(super) fn parse_releases(
     list: &[serde_json::Value],
@@ -153,7 +153,7 @@ pub(super) fn parse_releases(
     out.into_iter().map(|(release, _)| release).collect()
 }
 
-/// This launcher's releases in `list` (from [`LAUNCHER_REPO`]), newest first, with the asset named `asset`, downloaded from there.
+/// This launcher's releases in `list` (from [`LAUNCHER_REPO`](super::LAUNCHER_REPO)), newest first, with the asset named `asset`, downloaded from there.
 pub(crate) fn parse_launcher_releases(
     list: &[serde_json::Value],
     asset: Option<&str>,
@@ -190,7 +190,7 @@ fn parse_releases_from(
         out.push(Release {
             tag: tag.into(),
             name: r["name"].as_str().unwrap_or_default().into(),
-            body: r["body"].as_str().unwrap_or_default().replace("\r\n", "\n"),
+            body: notes_of(r),
             date: published.chars().take(10).collect(),
             time: published.get(11..16).unwrap_or_default().into(),
             published_at: published.into(),
@@ -198,9 +198,31 @@ fn parse_releases_from(
             prerelease: r["prerelease"].as_bool().unwrap_or(false),
             nightly: None,
             target_commitish: r["target_commitish"].as_str().map(str::to_owned),
+            indexed: indexed_build(tag, &r["indexed"]),
         });
     }
     out
+}
+
+/// The signed index's part of a row; GitHub's own rows have none.
+fn indexed_build(tag: &str, value: &serde_json::Value) -> Option<IndexedBuild> {
+    match serde::Deserialize::deserialize(value) {
+        Ok(indexed) => indexed,
+        Err(error) => {
+            crate::elog!(
+                "release-index: fallback=release-check tag={tag} reason=row detail=\"{error}\""
+            );
+            None
+        }
+    }
+}
+
+/// A GitHub release row's notes.
+fn notes_of(row: &serde_json::Value) -> String {
+    row["body"]
+        .as_str()
+        .unwrap_or_default()
+        .replace("\r\n", "\n")
 }
 
 fn is_launcher_tag(tag: &str) -> bool {
@@ -241,14 +263,28 @@ pub(super) fn game_releases_candidates(
     list: &[serde_json::Value],
     settings: &Settings,
 ) -> (Vec<Release>, Option<&'static str>) {
-    game_releases_candidates_with(list, settings, game_releases_with)
+    let (mut releases, target) = game_releases_candidates_with(list, settings, game_releases_with);
+    for release in &mut releases {
+        if needs_newer_launcher(release) {
+            release.asset = None;
+        }
+    }
+    (releases, target)
 }
 
-pub(super) fn exact_game_releases_candidates(
+/// The build `tag` names in `list` for an explicit install, a dated Nightly included. An SDK-only
+/// one that needs a newer launcher keeps its asset here, so [`check_sdk_offer_strict`] can say so.
+pub(super) fn explicit_candidate(
     list: &[serde_json::Value],
+    tag: &str,
     settings: &Settings,
-) -> (Vec<Release>, Option<&'static str>) {
-    game_releases_candidates_with(list, settings, exact_game_releases_with)
+) -> Option<Release> {
+    [game_releases_with, exact_game_releases_with]
+        .into_iter()
+        .find_map(|parse| {
+            let (releases, _) = game_releases_candidates_with(list, settings, parse);
+            super::release_selection::by_tag(&releases, tag).cloned()
+        })
 }
 
 fn game_releases_candidates_with(
@@ -266,15 +302,50 @@ fn game_releases_candidates_with(
         (Some(asset), fallback)
     });
     let target = installation::sdk_target(selected_game_architecture(settings));
-    let releases = parse(
+    let mut releases = parse(
         list,
         &[asset, fallback, target.map(|_| sunrise_launcher_sdk::INDEX)],
     );
+    if let Some(target) = target {
+        for release in &mut releases {
+            apply_indexed_offer(release, target);
+        }
+    }
     (releases, target)
 }
 
-pub(super) fn is_sdk_candidate(release: &Release) -> bool {
+fn is_sdk_only(release: &Release) -> bool {
     asset_installed(release, Some(sunrise_launcher_sdk::INDEX), None).is_some()
+}
+
+/// Whether only the release's own files can say if its SDK has this platform.
+pub(super) fn is_sdk_candidate(release: &Release) -> bool {
+    is_sdk_only(release)
+        && release
+            .indexed
+            .as_ref()
+            .is_none_or(|indexed| indexed.sdk == IndexedSdk::Unresolved)
+}
+
+/// Whether the signed index says this launcher is too old to install the release from its SDK.
+fn needs_newer_launcher(release: &Release) -> bool {
+    is_sdk_only(release)
+        && release
+            .indexed
+            .as_ref()
+            .is_some_and(|indexed| indexed.sdk == IndexedSdk::NeedsNewerLauncher)
+}
+
+/// Withdraws an SDK-only offer the signed index says has nothing for `target`, without a request.
+fn apply_indexed_offer(release: &mut Release, target: &str) {
+    let offered = match release.indexed.as_ref().map(|indexed| &indexed.sdk) {
+        Some(IndexedSdk::Absent) => false,
+        Some(IndexedSdk::Targets(targets)) => targets.iter().any(|t| t == target),
+        Some(IndexedSdk::NeedsNewerLauncher | IndexedSdk::Unresolved) | None => true,
+    };
+    if !offered && is_sdk_only(release) {
+        release.asset = None;
+    }
 }
 
 /// Strip unverified SDK-only candidates so known static builds can be published immediately.
@@ -291,42 +362,18 @@ fn static_only_offers(candidates: &[Release]) -> Vec<Release> {
         .collect()
 }
 
-/// Verify all SDK-only candidates in `releases` (in parallel when there are multiple) and return
-/// whether at least one candidate remained offered.
+/// How many SDK-only releases one catalogue read checks, at several requests each.
+const MAX_SDK_CHECKS: usize = 4;
+
+/// Verify the SDK-only candidates in `releases` and return whether at least one remained offered.
 fn check_sdk_offers(
     releases: &mut [Release],
     target: &str,
     base: &crate::native_mods::sdk_cache::Base,
     keys: &[sunrise_launcher_release_verify::PublicKey],
 ) -> bool {
-    let mut sdk_releases: Vec<&mut Release> = releases
-        .iter_mut()
-        .filter(|release| is_sdk_candidate(release))
-        .collect();
-    if sdk_releases.is_empty() {
-        return false;
-    }
-    if sdk_releases.len() == 1 {
-        check_sdk_offer(sdk_releases[0], target, base, keys);
-    } else {
-        std::thread::scope(|scope| {
-            for release in &mut sdk_releases {
-                scope.spawn(|| check_sdk_offer(release, target, base, keys));
-            }
-        });
-    }
-    sdk_releases.iter().any(|release| release.asset.is_some())
-}
-
-/// Only SDK candidates need an index lookup; static archives take precedence without one.
-fn check_sdk_offer(
-    release: &mut Release,
-    target: &str,
-    base: &crate::native_mods::sdk_cache::Base,
-    keys: &[sunrise_launcher_release_verify::PublicKey],
-) {
-    if is_sdk_candidate(release)
-        && !crate::native_mods::sdk_cache::offers_game(
+    check_sdk_offers_with(releases, |release| {
+        crate::native_mods::sdk_cache::offers_game(
             &release.tag,
             release.nightly.as_deref().unwrap_or(&release.tag),
             release.target_commitish.as_deref(),
@@ -334,20 +381,77 @@ fn check_sdk_offer(
             base,
             keys,
         )
-    {
-        release.asset = None;
-    }
+    })
 }
 
-/// Like [`check_sdk_offer`], but preserves lookup/verification errors for explicit installs instead
-/// of turning them into a missing-build message.
+/// Checks at most [`MAX_SDK_CHECKS`] candidates in parallel; the rest are left unoffered.
+fn check_sdk_offers_with(
+    releases: &mut [Release],
+    offers: impl Fn(&Release) -> bool + Sync,
+) -> bool {
+    let checked = sdk_check_order(releases);
+    let (checked, skipped) = checked.split_at(checked.len().min(MAX_SDK_CHECKS));
+    if !skipped.is_empty() {
+        crate::elog!(
+            "release-sdk: fallback=partial-check checked={} unoffered={}",
+            checked.len(),
+            skipped.len()
+        );
+    }
+    for index in skipped {
+        releases[*index].asset = None;
+    }
+    std::thread::scope(|scope| {
+        for (index, release) in releases.iter_mut().enumerate() {
+            if checked.contains(&index) {
+                let offers = &offers;
+                scope.spawn(move || {
+                    if !offers(release) {
+                        release.asset = None;
+                    }
+                });
+            }
+        }
+    });
+    checked.iter().any(|index| releases[*index].asset.is_some())
+}
+
+/// Indexes of the SDK candidates in `releases` (newest first within a channel): the newest of every
+/// game line and channel before any second one, Stable first, so many Nightlies can't hide a Stable.
+fn sdk_check_order(releases: &[Release]) -> Vec<usize> {
+    use crate::instances::Channel;
+    let mut seen = std::collections::HashMap::new();
+    let mut order: Vec<_> = releases
+        .iter()
+        .enumerate()
+        .filter(|(_, release)| is_sdk_candidate(release))
+        .map(|(index, release)| {
+            let channel = match Channel::of_release(release) {
+                Some(Channel::Stable) => 0,
+                Some(Channel::Nightly) => 1,
+                Some(Channel::Dev) => 2,
+                None => 3,
+            };
+            let rank = seen.entry((release.game_line(), channel)).or_insert(0usize);
+            *rank += 1;
+            (*rank, channel, index)
+        })
+        .collect();
+    order.sort_unstable();
+    order.into_iter().map(|(.., index)| index).collect()
+}
+
+/// Like [`check_sdk_offers`] for one release, but preserves lookup/verification errors for explicit installs instead
+/// of turning them into a missing-build message. A release that needs a newer launcher is asked too: its own files
+/// say which.
 pub(super) fn check_sdk_offer_strict(
     release: &mut Release,
     target: &str,
     base: &crate::native_mods::sdk_cache::Base,
     keys: &[sunrise_launcher_release_verify::PublicKey],
 ) -> Result<(), String> {
-    if is_sdk_candidate(release) {
+    apply_indexed_offer(release, target);
+    if is_sdk_candidate(release) || needs_newer_launcher(release) {
         match crate::native_mods::sdk_cache::check_game_offer(
             &release.tag,
             release.nightly.as_deref().unwrap_or(&release.tag),
@@ -389,7 +493,7 @@ fn parse_game_releases(
         build_title_version, parse_build, parse_nightly_tag, Channel,
     };
     let keep = if include_dated_nightlies {
-        |tag: &str| parse_nightly_tag(tag).is_some() || dev_date(tag).is_some() || is_game_tag(tag)
+        is_source_tag
     } else {
         |tag: &str| {
             parse_nightly_tag(tag).is_some_and(|n| n.date.is_none())
@@ -419,6 +523,13 @@ fn parse_game_releases(
         None => !r.prerelease,
     });
     out
+}
+
+/// Whether a game build can be published under `tag`, a dated Nightly included.
+fn is_source_tag(tag: &str) -> bool {
+    sunrise_launcher_release_verify::parse_nightly_tag(tag).is_some()
+        || dev_date(tag).is_some()
+        || is_game_tag(tag)
 }
 
 fn admit_nightly_release(r: &mut Release, include_dated: bool) -> bool {
@@ -481,33 +592,46 @@ pub fn refresh_launcher_update() -> Result<Option<Release>, LauncherCheckError> 
 }
 
 /// Advertise a newer launcher only when its manifest was signed for this tag and platform.
-fn checked_launcher_update(
+pub(super) fn checked_launcher_update(
     policy: crate::github::CachePolicy,
 ) -> Result<Option<Release>, LauncherCheckError> {
-    let list = crate::github::release_list(LAUNCHER_REPO, policy)
-        .map_err(LauncherCheckError::Unavailable)?;
-    let Some(asset) = launcher_asset() else {
-        return Ok(None);
-    };
-    signed_launcher_offer(
-        &list,
-        asset,
-        &sunrise_launcher_release_verify::trusted_launcher_keys(),
-        fetch_small,
-    )
+    let keys = sunrise_launcher_release_verify::trusted_launcher_keys();
+    feeds::online(|feeds| feeds.launcher_offer(policy, launcher_asset(), &keys, fetch_small))
 }
 
+/// The newest launcher release in `list`, if newer than this one and its manifest is signed.
+/// `current_sums` asks the release index again for a release's `SHA256SUMS`.
 pub(super) fn signed_launcher_offer(
     list: &[serde_json::Value],
     asset: &str,
     keys: &[sunrise_launcher_release_verify::PublicKey],
     fetch: impl Fn(&str) -> Result<Option<Vec<u8>>, String>,
+    current_sums: impl FnOnce(&str) -> Option<String>,
 ) -> Result<Option<Release>, LauncherCheckError> {
     let Some(release) = launcher_update(&parse_launcher_releases(list, Some(asset))) else {
         return Ok(None);
     };
-    crate::signed::launcher_digest(&release.tag, asset, keys, fetch)?;
+    launcher_offer_digest(&release, asset, keys, fetch, current_sums)?;
     Ok(Some(release))
+}
+
+/// The signed SHA-256 of `asset` in the launcher release `release`. One the release index offered
+/// must hold the `SHA256SUMS` the index names, now or once asked again; until it does, it is only
+/// unavailable: a release can be replaced while it is read.
+pub(super) fn launcher_offer_digest<E: Into<String>>(
+    release: &Release,
+    asset: &str,
+    keys: &[sunrise_launcher_release_verify::PublicKey],
+    fetch: impl Fn(&str) -> Result<Option<Vec<u8>>, E>,
+    current_sums: impl FnOnce(&str) -> Option<String>,
+) -> Result<String, LauncherCheckError> {
+    let signed = crate::signed::launcher_digest(&release.tag, asset, keys, fetch)?;
+    let pinned = release.indexed.as_ref().map(|build| build.sums.as_str());
+    installation::check_sums(&release.tag, pinned, &signed.sums, || {
+        current_sums(&release.tag)
+    })
+    .map_err(|error| LauncherCheckError::Unavailable(error.into()))?;
+    Ok(signed.asset)
 }
 
 /// The newest Sunrise release that has a build for this platform.
@@ -600,7 +724,7 @@ pub fn releases_and_updates(on_releases: impl FnMut(Result<Vec<Release>, String>
             .then_some((instance.game_line, instance.channel))
     });
     releases_and_updates_core(
-        release_list,
+        || Ok(release_list()?),
         installed,
         |offers, versions| {
             target
@@ -718,137 +842,4 @@ pub fn check_updates() -> Updates {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::instances::Channel::{Dev, Nightly, Stable};
-    use sunrise_launcher_domain::GameLine;
-
-    #[test]
-    fn game_releases_accepts_multiline_tags_and_rejects_mismatches() {
-        let asset = "sunrise-linux-x86_64.tar.gz";
-        let files = serde_json::json!([{"name": asset, "size": 1}]);
-        let commit_264 = "1a2b3c4000000000000000000000000000000002";
-        let commit_2641 = "2b3c4d5000000000000000000000000000000003";
-        let list = serde_json::json!([
-            {"tag_name": "nightly", "name": "Nightly 2026-12-20 · 0c02067", "prerelease": true, "assets": files},
-            {"tag_name": "nightly-26.4", "name": "Nightly 26.4 2026-12-20 · 1a2b3c4", "prerelease": true, "target_commitish": commit_264, "assets": files},
-            {"tag_name": "nightly-26.4.1", "name": "Nightly 26.4.1 2026-12-20 · 2b3c4d5", "prerelease": true, "target_commitish": commit_2641, "assets": files},
-            {"tag_name": "nightly-26.4-2026-12-20", "name": "Nightly 26.4 2026-12-20 · 1a2b3c4", "prerelease": true, "assets": files},
-            {"tag_name": "nightly-26.4", "name": "Nightly 26.3 2026-12-20 · 1a2b3c4", "prerelease": true, "assets": files},
-            {"tag_name": "nightly-26.4", "name": "Nightly 2026-12-20 · 1a2b3c4", "prerelease": true, "assets": files},
-            {"tag_name": "dev-26.4-2026-12-20-1a2b3c4", "name": "Dev 26.4 2026-12-20 · 1a2b3c4", "prerelease": true, "target_commitish": commit_264, "assets": files},
-            {"tag_name": "dev-26.4-2026-12-20-1a2b3c4", "name": "Dev 26.4 2026-12-20 · 1a2b3c4", "prerelease": true, "target_commitish": commit_2641, "assets": files},
-            {"tag_name": "26.3-0.1.0", "assets": files},
-            {"tag_name": "26.4-0.1.0", "target_commitish": commit_264, "assets": files},
-            {"tag_name": "26.4.1-0.1.0", "target_commitish": commit_2641, "assets": files},
-        ]);
-        let releases = game_releases_with(list.as_array().unwrap(), &[Some(asset)]);
-        let tags: Vec<&str> = releases.iter().map(|r| r.tag.as_str()).collect();
-        assert!(tags.contains(&"nightly-2026-12-20-0c02067"));
-        assert!(tags.contains(&"nightly-26.4-2026-12-20-1a2b3c4"));
-        assert!(tags.contains(&"nightly-26.4.1-2026-12-20-2b3c4d5"));
-        assert!(tags.contains(&"dev-26.4-2026-12-20-1a2b3c4"));
-        assert!(tags.contains(&"26.3-0.1.0"));
-        assert!(tags.contains(&"26.4-0.1.0"));
-        assert!(tags.contains(&"26.4.1-0.1.0"));
-        assert_eq!(tags.len(), 7, "{tags:?}");
-        let n264 = releases
-            .iter()
-            .find(|r| r.tag == "nightly-26.4-2026-12-20-1a2b3c4")
-            .unwrap();
-        assert_eq!(n264.nightly.as_deref(), Some("nightly-26.4"));
-        assert_eq!(n264.target_commitish.as_deref(), Some(commit_264));
-        assert!(!n264.prerelease);
-    }
-
-    #[test]
-    fn sunrise_update_isolates_game_lines() {
-        let asset = "sunrise-linux-x86_64.tar.gz";
-        let files = serde_json::json!([{"name": asset, "size": 1}]);
-        let list = serde_json::json!([
-            {"tag_name": "26.3-0.1.1", "assets": files},
-            {"tag_name": "26.4-0.1.0", "assets": files},
-            {"tag_name": "nightly", "name": "Nightly 2026-12-20 · 0c02067", "prerelease": true, "assets": files},
-            {"tag_name": "nightly-26.4", "name": "Nightly 26.4 2026-12-20 · 1a2b3c4", "prerelease": true, "assets": files},
-            {"tag_name": "dev-26.4-2026-12-20-1a2b3c4", "name": "Dev 26.4 2026-12-20 · 1a2b3c4", "prerelease": true, "assets": files},
-        ]);
-        let releases = game_releases_with(list.as_array().unwrap(), &[Some(asset)]);
-        let l263 = GameLine::parse("26.3").unwrap();
-        let l264 = GameLine::parse("26.4").unwrap();
-        assert!(sunrise_update(&releases, &["26.3-0.1.1".into()], Stable).is_none());
-        assert_eq!(
-            sunrise_update(&releases, &["26.3-0.1.0".into()], Stable).map(|r| r.tag.as_str()),
-            Some("26.3-0.1.1")
-        );
-        assert_eq!(
-            sunrise_update_for_line(&releases, &["26.3-0.1.1".into()], &l264, Stable)
-                .map(|r| r.tag.as_str()),
-            Some("26.4-0.1.0")
-        );
-        assert_eq!(
-            sunrise_update_for_line(&releases, &[], &l263, Nightly).map(|r| r.tag.as_str()),
-            Some("nightly-2026-12-20-0c02067")
-        );
-        assert_eq!(
-            sunrise_update_for_line(&releases, &[], &l264, Nightly).map(|r| r.tag.as_str()),
-            Some("nightly-26.4-2026-12-20-1a2b3c4")
-        );
-        assert_eq!(
-            sunrise_update_for_line(&releases, &[], &l264, Dev).map(|r| r.tag.as_str()),
-            Some("dev-26.4-2026-12-20-1a2b3c4")
-        );
-        // Without a 26.3 build, default update and latest_for_line never jump to 26.4.
-        let only_264 = game_releases_with(
-            serde_json::json!([
-                {"tag_name": "26.4-0.1.0", "assets": files},
-                {"tag_name": "nightly-26.4", "name": "Nightly 26.4 2026-12-20 · 1a2b3c4", "prerelease": true, "assets": files},
-            ])
-            .as_array()
-            .unwrap(),
-            &[Some(asset)],
-        );
-        assert!(sunrise_update(&only_264, &[], Stable).is_none());
-        assert!(sunrise_update(&only_264, &[], Nightly).is_none());
-        assert!(sunrise_update_for_line(&only_264, &[], &l263, Stable).is_none());
-        assert!(latest_for_line(&l263, Stable, &only_264).is_none());
-        assert_eq!(
-            latest_for_line(&l264, Stable, &only_264).map(|r| r.tag.as_str()),
-            Some("26.4-0.1.0")
-        );
-    }
-
-    #[test]
-    fn dated_nightly_stays_out_of_follow_but_resolves_for_exact_install() {
-        let asset = "sunrise-linux-x86_64.tar.gz";
-        let files = serde_json::json!([{"name": asset, "size": 1}]);
-        let commit_264 = "1a2b3c4000000000000000000000000000000002";
-        let commit_other = "0c02067000000000000000000000000000000001";
-        // Feed has ONLY dated Nightlies (no rolling `nightly-26.4` row).
-        let list = serde_json::json!([
-            {"tag_name": "nightly-26.4-2026-12-20", "name": "Nightly 26.4 2026-12-20 · 1a2b3c4", "prerelease": true, "target_commitish": commit_264, "assets": files},
-            {"tag_name": "nightly-26.4-2026-12-19", "name": "Nightly 26.4 2026-12-20 · 1a2b3c4", "prerelease": true, "target_commitish": commit_264, "assets": files},
-            {"tag_name": "nightly-26.4-2026-12-18", "name": "Nightly 26.3 2026-12-18 · 0c02067", "prerelease": true, "target_commitish": commit_other, "assets": files},
-            {"tag_name": "nightly-26.4-2026-12-17", "name": "Nightly 2026-12-17 · 1a2b3c4", "prerelease": true, "target_commitish": commit_264, "assets": files},
-            {"tag_name": "nightly-26.4-2026-12-16", "name": "Nightly 26.4 2026-12-16 · 1a2b3c4", "prerelease": true, "target_commitish": commit_other, "assets": files},
-            {"tag_name": "nightly-26.4-2026-12-15", "name": "Nightly 26.4", "published_at": "2026-12-15T00:00:00Z", "prerelease": true, "assets": files},
-        ]);
-        let entries = list.as_array().unwrap();
-        assert!(game_releases_with(entries, &[Some(asset)]).is_empty());
-        let exact = exact_game_releases_with(entries, &[Some(asset)]);
-        assert_eq!(exact.len(), 1, "{exact:?}");
-        assert_eq!(exact[0].tag, "nightly-26.4-2026-12-20-1a2b3c4");
-        assert_eq!(exact[0].nightly.as_deref(), Some("nightly-26.4-2026-12-20"));
-        assert_eq!(exact[0].target_commitish.as_deref(), Some(commit_264));
-        assert!(!exact[0].prerelease);
-        assert_eq!(
-            super::super::release_selection::by_tag(&exact, "nightly-26.4-2026-12-20-1a2b3c4")
-                .map(|r| r.nightly.as_deref()),
-            Some(Some("nightly-26.4-2026-12-20"))
-        );
-        assert_eq!(
-            super::super::release_selection::by_tag(&exact, "nightly-26.4-2026-12-20")
-                .map(|r| r.tag.as_str()),
-            Some("nightly-26.4-2026-12-20-1a2b3c4")
-        );
-    }
-}
+mod tests;

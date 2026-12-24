@@ -9,6 +9,8 @@ use ring::signature::{ED25519, UnparsedPublicKey};
 #[cfg(any(test, feature = "signing"))]
 use ring::signature::{Ed25519KeyPair, KeyPair};
 
+pub mod index;
+
 #[cfg(test)]
 mod fixture_tests;
 
@@ -235,21 +237,25 @@ fn verify_message(
     if keys.is_empty() {
         return Err(VerifyError::NoKeys);
     }
-    let signed = signature
-        .lines()
-        .filter_map(|line| STANDARD.decode(line.trim()).ok())
+    if !any_line_signs(message, signature.as_bytes(), keys) {
+        return Err(VerifyError::BadSignature);
+    }
+    let text = std::str::from_utf8(sums).map_err(|_| VerifyError::NotText)?;
+    parse_sums(text).map_err(VerifyError::BadSums)
+}
+
+/// Whether a line of a signature file is a base64 signature of `message` by one of `keys`; other lines are skipped.
+fn any_line_signs(message: &[u8], signatures: &[u8], keys: &[PublicKey]) -> bool {
+    signatures
+        .split(|&byte| byte == b'\n')
+        .filter_map(|line| STANDARD.decode(line.trim_ascii()).ok())
         .any(|signature| {
             keys.iter().any(|key| {
                 UnparsedPublicKey::new(&ED25519, key)
                     .verify(message, &signature)
                     .is_ok()
             })
-        });
-    if !signed {
-        return Err(VerifyError::BadSignature);
-    }
-    let text = std::str::from_utf8(sums).map_err(|_| VerifyError::NotText)?;
-    parse_sums(text).map_err(VerifyError::BadSums)
+        })
 }
 
 /// The channel nightly builds are signed for (nightly-build.yml): their message is

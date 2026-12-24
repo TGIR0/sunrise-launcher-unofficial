@@ -494,7 +494,7 @@ pub fn install_cancellable(
     let tag = &release.tag;
     installation::recover_replacement(tag)?;
     let download = installation::GameDownload::select(release)?;
-    let proof = download.prove_cancellable(tag, release.target_commitish.as_deref(), stop)?;
+    let proof = download.prove_cancellable(tag, &installation::ReleasePins::of(release), stop)?;
     let outcome = download.repair_cancellable(tag, &proof, stop, &progress)?;
     if matches!(outcome, InstallOutcome::Installed(_)) {
         progress(super::InstallPhase::Preparing);
