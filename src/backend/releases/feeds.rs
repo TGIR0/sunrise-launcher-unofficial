@@ -78,7 +78,15 @@ impl Feeds<'_> {
     /// and a manual check never uses one: it must not call an old answer a successful check.
     pub fn launcher(&self, policy: CachePolicy) -> Result<Vec<Value>, FeedError> {
         match self.index.load(policy) {
-            Ok(index) => Ok(release_index::launcher_rows(&index)),
+            Ok(index) => {
+                let rows = release_index::launcher_rows(&index);
+                // Forks publish launcher releases outside Sunrise's signed index, so query
+                // LAUNCHER_REPO directly when the index lists no release for it.
+                if rows.is_empty() {
+                    return (self.list)(LAUNCHER_REPO, policy);
+                }
+                Ok(rows)
+            }
             Err(unusable) => {
                 let rows = release_index::launcher_rows;
                 self.api_first(LAUNCHER_REPO, policy, unusable, rows)
@@ -106,7 +114,14 @@ impl Feeds<'_> {
         }
         let (used, answer) = match (answer, saved) {
             (Ok(list), _) => (Fallback::GithubApi, Ok(list)),
-            (Err(_), Some(saved)) => (Fallback::LastGood, Ok(rows(&saved.index))),
+            (Err(error), Some(saved)) => {
+                let fallback = rows(&saved.index);
+                if fallback.is_empty() {
+                    (Fallback::Nothing, Err(error))
+                } else {
+                    (Fallback::LastGood, Ok(fallback))
+                }
+            }
             (Err(error), None) => (Fallback::Nothing, Err(error)),
         };
         self.index.say(used, &unusable);

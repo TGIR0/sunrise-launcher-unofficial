@@ -117,6 +117,7 @@ jobs:
           python tools/ci/lang_keys_check.py --all
           cargo test --locked -p sunrise-launcher-release-verify --features signing
           cargo test --locked --lib offline
+          cargo test --locked --lib release_index
           cargo test --locked --lib releases
           cargo test --locked --lib account::tests::signing_in
           cargo test --locked --lib backend::tests::minecraft_folders_in_only_returns_own_store

@@ -1,4 +1,4 @@
-use super::testing::{with, Origin, Served, World, NOW, SAMPLE};
+use super::testing::{sample, with, Origin, Served, World, NOW, SAMPLE};
 use super::*;
 use serde_json::{json, Value};
 use std::cell::RefCell;
@@ -336,7 +336,8 @@ fn a_store_shared_by_many_threads_keeps_the_highest_serial() {
 fn current_sums_come_only_from_an_index_read_now() {
     let world = World::new();
     let (nightly, launcher) = ("c".repeat(64), "d".repeat(64));
-    let first = parsed(SAMPLE);
+    let sample_json = sample();
+    let first = parsed(&sample_json);
     let build = first.lines[0].nightly.builds[0].build.clone();
     let changed = with(|index| {
         index["lines"][0]["nightly"]["builds"][0]["sums"] = nightly.clone().into();
@@ -344,7 +345,7 @@ fn current_sums_come_only_from_an_index_read_now() {
     });
     let game = || world.online(|client| client.current_sums("nightly", &build));
     let own = || world.online(|client| client.current_launcher_sums("v1.5.0"));
-    world.serve([world.signed(SAMPLE)]);
+    world.serve([world.signed(&sample_json)]);
     assert_eq!(game(), Some(first.lines[0].nightly.builds[0].sums.clone()));
     // The copy is seconds old, and still not what is asked.
     world.serve([world.signed(&changed)]);

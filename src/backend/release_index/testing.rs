@@ -146,9 +146,20 @@ impl World {
     }
 }
 
-/// The sample index, changed.
+/// The sample index, changed, with official launcher mirror entries pointed at `LAUNCHER_REPO`.
 pub(crate) fn with(change: impl FnOnce(&mut Value)) -> String {
     let mut index: Value = serde_json::from_str(SAMPLE).unwrap();
+    if let Some(releases) = index["launcher"]["releases"].as_array_mut() {
+        for release in releases {
+            if release["mirror"]["repository"] == "sunrise-org/sunrise-launcher" {
+                release["mirror"]["repository"] = crate::backend::LAUNCHER_REPO.into();
+            }
+        }
+    }
     change(&mut index);
     index.to_string()
+}
+
+pub(crate) fn sample() -> String {
+    with(|_| {})
 }

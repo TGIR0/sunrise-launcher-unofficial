@@ -1,5 +1,5 @@
 use super::*;
-use crate::backend::release_index::testing::{with, Served, World, NOW, SAMPLE};
+use crate::backend::release_index::testing::{sample, with, Served, World, NOW, SAMPLE};
 use crate::instances::Channel::{Nightly, Stable};
 use serde_json::json;
 use std::cell::RefCell;
@@ -91,7 +91,7 @@ fn offered_launcher(
 /// A world whose index was read once, `ago` seconds before now.
 fn read_before(ago: u64) -> World {
     let world = World::new();
-    world.serve([world.signed(SAMPLE)]);
+    world.serve([world.signed(&sample())]);
     feeds(&world, &no_api, |feeds| feeds.game()).unwrap();
     world.later(ago);
     world
@@ -197,10 +197,29 @@ fn a_manual_launcher_check_never_uses_a_saved_index() {
     );
     assert_said(&world, "fallback=none reason=network");
     // A current index needs no API, and has nothing newer.
-    world.serve([world.signed(SAMPLE)]);
+    world.serve([world.signed(&sample())]);
     let current = offered_launcher(&world, CachePolicy::Revalidate, &no_api);
     assert!(current.unwrap().is_none());
     assert!(world.lines().is_empty());
+}
+
+#[test]
+fn an_index_without_this_launcher_repo_falls_back_to_github_api() {
+    let world = World::new();
+    let other_repo = with(|index| {
+        for release in index["launcher"]["releases"].as_array_mut().unwrap() {
+            if release["mirror"].is_object() {
+                release["mirror"]["repository"] = "someone/other-launcher".into();
+            }
+        }
+    });
+    world.serve([world.signed(&other_repo)]);
+    let asked = |repo: &str, policy: CachePolicy| {
+        assert_eq!((repo, policy), (LAUNCHER_REPO, CachePolicy::PreferCache));
+        Ok(vec![json!({"tag_name": NEWER_LAUNCHER, "assets": [{"name": LAUNCHER_FILE, "size": 1}]})])
+    };
+    let rows = feeds(&world, &asked, |feeds| feeds.launcher(CachePolicy::PreferCache)).unwrap();
+    assert_eq!(rows[0]["tag_name"], NEWER_LAUNCHER);
 }
 
 /// The sample with [`NEWER_LAUNCHER`] in it, its `SHA256SUMS` said to be `sums`.
