@@ -215,7 +215,7 @@ fn an_index_without_this_launcher_repo_falls_back_to_github_api() {
     });
     world.serve([world.signed(&other_repo)]);
     let asked = |repo: &str, policy: CachePolicy| {
-        assert_eq!((repo, policy), (LAUNCHER_REPO, CachePolicy::PreferCache));
+        assert!(repo == LAUNCHER_REPO && policy == CachePolicy::PreferCache);
         Ok(vec![json!({"tag_name": NEWER_LAUNCHER, "assets": [{"name": LAUNCHER_FILE, "size": 1}]})])
     };
     let rows = feeds(&world, &asked, |feeds| feeds.launcher(CachePolicy::PreferCache)).unwrap();
